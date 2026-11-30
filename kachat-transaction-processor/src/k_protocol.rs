@@ -325,6 +325,20 @@ pub const MAX_KACHAT_MESSAGE_CHARS: usize = 25_000;
 const MIN_ART_GLYPHS: usize = 30;
 const ART_GLYPH_PERCENT: usize = 30;
 
+/// Base64 picture data without a `data:` prefix: the start of a JPEG, PNG or GIF file and enough
+/// of the rest that it can't be a word or a link. Postgres reads the same pattern (`~`) in the
+/// room-image cleanup, so both find the same messages.
+pub const IMAGE_BASE64_PATTERN: &str = "(/9j/|iVBORw0KGgo|R0lGOD[dl]h)[A-Za-z0-9+/]{100}";
+
+/// Whether a room message carries a picture: a `data:image/` URL anywhere (a file message, or one
+/// pasted into a reply's text) or bare base64 picture data. Rooms are text: apps don't show these
+/// pictures, only a wall of characters, so they are never stored.
+pub fn carries_image(content: &str) -> bool {
+    static BASE64: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    content.to_ascii_lowercase().contains("data:image/")
+        || BASE64.get_or_init(|| regex::Regex::new(IMAGE_BASE64_PATTERN).expect("valid pattern")).is_match(content)
+}
+
 /// Whether `c` is a "drawing" glyph used to build text-as-image art (see [`MIN_ART_GLYPHS`]).
 fn is_image_art_glyph(c: char) -> bool {
     matches!(c as u32,
@@ -1388,6 +1402,11 @@ impl KProtocolProcessor {
         // KaPlay's rooms hold game data, not chat.
         if !KAPLAY_ROOMS.contains(&channel.as_str()) && word_filtered(&crate::word_filter::room_texts(content)) {
             info!("Broadcast {} on #{} not stored: word filter", transaction_id, channel);
+            return Ok(BcastOutcome::Done);
+        }
+        // Pictures: apps show them as a wall of text (docs/ROOM_IMAGES.md).
+        if carries_image(content) {
+            info!("Broadcast {} on #{} not stored: carries a picture", transaction_id, channel);
             return Ok(BcastOutcome::Done);
         }
 
@@ -4360,6 +4379,28 @@ mod broadcast_channel_tests {
 
     // One test mutates the process-global runtime set in sequence (reset at the end) so it's correct
     // regardless of test parallelism.
+    #[test]
+    fn room_pictures_are_found() {
+        let jpeg = format!("/9j/4AAQSkZJRgABAQAAAQABAAD{}", "A".repeat(120));
+        for content in [
+            r#"{"type":"file","name":"photo.jpg","mimeType":"image/jpeg","content":"data:image/jpeg;base64,/9j/4AAQ"}"#.to_string(),
+            // A file message pasted into a reply's text, as seen in #kaspa.
+            r#"{"type":"reply","replyToId":"82d9","text":"{\"type\":\"file\",\"content\":\"DATA:IMAGE/png;base64,iVBOR\"}"}"#.to_string(),
+            format!("look {jpeg}"),
+            format!("iVBORw0KGgoAAAANSUhEUgAA{}", "B".repeat(110)),
+        ] {
+            assert!(carries_image(&content), "{content}");
+        }
+        for content in [
+            "hello /9j/ that is short",
+            "https://example.com/9j/abc.png",
+            r#"{"type":"file","name":"voice.webm","mimeType":"audio/webm","content":"data:audio/webm;base64,GkXf"}"#,
+            r#"{"type":"reply","text":"nice picture","replyToPreview":"photo.jpg"}"#,
+        ] {
+            assert!(!carries_image(content), "{content}");
+        }
+    }
+
     #[test]
     fn channel_is_tracked_rules() {
         // Not configured (None) -> the compile-time defaults.

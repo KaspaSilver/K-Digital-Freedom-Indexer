@@ -390,6 +390,21 @@ async fn main() -> Result<()> {
                 Ok(_) => {}
                 Err(e) => error!("Broadcast retention prune failed: {}", e),
             }
+            // Pictures stored before the room gate refused them (docs/ROOM_IMAGES.md).
+            match sqlx::query(
+                "DELETE FROM kachat_broadcasts WHERE channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
+                 AND (content ILIKE '%data:image/%' OR content ~ $1)",
+            )
+            .bind(k_protocol::IMAGE_BASE64_PATTERN)
+            .execute(&prune_pool)
+            .await
+            {
+                Ok(r) if r.rows_affected() > 0 => {
+                    info!("Room pictures: removed {} stored message(s)", r.rows_affected())
+                }
+                Ok(_) => {}
+                Err(e) => error!("Room picture cleanup failed: {}", e),
+            }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
