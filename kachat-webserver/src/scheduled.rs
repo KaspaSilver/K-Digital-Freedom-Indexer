@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::{
-    extract::{ConnectInfo, Query, State},
+    extract::{ConnectInfo, Query, State, rejection::JsonRejection},
     http::StatusCode,
     Json,
 };
@@ -43,6 +43,8 @@ const MAX_SCHEDULED_PER_PUBKEY: usize = 50;
 const NODE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Finished rows (`submitted`, `failed`, `cancelled`) are kept this long for the owner's list.
 const KEEP_FINISHED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Most refusals of /schedule-post logged per minute; the rest are counted in the next line.
+const REFUSALS_LOGGED_PER_MIN: u32 = 30;
 
 fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -418,12 +420,54 @@ pub struct ScheduleAck {
 }
 
 /// POST /schedule-post — validate + store a phone-signed transaction for later submission.
+/// Every refusal is logged with the reason the caller gets (never the transaction).
 pub async fn handle_schedule_post(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
-    Json(req): Json<SchedulePostRequest>,
+    req: Result<Json<SchedulePostRequest>, JsonRejection>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let req = match req {
+        Ok(Json(req)) => req,
+        Err(e) => {
+            log_refusal("?", "?", e.status(), &e.body_text());
+            return e.into_response();
+        }
+    };
+    let res = schedule_post(addr, &state, &req).await;
+    if let Err((status, Json(err))) = &res {
+        log_refusal(&req.tx_id, &req.pubkey, *status, &err.error);
+    }
+    res.into_response()
+}
+
+/// `[scheduled] refused <txId> from <pubkey>: <status> <reason>`, both ids shortened, at most
+/// `REFUSALS_LOGGED_PER_MIN` a minute.
+fn log_refusal(tx_id: &str, pubkey: &str, status: StatusCode, reason: &str) {
+    static WINDOW: std::sync::Mutex<Option<(std::time::Instant, u32, u32)>> = std::sync::Mutex::new(None);
+    let Ok(mut w) = WINDOW.lock() else { return };
+    let (start, logged, skipped) = w.get_or_insert((std::time::Instant::now(), 0, 0));
+    if start.elapsed() >= Duration::from_secs(60) {
+        if *skipped > 0 {
+            tracing::warn!("[scheduled] {skipped} more refusal(s) in the last minute not logged");
+        }
+        (*start, *logged, *skipped) = (std::time::Instant::now(), 0, 0);
+    }
+    if *logged >= REFUSALS_LOGGED_PER_MIN {
+        *skipped += 1;
+        return;
+    }
+    *logged += 1;
+    let short = |s: &str| s.trim().chars().take(16).collect::<String>();
+    tracing::warn!("[scheduled] refused {} from {}: {} {reason}", short(tx_id), short(pubkey), status.as_u16());
+}
+
+async fn schedule_post(
+    addr: SocketAddr,
+    state: &Arc<AppState>,
+    req: &SchedulePostRequest,
 ) -> Result<Json<ScheduleAck>, (StatusCode, Json<ApiError>)> {
-    crate::web_server::check_rate_limit(&state, addr).await?;
+    crate::web_server::check_rate_limit(state, addr).await?;
     let tx_id = req.tx_id.trim().to_lowercase();
     let pubkey = req.pubkey.trim().to_lowercase();
     if tx_id.is_empty() || pubkey.is_empty() {

@@ -29,3 +29,19 @@ GET /api/scheduled-posts?status=<scheduled|submitted|failed|cancelled|all>&limit
 - `transaction_json` is never sent.
 - The webserver deletes finished rows 7 days after they were submitted (or due), so the list
   holds the last week's finished posts.
+
+## Refusals in the log (2026-12-01)
+
+The owner saw K's scheduled post refused, with nothing in the indexer log to say why. Every
+refused `POST /schedule-post` is now logged by the webserver with the reason and status the app
+gets:
+
+```
+[scheduled] refused deadbeefdeadbeef from 02ababababababab: 400 invalid schedule signature
+```
+
+- The tx id and key are cut to 16 characters. `?` means the request body could not be read.
+- The transaction itself is never logged.
+- At most 30 lines a minute. Past that, the next line after the minute says how many were not
+  logged.
+- The answers to the app are unchanged.
