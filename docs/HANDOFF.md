@@ -3,6 +3,10 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
+> **From the K iOS app (2026-12-01), open:** `NAMES_FEES_30D.md` (add `fees.last30d` to
+> `/stats/names` / `/names/activity/stats`, the same as `last7d` over 30 days; K's Usernames stats
+> screen reads it).
+
 > **From the K iOS app (2026-11-25), all done:** `ROOM_MESSAGE_DELETES.md` (done, 0816402: a room message's sender
 > deletes it for everyone: `{"type":"delete","targetTxId":...}` from the same sender removes the
 > message, its reactions and edits; no push for the delete). `RECEIVED_PUSH_COINBASE.md` (a miner gets one
