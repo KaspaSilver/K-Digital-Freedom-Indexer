@@ -3,7 +3,7 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
-> **From the K iOS app (2026-12-01), open:** `NAMES_FEES_30D.md` (add `fees.last30d` to
+> **From the K iOS app (2026-12-01), done:** `NAMES_FEES_30D.md` (`fees.last30d` in
 > `/stats/names` / `/names/activity/stats`, the same as `last7d` over 30 days; K's Usernames stats
 > screen reads it).
 

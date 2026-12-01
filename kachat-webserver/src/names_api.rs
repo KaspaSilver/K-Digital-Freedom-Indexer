@@ -1259,15 +1259,16 @@ async fn compute_names_stats(c: &Ctx) -> Result<Value, sqlx::Error> {
     // where the follower is too old to record fees.
     let fees = sqlx::query(
         "SELECT COALESCE(sum(fee), 0)::BIGINT AS t, COALESCE(sum(fee) FILTER (WHERE at > $1), 0)::BIGINT AS d1, \
-         COALESCE(sum(fee) FILTER (WHERE at > $2), 0)::BIGINT AS d7, count(*) AS n \
+         COALESCE(sum(fee) FILTER (WHERE at > $2), 0)::BIGINT AS d7, \
+         COALESCE(sum(fee) FILTER (WHERE at > $3), 0)::BIGINT AS d30, count(*) AS n \
          FROM (SELECT DISTINCT ON (tx_id) tx_id, fee, at FROM names_history WHERE fee >= 0 ORDER BY tx_id) f",
     )
     .bind(d1)
     .bind(d7)
+    .bind(now - 30 * 86_400_000)
     .fetch_one(&c.pool)
     .await
-    .ok()
-    .map(|f| (f.get::<i64, _>("t"), f.get::<i64, _>("d1"), f.get::<i64, _>("d7"), f.get::<i64, _>("n")));
+    .ok();
     let pending: i64 = sqlx::query_scalar("SELECT count(DISTINCT tx_id) FROM names_history WHERE fee IS NULL")
         .fetch_one(&c.pool)
         .await
@@ -1292,11 +1293,12 @@ async fn compute_names_stats(c: &Ctx) -> Result<Value, sqlx::Error> {
             "last7d": all.get::<i64, _>("d7"),
         },
         "salesVolume": vol.to_string(),
-        "fees": fees.map(|(t, d1, d7, n)| json!({
-            "total": t.to_string(),
-            "last24h": d1.to_string(),
-            "last7d": d7.to_string(),
-            "transactions": n,
+        "fees": fees.map(|f| json!({
+            "total": f.get::<i64, _>("t").to_string(),
+            "last24h": f.get::<i64, _>("d1").to_string(),
+            "last7d": f.get::<i64, _>("d7").to_string(),
+            "last30d": f.get::<i64, _>("d30").to_string(),
+            "transactions": f.get::<i64, _>("n"),
             "pending": pending,
         })),
         "indexedDaa": c.indexed_daa,

@@ -1,7 +1,8 @@
 # `/stats/names` fees: add `last30d`
 
 **For:** the indexer session. **From:** the K iOS app (2026-12-01), Usernames > stats button
-(`KachatFeeStatsView`, `KachatNamesRegistry.feeStats`). **Status:** open.
+(`KachatFeeStatsView`, `KachatNamesRegistry.feeStats`). **Status:** done (2026-12-01):
+`fees.last30d` is served, computed as asked.
 
 K's Usernames screen now has a stats button that shows what usernames have paid the network over
 the **last 7 days**, the **last 30 days** and **all time**. It reads `GET /names/activity/stats`
