@@ -5,7 +5,9 @@ without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilve
 
 > **From the K iOS app (2026-12-01), done:** `NAMES_FEES_30D.md` (`fees.last30d` in
 > `/stats/names` / `/names/activity/stats`, the same as `last7d` over 30 days; K's Usernames stats
-> screen reads it).
+> screen reads it). Also `SCHEDULED_POST_EDITS.md` (`schedule-post` answers 409
+> for a txId whose row is already finished, instead of a false "scheduled"; the tick claims a row as
+> `submitting` before relaying, so a cancel after the relay answers `NOT_FOUND`).
 
 > **From the K iOS app (2026-11-25), all done:** `ROOM_MESSAGE_DELETES.md` (done, 0816402: a room message's sender
 > deletes it for everyone: `{"type":"delete","targetTxId":...}` from the same sender removes the
