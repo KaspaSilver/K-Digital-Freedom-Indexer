@@ -9,6 +9,7 @@
 //   - POST /api/moderation/remove   dry-run preview or atomic remove-all-by-pubkey
 //   - GET  /api/broadcasts          stored room messages, newest first, paged (channel, limit, offset)
 //   - GET  /api/word-filter         the word filter's list (+ add, remove, purge)
+//   - GET  /api/scheduled-posts     every queued post, read only
 //
 // It intentionally does NOT talk to Docker or the Kaspa node: container status/logs stay in
 // Portainer, and pipeline freshness is derived purely from the database.
@@ -28,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 
 mod blocklist;
+mod scheduled;
 mod timeouts;
 /// The processor's matcher, shared so a purge finds exactly what the processor would drop.
 #[path = "../../kachat-transaction-processor/src/word_filter.rs"]
@@ -289,6 +291,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/word-filter/add", post(words::post_word_filter_add))
         .route("/api/word-filter/remove", post(words::post_word_filter_remove))
         .route("/api/word-filter/purge", post(words::post_word_filter_purge))
+        .route("/api/scheduled-posts", get(scheduled::get_scheduled_posts))
         .route("/api/translate-status", get(get_translate_status))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024))
         // No CORS layer (kachat-audits IDX-003): the dashboard is same-origin or
