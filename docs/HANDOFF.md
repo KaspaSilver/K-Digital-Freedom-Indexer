@@ -3,6 +3,9 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
+> **From the K iOS app (2026-12-01), open:** `METRICS_502.md` (`/metrics` answers 502 while
+> every other endpoint works; the apps use it as the liveness check, so fix it to answer 200 again).
+
 > **From the K iOS app (2026-12-01), done:** `NAMES_FEES_30D.md` (`fees.last30d` in
 > `/stats/names` / `/names/activity/stats`, the same as `last7d` over 30 days; K's Usernames stats
 > screen reads it). Also `SCHEDULED_POST_EDITS.md` (`schedule-post` answers 409
