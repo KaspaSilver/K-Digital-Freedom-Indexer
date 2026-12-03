@@ -1,6 +1,7 @@
 # `/metrics` answers 502
 
-**For:** the indexer session. **From:** the K iOS app, 2026-12-01. **Status:** open.
+**For:** the indexer session. **From:** the K iOS app, 2026-12-01. **Status:** done (2026-12-02), 8fdd6d5. Live once the
+KaChat image is rebuilt.
 
 ## What's wrong
 
@@ -25,3 +26,20 @@ with an HTTP error, so one broken endpoint no longer marks the indexer degraded 
 clients (Android, Desktop) may still rely on `/metrics` alone.
 
 When done, add a Status line with the commit.
+
+## Found (2026-12-02)
+
+- `/metrics` is not the webserver's: the proxy sends it to the chat indexer (`kachat-app:8600`).
+  So it fails whenever the chat indexer isn't listening, while the webserver's endpoints
+  (`/stats`, `/broadcast-channels`, message reads) keep answering.
+- It answered 200 again on 2026-12-02. The container was recreated at 00:43 UTC that day, so the
+  logs from 2026-12-01 are gone and the exact cause that day can't be read back.
+- **What was found:** after every restart, the chat indexer took about 2 minutes to open its API.
+  About 1.5 minutes of that was two exact counts done before the API starts (chat messages,
+  4.2 million; blocks, 4 million), each walking its whole partition. `/metrics` answered 502 the
+  whole time. Several restarts or rebuilds in a row would look like a long outage.
+- **Fix (8fdd6d5):** those two counts are approximate at startup, like the other counts. The
+  periodic processor already replaced the message count with the approximate one every tick.
+  The API now opens seconds after a start. The timing is from the 2026-12-02 restart's log; the
+  new build hasn't been timed on the live data yet.
+- The route needs no other change. It stays cheap and unauthenticated.

@@ -1,5 +1,7 @@
 # Scheduled post edits (from the K iOS app, 2026-12-01)
 
+**Status:** done (2026-12-02), 99aa562. Live once the KaChat image is rebuilt.
+
 K now lets a person edit a scheduled post (its text and time) until 2 minutes before it goes
 out. The phone signs the new version on exactly the original's coins, cancels the original
 (`POST /cancel-scheduled-post`), then schedules the new one (`POST /schedule-post`). Only one of
@@ -39,3 +41,26 @@ as today. A cancel after the claim finds no `scheduled` row and answers `NOT_FOU
   still unspent before scheduling the edit, so an original already sent is reported, not
   doubled.
 - A 409 on schedule: the new version stays on the phone, which sends it at its time.
+
+## Done (99aa562)
+
+1. `schedule-post` looks the txId up right after the request's signature and payload checks:
+   - `scheduled`: 200 `scheduled`, as before.
+   - Any other status, `submitting` included: 409 `ALREADY_FINISHED`,
+     `a scheduled post with this txId was already <status>`.
+   - The same answers if another request stores the txId between that check and the insert.
+2. The tick claims each due row as `submitting` before relaying it. Then:
+   - relayed: `submitted`;
+   - the node rejects it: `failed`;
+   - the relay can't be reached: back to `scheduled` for the next tick.
+   - A cancel that lands first wins, and the row is skipped.
+3. A row left `submitting` by a restart mid-relay goes back to `scheduled` when the webserver
+   starts. If it had reached the node, the retry fails instead of sending it twice.
+4. A `submitting` row counts toward the key's 50-post quota and still holds its coins.
+   Clean-up never deletes or empties it.
+5. `GET /api/scheduled-posts` (admin) lists and counts `submitting` too.
+
+Tested on a throwaway database with a fake relay:
+- a due post went `submitting` → `submitted`;
+- a post left `submitting` was due again after a restart;
+- with the relay down, the post went back to `scheduled`.

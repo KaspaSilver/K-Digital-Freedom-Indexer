@@ -3,12 +3,13 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
-> **From the K iOS app (2026-12-02), open, deploy first:** `ROOM_HISTORY_FOREVER.md` (public room
+> **From the K iOS app (2026-12-02), done (f01724b), deploy first:** `ROOM_HISTORY_FOREVER.md` (public room
 > messages are kept for good, like posts: stop the hourly pruner deleting `kachat_broadcasts` and
 > `kachat_room_deletes` after 30 days; every day it runs deletes a day for good).
 
-> **From the K iOS app (2026-12-01), open:** `METRICS_502.md` (`/metrics` answers 502 while
-> every other endpoint works; the apps use it as the liveness check, so fix it to answer 200 again).
+> **From the K iOS app (2026-12-01), done (8fdd6d5):** `METRICS_502.md` (`/metrics` is the chat
+> indexer's; after a restart it answered 502 for about 2 minutes while two full counts ran before
+> its API opened. They're approximate now.)
 
 > **From the K iOS app (2026-12-01), done:** `NAMES_FEES_30D.md` (`fees.last30d` in
 > `/stats/names` / `/names/activity/stats`, the same as `last7d` over 30 days; K's Usernames stats
