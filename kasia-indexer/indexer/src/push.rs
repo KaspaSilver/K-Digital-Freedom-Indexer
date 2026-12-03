@@ -24,14 +24,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, oneshot};
 use tracing::{error, info, warn};
 
-const MAX_WATCHED_ADDRESSES: usize = 256;
-const MAX_WATCHED_GROUP_IDS: usize = 256;
+/// A list sent longer than its limit is cut to it, keeping the first entries
+/// (docs/PUSH_REGISTRATION_LIMITS.md). K sends one blinded id for every other member of every
+/// group, and a group holds up to 50 people: 2,000 is 40 full groups.
+const MAX_WATCHED_ADDRESSES: usize = 1_000;
+const MAX_WATCHED_GROUP_IDS: usize = 2_000;
 const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_LEN_BYTES: usize = 64;
-const MAX_ALIASES: usize = 256;
+const MAX_ALIASES: usize = 1_000;
 /// Address Activity: cap on a device's watch-only address set (its own receive addresses). Bounded
-/// so a single registration can't blow up the global gate set or the per-event device scan.
-const MAX_WATCH_ONLY_ADDRESSES: usize = 200;
+/// so a single registration can't blow up the global gate set or the per-event device scan. A
+/// KasSigner multisig wallet can add a hundred addresses by itself.
+const MAX_WATCH_ONLY_ADDRESSES: usize = 1_000;
 /// Cap on `kaposts_watch_authors` (the KaPosts new-post bell list) per device.
 const MAX_KAPOSTS_WATCH_AUTHORS: usize = 500;
 const MAX_ALIAS_LEN_BYTES: usize = 64;
@@ -209,11 +213,11 @@ impl PushRegistry {
         &mut self,
         token: String,
         platform: String,
-        watched_addresses: Vec<String>,
-        watched_group_ids: Vec<String>,
+        mut watched_addresses: Vec<String>,
+        mut watched_group_ids: Vec<String>,
         capabilities: Vec<String>,
         primary_address: Option<String>,
-        aliases: Vec<String>,
+        mut aliases: Vec<String>,
         watched_broadcast_channels: Vec<String>,
         hidden_broadcast_senders: std::collections::HashMap<String, Vec<String>>,
         kaposts_pubkey: Option<String>,
@@ -230,9 +234,9 @@ impl PushRegistry {
         device_key_binding: Option<DeviceKeyBinding>,
     ) -> anyhow::Result<()> {
         self.metrics.increment_push_register_calls_total();
+        cap_registration_lists(&mut watched_addresses, &mut watched_group_ids, &mut aliases);
         validate_registration_limits(
             &watched_addresses,
-            &watched_group_ids,
             &capabilities,
             &aliases,
         )?;
@@ -554,11 +558,11 @@ impl PushRegistry {
     pub fn update(
         &mut self,
         token: String,
-        watched_addresses: Vec<String>,
-        watched_group_ids: Vec<String>,
+        mut watched_addresses: Vec<String>,
+        mut watched_group_ids: Vec<String>,
         capabilities: Vec<String>,
         primary_address: Option<String>,
-        aliases: Vec<String>,
+        mut aliases: Vec<String>,
         watched_broadcast_channels: Vec<String>,
         hidden_broadcast_senders: std::collections::HashMap<String, Vec<String>>,
         kaposts_pubkey: Option<String>,
@@ -575,9 +579,9 @@ impl PushRegistry {
         device_key_binding: Option<DeviceKeyBinding>,
     ) -> anyhow::Result<()> {
         self.metrics.increment_push_update_calls_total();
+        cap_registration_lists(&mut watched_addresses, &mut watched_group_ids, &mut aliases);
         validate_registration_limits(
             &watched_addresses,
-            &watched_group_ids,
             &capabilities,
             &aliases,
         )?;
@@ -4567,35 +4571,36 @@ fn normalize_platform(platform: String) -> anyhow::Result<String> {
     Ok(normalized)
 }
 
+/// Cut each list to its limit, in the order sent, instead of refusing the registration
+/// (docs/PUSH_REGISTRATION_LIMITS.md). The API checks the signature first, over the lists as sent.
+fn cap_registration_lists(
+    watched_addresses: &mut Vec<String>,
+    watched_group_ids: &mut Vec<String>,
+    aliases: &mut Vec<String>,
+) {
+    for (name, list, max) in [
+        ("watched addresses", watched_addresses, MAX_WATCHED_ADDRESSES),
+        ("watched group ids", watched_group_ids, MAX_WATCHED_GROUP_IDS),
+        ("aliases", aliases, MAX_ALIASES),
+    ] {
+        if list.len() > max {
+            warn!("[PushRegistry] {} {name} sent, kept the first {max}", list.len());
+            list.truncate(max);
+        }
+    }
+}
+
 fn validate_registration_limits(
     watched_addresses: &[String],
-    watched_group_ids: &[String],
     capabilities: &[String],
     aliases: &[String],
 ) -> anyhow::Result<()> {
-    if watched_addresses.len() > MAX_WATCHED_ADDRESSES {
-        anyhow::bail!(
-            "Too many watched addresses: {} (max {})",
-            watched_addresses.len(),
-            MAX_WATCHED_ADDRESSES
-        );
-    }
-    if watched_group_ids.len() > MAX_WATCHED_GROUP_IDS {
-        anyhow::bail!(
-            "Too many watched group ids: {} (max {})",
-            watched_group_ids.len(),
-            MAX_WATCHED_GROUP_IDS
-        );
-    }
     if capabilities.len() > MAX_CAPABILITIES {
         anyhow::bail!(
             "Too many capabilities: {} (max {})",
             capabilities.len(),
             MAX_CAPABILITIES
         );
-    }
-    if aliases.len() > MAX_ALIASES {
-        anyhow::bail!("Too many aliases: {} (max {})", aliases.len(), MAX_ALIASES);
     }
     for capability in capabilities {
         if capability.trim().len() > MAX_CAPABILITY_LEN_BYTES {
@@ -5332,8 +5337,9 @@ fn unix_time_secs() -> u64 {
 mod tests {
     use super::{
         DeviceRegistration, GROUP_V1_CAPABILITY, MAX_ADDRESS_LEN_BYTES, MAX_ALIAS_LEN_BYTES,
-        MAX_ALIASES, MAX_WATCH_ONLY_ADDRESSES, MAX_WATCHED_ADDRESSES, PushRegistry,
-        PushRegistryActor, WalletBinding, address_to_payload, format_kas, normalize_device_token,
+        MAX_ALIASES, MAX_WATCH_ONLY_ADDRESSES, MAX_WATCHED_ADDRESSES, MAX_WATCHED_GROUP_IDS,
+        PushRegistry, PushRegistryActor, WalletBinding, address_to_payload, cap_registration_lists,
+        format_kas, normalize_device_token,
         normalize_platform, normalize_wallet_pubkey, normalize_watch_only_addresses,
         resolve_wallet_binding, token_from_index_key, validate_registration_limits,
     };
@@ -5436,19 +5442,29 @@ mod tests {
     }
 
     #[test]
-    fn validate_registration_limits_rejects_large_vectors() {
-        let addresses = vec!["a".to_string(); MAX_WATCHED_ADDRESSES + 1];
-        let aliases = vec!["b".to_string(); MAX_ALIASES + 1];
-        assert!(validate_registration_limits(&addresses, &[], &[], &[]).is_err());
-        assert!(validate_registration_limits(&[], &[], &[], &aliases).is_err());
+    fn long_lists_are_cut_in_the_order_sent() {
+        let mut addresses: Vec<String> = (0..MAX_WATCHED_ADDRESSES + 5).map(|i| format!("a{i}")).collect();
+        let mut groups: Vec<String> = (0..MAX_WATCHED_GROUP_IDS + 1).map(|i| format!("g{i}")).collect();
+        let mut aliases: Vec<String> = (0..MAX_ALIASES + 1).map(|i| format!("b{i}")).collect();
+        cap_registration_lists(&mut addresses, &mut groups, &mut aliases);
+        assert_eq!(addresses.len(), MAX_WATCHED_ADDRESSES);
+        assert_eq!(addresses.last().unwrap(), &format!("a{}", MAX_WATCHED_ADDRESSES - 1));
+        assert_eq!(groups.len(), MAX_WATCHED_GROUP_IDS);
+        assert_eq!(groups[0], "g0");
+        assert_eq!(aliases.len(), MAX_ALIASES);
+        assert!(validate_registration_limits(&addresses, &[], &aliases).is_ok());
+
+        let mut short = vec!["a".to_string()];
+        cap_registration_lists(&mut short, &mut Vec::new(), &mut Vec::new());
+        assert_eq!(short, vec!["a".to_string()]);
     }
 
     #[test]
     fn validate_registration_limits_rejects_oversized_entries() {
         let long_address = "a".repeat(MAX_ADDRESS_LEN_BYTES + 1);
         let long_alias = "b".repeat(MAX_ALIAS_LEN_BYTES + 1);
-        assert!(validate_registration_limits(&[long_address], &[], &[], &[]).is_err());
-        assert!(validate_registration_limits(&[], &[], &[], &[long_alias]).is_err());
+        assert!(validate_registration_limits(&[long_address], &[], &[]).is_err());
+        assert!(validate_registration_limits(&[], &[], &[long_alias]).is_err());
     }
 
     #[test]
@@ -5472,11 +5488,17 @@ mod tests {
         assert_eq!(payloads.len(), 1);
 
         // Cap: distinct valid addresses beyond the limit are truncated.
-        let many: Vec<String> = (0u8..=255)
-            .map(|i| Address::new(Prefix::Mainnet, Version::PubKey, &[i; 32]).to_string())
+        let many: Vec<String> = (0..MAX_WATCH_ONLY_ADDRESSES as u16 + 10)
+            .map(|i| {
+                let mut key = [0u8; 32];
+                key[..2].copy_from_slice(&i.to_be_bytes());
+                Address::new(Prefix::Mainnet, Version::PubKey, &key).to_string()
+            })
             .collect();
+        let first = many[0].clone();
         let (capped, _) = normalize_watch_only_addresses(many);
         assert_eq!(capped.len(), MAX_WATCH_ONLY_ADDRESSES);
+        assert!(capped.contains(&first));
     }
 
     #[test]

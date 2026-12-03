@@ -87,7 +87,9 @@ pub struct Api {
     metrics: SharedMetrics,
 }
 
-const PUSH_REQUEST_BODY_MAX_BYTES: usize = 64 * 1024;
+/// Push registrations: 2,000 group ids, 1,000 addresses, aliases and watch-only addresses at
+/// about 70 bytes each come to about 400 KB (docs/PUSH_REGISTRATION_LIMITS.md).
+const PUSH_REQUEST_BODY_MAX_BYTES: usize = 512 * 1024;
 
 impl Api {
     #[allow(clippy::too_many_arguments)]
