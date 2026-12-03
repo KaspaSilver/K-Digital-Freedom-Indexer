@@ -3,7 +3,7 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
-> **From the K iOS app (2026-12-03), open:** `PUSH_REGISTRATION_LIMITS.md` (a registration over 256 group ids,
+> **From the K iOS app (2026-12-03), done (9f07234):** `PUSH_REGISTRATION_LIMITS.md` (a registration over 256 group ids,
 > chats or aliases is refused whole, so people in many groups get no pushes: raise the limits and cut instead).
 
 > **From the K iOS app (2026-12-02), done (f01724b), deploy first:** `ROOM_HISTORY_FOREVER.md` (public room
