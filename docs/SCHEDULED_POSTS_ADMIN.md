@@ -10,9 +10,9 @@ The public `GET /scheduled-posts?pubkey=` lists one key's queue. This lists the 
 ## Admin API (kachat-admin, behind the panel's `/kachat/api` proxy)
 
 ```
-GET /api/scheduled-posts?status=<scheduled|submitted|failed|cancelled|all>&limit=25&offset=0
+GET /api/scheduled-posts?status=<scheduled|submitting|submitted|failed|cancelled|all>&limit=25&offset=0
   -> { "total": 12,
-       "counts": { "scheduled": 3, "submitted": 8, "failed": 1, "cancelled": 0 },
+       "counts": { "scheduled": 3, "submitting": 0, "submitted": 8, "failed": 1, "cancelled": 0 },
        "items": [ { "tx_id": "<hex>", "sender_pubkey": "<hex>", "not_before": 1764600000000,
                     "created_at": 1764500000000, "status": "scheduled", "submitted_at": null,
                     "error": null, "post_content": "text or null" } ] }
@@ -21,7 +21,9 @@ GET /api/scheduled-posts?status=<scheduled|submitted|failed|cancelled|all>&limit
 
 - `status` defaults to `all`. `limit` defaults to 25 and is held to 1–100.
 - `total` counts the rows matching the filter. `counts` covers the whole table.
-- **Order:** posts still `scheduled` first, soonest `not_before` first. Then the rest, most recent
+- `submitting` (added 2026-12-02, SCHEDULED_POST_EDITS.md): the scheduler is relaying the post
+  right now. It lasts seconds, so it is almost always 0.
+- **Order:** posts still `scheduled` or `submitting` first, soonest `not_before` first. Then the rest, most recent
   first, by `submitted_at`, or `not_before` when that is null.
 - Times are ms, as stored.
 - `sender_pubkey` is compressed hex (`02`/`03` + x), as in `/api/moderation/recent`. A key stored

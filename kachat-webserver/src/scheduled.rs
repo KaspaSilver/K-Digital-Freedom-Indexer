@@ -512,6 +512,11 @@ async fn schedule_post(
 
     let tx_id_bytes = hex::decode(&tx_id).map_err(|_| bad_request("txId is not hex"))?;
     let pubkey_bytes = hex::decode(&pubkey).map_err(|_| bad_request("pubkey is not hex"))?;
+    // A txId seen before: a retry of a waiting post is answered as before; a finished one is
+    // refused, never answered "scheduled" (SCHEDULED_POST_EDITS.md).
+    if let Some(status) = existing_status(state, &tx_id_bytes).await? {
+        return answer_existing(tx_id, req.not_before, &status);
+    }
     let preview = payload_preview(&payload);
     let address = pubkey_address(network_prefix(), &pubkey).ok_or_else(|| bad_request("pubkey is not a public key"))?;
     let inputs = tx_outpoints(&req.transaction).ok_or_else(|| bad_request("transaction does not decode"))?;
@@ -535,7 +540,7 @@ async fn schedule_post(
     //    may back two waiting posts.
     let waiting = sqlx::query(
         "SELECT encode(tx_id, 'hex') AS tid, transaction_json FROM k_scheduled_posts \
-         WHERE pubkey = $1 AND status = 'scheduled' AND tx_id <> $2",
+         WHERE pubkey = $1 AND status IN ('scheduled', 'submitting') AND tx_id <> $2",
     )
     .bind(&pubkey_bytes)
     .bind(&tx_id_bytes)
@@ -593,8 +598,14 @@ async fn schedule_post(
     .execute(&state.scheduled_pool)
     .await;
 
-    if let Err(e) = res {
-        return Err(storage_error(e));
+    match res {
+        Err(e) => return Err(storage_error(e)),
+        // Stored by another request since the check above.
+        Ok(r) if r.rows_affected() == 0 => {
+            let status = existing_status(state, &tx_id_bytes).await?.unwrap_or_else(|| "scheduled".to_string());
+            return answer_existing(tx_id, req.not_before, &status);
+        }
+        Ok(_) => {}
     }
 
     Ok(Json(ScheduleAck {
@@ -602,6 +613,33 @@ async fn schedule_post(
         not_before: req.not_before,
         status: "scheduled".to_string(),
     }))
+}
+
+async fn existing_status(state: &Arc<AppState>, tx_id: &[u8]) -> Result<Option<String>, (StatusCode, Json<ApiError>)> {
+    sqlx::query_scalar("SELECT status FROM k_scheduled_posts WHERE tx_id = $1")
+        .bind(tx_id)
+        .fetch_optional(&state.scheduled_pool)
+        .await
+        .map_err(storage_error)
+}
+
+/// The answer for a txId that already has a row: 200 `scheduled` while it still waits (the
+/// same request again), else 409 `ALREADY_FINISHED`.
+fn answer_existing(
+    tx_id: String,
+    not_before: i64,
+    status: &str,
+) -> Result<Json<ScheduleAck>, (StatusCode, Json<ApiError>)> {
+    if status == "scheduled" {
+        return Ok(Json(ScheduleAck { tx_id, not_before, status: "scheduled".to_string() }));
+    }
+    Err((
+        StatusCode::CONFLICT,
+        Json(ApiError {
+            error: format!("a scheduled post with this txId was already {status}"),
+            code: "ALREADY_FINISHED".to_string(),
+        }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -740,14 +778,27 @@ pub async fn handle_cancel_scheduled_post(
 
 // ------------------------------------------------------------------ scheduler ---
 
-/// Start the per-minute scheduler that broadcasts due scheduled posts. Idempotent submission is
-/// guarded by a status transition (only `scheduled` rows are picked up, and each is flipped to
-/// `submitted`/`failed` after the attempt). A transient relay/network error leaves the row
-/// `scheduled` so the next tick retries; a node rejection is terminal (`failed`, no retry) per §5.10.
+/// Start the per-minute scheduler that broadcasts due scheduled posts. Each due `scheduled` row
+/// is claimed as `submitting` before it is relayed, so a cancel can no longer succeed after the
+/// relay (SCHEDULED_POST_EDITS.md); then `submitted` on success. A transient relay/network
+/// error puts the row back to `scheduled` so the next tick retries; a node rejection is terminal
+/// (`failed`, no retry) per §5.10.
 pub fn spawn_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
         // Start connecting to the node now, not on the first /schedule-post.
         let _ = node();
+        // A claim outlives its tick only if the process stopped mid-relay: retry it. Had it
+        // reached the node, the retry fails (its coins are spent) instead of sending it twice.
+        match sqlx::query("UPDATE k_scheduled_posts SET status='scheduled' WHERE status='submitting'")
+            .execute(&state.scheduled_pool)
+            .await
+        {
+            Ok(r) if r.rows_affected() > 0 => {
+                tracing::warn!("[scheduled] {} post(s) left submitting by a restart are due again", r.rows_affected())
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("[scheduled] cannot reset submitting posts: {e}"),
+        }
         // Small initial delay so the API + node connection settle after startup.
         tokio::time::sleep(Duration::from_secs(20)).await;
         loop {
@@ -825,6 +876,16 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
                 continue;
             }
         }
+        // Claim it: a cancel that landed since the select wins, and none can win after this.
+        let claimed = sqlx::query(
+            "UPDATE k_scheduled_posts SET status='submitting' WHERE tx_id=$1 AND status='scheduled'",
+        )
+        .bind(hex::decode(&tid).unwrap_or_default())
+        .execute(&state.scheduled_pool)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            continue;
+        }
         let body = serde_json::json!({ "transaction": inner_tx(&transaction) });
         let mut rb = state.http.post(&submit_url).json(&body);
         if let Some(s) = &secret {
@@ -834,7 +895,7 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
             Ok(resp) if resp.status().is_success() => {
                 let _ = sqlx::query(
                     "UPDATE k_scheduled_posts SET status='submitted', submitted_at=$2, error=NULL \
-                     WHERE tx_id=$1 AND status='scheduled'",
+                     WHERE tx_id=$1 AND status='submitting'",
                 )
                 .bind(hex::decode(&tid).unwrap_or_default())
                 .bind(now_ms())
@@ -854,7 +915,13 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
                 mark_failed(state, &tid, &format!("submit rejected: {msg}")).await;
             }
             Err(e) => {
-                // Relay unreachable — transient; leave 'scheduled' so the next tick retries.
+                // Relay unreachable — transient; back to 'scheduled' so the next tick retries.
+                let _ = sqlx::query(
+                    "UPDATE k_scheduled_posts SET status='scheduled' WHERE tx_id=$1 AND status='submitting'",
+                )
+                .bind(hex::decode(&tid).unwrap_or_default())
+                .execute(&state.scheduled_pool)
+                .await;
                 tracing::warn!("[scheduled] relay unreachable for {tid}, will retry: {e}");
             }
         }
@@ -864,10 +931,12 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
 
 /// Retention: finished rows go after `KEEP_FINISHED_MS` (by when they were submitted, else
 /// when they were due), and a finished row's transaction bytes are dropped at once: only a
-/// `scheduled` row is ever sent. `transaction_json` is NOT NULL, so it is emptied.
+/// `scheduled` row is ever sent (claimed as `submitting` first). `transaction_json` is NOT NULL,
+/// so it is emptied.
 async fn prune(state: &Arc<AppState>, now: i64) {
     let deleted = sqlx::query(
-        "DELETE FROM k_scheduled_posts WHERE status <> 'scheduled' AND COALESCE(submitted_at, not_before) < $1",
+        "DELETE FROM k_scheduled_posts WHERE status NOT IN ('scheduled', 'submitting') \
+         AND COALESCE(submitted_at, not_before) < $1",
     )
     .bind(now - KEEP_FINISHED_MS)
     .execute(&state.scheduled_pool)
@@ -878,7 +947,8 @@ async fn prune(state: &Arc<AppState>, now: i64) {
         Err(e) => tracing::warn!("[scheduled] prune failed: {e}"),
     }
     if let Err(e) = sqlx::query(
-        "UPDATE k_scheduled_posts SET transaction_json = '' WHERE status <> 'scheduled' AND transaction_json <> ''",
+        "UPDATE k_scheduled_posts SET transaction_json = '' \
+         WHERE status NOT IN ('scheduled', 'submitting') AND transaction_json <> ''",
     )
     .execute(&state.scheduled_pool)
     .await
@@ -890,7 +960,8 @@ async fn prune(state: &Arc<AppState>, now: i64) {
 async fn mark_failed(state: &Arc<AppState>, tid_hex: &str, error: &str) {
     let truncated: String = error.chars().take(400).collect();
     let _ = sqlx::query(
-        "UPDATE k_scheduled_posts SET status='failed', error=$2 WHERE tx_id=$1 AND status='scheduled'",
+        "UPDATE k_scheduled_posts SET status='failed', error=$2 \
+         WHERE tx_id=$1 AND status IN ('scheduled', 'submitting')",
     )
     .bind(hex::decode(tid_hex).unwrap_or_default())
     .bind(truncated)
@@ -921,6 +992,18 @@ mod tests {
         );
         let id = tx.id().to_string();
         (tx, id)
+    }
+
+    #[test]
+    fn a_seen_tx_id_is_scheduled_only_while_it_waits() {
+        let ok = answer_existing("aa".into(), 5, "scheduled").unwrap();
+        assert_eq!((ok.0.status.as_str(), ok.0.not_before), ("scheduled", 5));
+        for status in ["submitting", "submitted", "failed", "cancelled"] {
+            let (code, Json(err)) = answer_existing("aa".into(), 5, status).err().unwrap();
+            assert_eq!(code, StatusCode::CONFLICT);
+            assert_eq!(err.code, "ALREADY_FINISHED");
+            assert_eq!(err.error, format!("a scheduled post with this txId was already {status}"));
+        }
     }
 
     #[test]

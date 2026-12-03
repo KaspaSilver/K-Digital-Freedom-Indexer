@@ -10,7 +10,7 @@ use sqlx::Row;
 
 use crate::{ApiError, AppState};
 
-const STATUSES: [&str; 4] = ["scheduled", "submitted", "failed", "cancelled"];
+const STATUSES: [&str; 5] = ["scheduled", "submitting", "submitted", "failed", "cancelled"];
 
 #[derive(Deserialize)]
 pub struct ScheduledQuery {
@@ -37,6 +37,8 @@ pub struct ScheduledItem {
 #[derive(Serialize, Default)]
 pub struct StatusCounts {
     scheduled: i64,
+    /// Being relayed right now (claimed by the scheduler's tick; seconds at most).
+    submitting: i64,
     submitted: i64,
     failed: i64,
     cancelled: i64,
@@ -55,7 +57,7 @@ fn compressed_key(pk: &[u8]) -> String {
     if pk.len() == 32 { format!("02{}", hex::encode(pk)) } else { hex::encode(pk) }
 }
 
-/// GET /api/scheduled-posts: waiting posts first, soonest first; then the finished ones, most
+/// GET /api/scheduled-posts: waiting posts (and any being relayed) first, soonest first; then the finished ones, most
 /// recent first (by `submitted_at`, else `not_before`). Never sends `transaction_json`.
 pub async fn get_scheduled_posts(
     State(state): State<AppState>,
@@ -67,7 +69,7 @@ pub async fn get_scheduled_posts(
     if let Some(s) = &status
         && !STATUSES.contains(&s.as_str())
     {
-        return Err(ApiError::bad_request("status must be scheduled, submitted, failed, cancelled or all"));
+        return Err(ApiError::bad_request("status must be scheduled, submitting, submitted, failed, cancelled or all"));
     }
 
     let mut counts = StatusCounts::default();
@@ -79,6 +81,7 @@ pub async fn get_scheduled_posts(
         let n: i64 = r.get("n");
         match r.get::<String, _>("status").as_str() {
             "scheduled" => counts.scheduled = n,
+            "submitting" => counts.submitting = n,
             "submitted" => counts.submitted = n,
             "failed" => counts.failed = n,
             "cancelled" => counts.cancelled = n,
@@ -88,19 +91,20 @@ pub async fn get_scheduled_posts(
     let total = match &status {
         Some(s) => match s.as_str() {
             "scheduled" => counts.scheduled,
+            "submitting" => counts.submitting,
             "submitted" => counts.submitted,
             "failed" => counts.failed,
             _ => counts.cancelled,
         },
-        None => counts.scheduled + counts.submitted + counts.failed + counts.cancelled,
+        None => counts.scheduled + counts.submitting + counts.submitted + counts.failed + counts.cancelled,
     };
 
     // `$1 IS NULL` = every status.
     let rows = sqlx::query(
         "SELECT tx_id, pubkey, not_before, created_at, status, submitted_at, error, post_content \
          FROM k_scheduled_posts WHERE $1::TEXT IS NULL OR status = $1 \
-         ORDER BY status <> 'scheduled', \
-                  CASE WHEN status = 'scheduled' THEN not_before END, \
+         ORDER BY status NOT IN ('scheduled', 'submitting'), \
+                  CASE WHEN status IN ('scheduled', 'submitting') THEN not_before END, \
                   COALESCE(submitted_at, not_before) DESC, tx_id \
          LIMIT $2 OFFSET $3",
     )
