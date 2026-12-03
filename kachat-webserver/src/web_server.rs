@@ -2572,7 +2572,7 @@ async fn handle_chess_tournaments(
 
 /// GET /broadcast-channels - the public chat rooms this indexer tracks right now (the admin
 /// dashboard's list, else the defaults). Apps use it so a room added here gets the indexer's
-/// 30-day history, retention and push even when the app doesn't ship it as a default room.
+/// history and push even when the app doesn't ship it as a default room.
 async fn handle_broadcast_channels(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(app_state): State<Arc<AppState>>,

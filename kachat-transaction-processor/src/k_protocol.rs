@@ -48,7 +48,7 @@ pub const DEFAULT_BROADCAST_CHANNELS: [&str; 17] = [
     "kaspa-romania",
     "kaspa-russian",
     // 5.1: not a chat room but the transport for Chess Tournaments. Tracking it lets a phone
-    // opening Chess see the last 30 days of tournaments via /get-broadcasts.
+    // opening Chess see past tournaments via /get-broadcasts.
     "chess-arena",
     // KaPlay's bot games, one result per game, for the per-bot leaderboards. Never pruned.
     "chess-bots",

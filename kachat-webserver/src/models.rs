@@ -689,7 +689,7 @@ pub struct BroadcastMessage {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BroadcastChannelsResponse {
-    /// Normalized room names (lowercase) this indexer indexes now; it keeps each 30 days.
+    /// Normalized room names (lowercase) this indexer indexes now; their messages are kept for good.
     pub channels: Vec<String>,
 }
 

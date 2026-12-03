@@ -85,8 +85,8 @@ struct Args {
 
     #[arg(
         long,
-        help = "Days to retain KaChat broadcasts before pruning (default 30)",
-        default_value_t = 30
+        help = "Days to keep public room messages; 0 (the default) keeps them for good",
+        default_value_t = 0
     )]
     broadcast_retention_days: u64,
 }
@@ -344,11 +344,11 @@ async fn main() -> Result<()> {
         reindex::startup_catch_up(&catch_up_pool, catch_up_sender).await;
     });
 
-    // Broadcast retention pruner: broadcasts are ephemeral channel chatter, so drop rows older
-    // than the retention window (default 3 days). Runs immediately, then hourly. Detached — it
-    // loops forever and only stops at process exit. KaPlay's rows (`chess-arena`, `chess-bots`,
-    // `kplay-arcade`) are kept for good: the all-time chess, bot and arcade boards are replayed
-    // from them (CHESS_BOT_LEADERBOARD.md, KPLAY_ARCADE_LEADERBOARD.md).
+    // Room clean-up, at start and then hourly. Detached: it loops forever and only stops at
+    // process exit. Room messages are kept for good, like posts (ROOM_HISTORY_FOREVER.md);
+    // `--broadcast-retention-days` above 0 prunes them by age again. KaPlay's rows
+    // (`chess-arena`, `chess-bots`, `kplay-arcade`) are always kept: the all-time chess, bot and
+    // arcade boards are replayed from them (CHESS_BOT_LEADERBOARD.md, KPLAY_ARCADE_LEADERBOARD.md).
     let prune_pool = database.pool().clone();
     let retention_days = args.broadcast_retention_days;
     let _prune_handle = tokio::spawn(async move {
@@ -358,15 +358,11 @@ async fn main() -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let cutoff = now_ms - retention_ms;
+            // 0 = never by age (a cutoff of now would delete everything).
+            let cutoff = (retention_days > 0).then(|| now_ms - retention_ms);
             // Recovered transactions (reindex.rs): a week after a worker consumed them. One never
             // consumed (it keeps failing) goes after 30 days, so the table can't grow for ever;
             // until then every start queues it again (IDX-038).
-            // Sender deletes: kept as long as the room messages they could remove.
-            let _ = sqlx::query("DELETE FROM kachat_room_deletes WHERE block_time < $1")
-                .bind(cutoff)
-                .execute(&prune_pool)
-                .await;
             let _ = sqlx::query(
                 "DELETE FROM kachat_recovered_transactions \
                  WHERE (consumed_at IS NOT NULL AND inserted_at < $1) OR inserted_at < $2",
@@ -375,20 +371,28 @@ async fn main() -> Result<()> {
             .bind(now_ms - 30 * 86_400_000)
             .execute(&prune_pool)
             .await;
-            match sqlx::query(
-                "DELETE FROM kachat_broadcasts WHERE block_time < $1 AND channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade')",
-            )
+            if let Some(cutoff) = cutoff {
+                // Sender deletes: kept as long as the room messages they could remove, or a
+                // re-read of the chain would bring a deleted message back.
+                let _ = sqlx::query("DELETE FROM kachat_room_deletes WHERE block_time < $1")
+                    .bind(cutoff)
+                    .execute(&prune_pool)
+                    .await;
+                match sqlx::query(
+                    "DELETE FROM kachat_broadcasts WHERE block_time < $1 AND channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade')",
+                )
                 .bind(cutoff)
                 .execute(&prune_pool)
                 .await
-            {
-                Ok(r) if r.rows_affected() > 0 => info!(
-                    "Broadcast retention: pruned {} rows older than {} days",
-                    r.rows_affected(),
-                    retention_days
-                ),
-                Ok(_) => {}
-                Err(e) => error!("Broadcast retention prune failed: {}", e),
+                {
+                    Ok(r) if r.rows_affected() > 0 => info!(
+                        "Broadcast retention: pruned {} rows older than {} days",
+                        r.rows_affected(),
+                        retention_days
+                    ),
+                    Ok(_) => {}
+                    Err(e) => error!("Broadcast retention prune failed: {}", e),
+                }
             }
             // Pictures stored before the room gate refused them (docs/ROOM_IMAGES.md).
             match sqlx::query(

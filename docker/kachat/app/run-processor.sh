@@ -1,5 +1,6 @@
 #!/bin/sh
-# KaChat protocol processor (KaPosts + broadcasts) + heartbeat + retention pruner.
+# KaChat protocol processor (KaPosts + broadcasts) + heartbeat + room clean-up.
+# Room messages are kept for good: --broadcast-retention-days 0 (ROOM_HISTORY_FOREVER.md).
 # DB password comes from env DB_PASSWORD (kept off the command line, kachat-audits IDX-011).
 # Public-chat sender checks ask the node over wRPC: KASPA_NODE_WBORSH_URL (XP-012).
 export KASPA_NODE_WBORSH_URL="${KASPA_NODE_WBORSH_URL:-ws://${KASPA_NODE_ADDRESS}:${KASPA_NODE_PORT}}"
@@ -8,4 +9,4 @@ exec /app/kachat-transaction-processor \
   --db-host localhost --db-port "${DB_PORT}" --db-name "${DB_NAME}" \
   --db-user "${DB_USER}" \
   --db-max-connections 10 --workers 4 --channel transaction_channel \
-  --retry-attempts 3 --retry-delay 1000 --broadcast-retention-days 30
+  --retry-attempts 3 --retry-delay 1000 --broadcast-retention-days 0
