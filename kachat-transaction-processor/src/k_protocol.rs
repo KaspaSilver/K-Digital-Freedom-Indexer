@@ -339,6 +339,21 @@ pub fn carries_image(content: &str) -> bool {
         || BASE64.get_or_init(|| regex::Regex::new(IMAGE_BASE64_PATTERN).expect("valid pattern")).is_match(content)
 }
 
+/// A link to a kasanova site (`cdn.kasanova.io/…`, `kasanova.app`, …), not the bare word. Read
+/// case-insensitively; Postgres reads the same pattern (`~*`) in the processor's cleanup, so both
+/// find the same posts.
+pub const KASANOVA_LINK_PATTERN: &str = "(^|[^a-z0-9_-])kasanova\\.[a-z]{2,}([^a-z0-9_-]|$)";
+
+/// Whether a post's or room message's text links to kasanova. Neither is stored
+/// (docs/KASANOVA_LINKS.md).
+pub fn has_kasanova_link(text: &str) -> bool {
+    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    LINK.get_or_init(|| {
+        regex::RegexBuilder::new(KASANOVA_LINK_PATTERN).case_insensitive(true).build().expect("valid pattern")
+    })
+    .is_match(text)
+}
+
 /// Whether `c` is a "drawing" glyph used to build text-as-image art (see [`MIN_ART_GLYPHS`]).
 fn is_image_art_glyph(c: char) -> bool {
     matches!(c as u32,
@@ -1250,6 +1265,13 @@ impl KProtocolProcessor {
                 info!("KaPosts tx {} not stored: word filter", transaction_id);
                 return Ok(());
             }
+            // Posts, replies, quotes, edits and polls; a profile broadcast is not a post.
+            if !matches!(action_type, KActionType::Broadcast(_))
+                && action_texts(&action_type).iter().any(|t| has_kasanova_link(t))
+            {
+                info!("Post tx {} not stored: kasanova link", transaction_id);
+                return Ok(());
+            }
             match action_type {
                 KActionType::Broadcast(k_broadcast) => {
                     self.save_k_broadcast_to_database(transaction, k_broadcast)
@@ -1407,6 +1429,10 @@ impl KProtocolProcessor {
         // Pictures: apps show them as a wall of text (docs/ROOM_IMAGES.md).
         if carries_image(content) {
             info!("Broadcast {} on #{} not stored: carries a picture", transaction_id, channel);
+            return Ok(BcastOutcome::Done);
+        }
+        if has_kasanova_link(content) {
+            info!("Broadcast {} on #{} not stored: kasanova link", transaction_id, channel);
             return Ok(BcastOutcome::Done);
         }
 
@@ -4398,6 +4424,29 @@ mod broadcast_channel_tests {
             r#"{"type":"reply","text":"nice picture","replyToPreview":"photo.jpg"}"#,
         ] {
             assert!(!carries_image(content), "{content}");
+        }
+    }
+
+    #[test]
+    fn kasanova_links_are_found() {
+        for text in [
+            "bet $250M https://cdn.kasanova.io/social/images/2649/d1f7.jpg",
+            "https://kasanova.app",
+            "see KASANOVA.IO now",
+            "(www.Kasanova.io)",
+            // A room reply, as stored.
+            r#"{"type":"reply","replyToId":"df66","text":"You could see https:\/\/kasanova.app"}"#,
+        ] {
+            assert!(has_kasanova_link(text), "{text}");
+        }
+        for text in [
+            "#kasanova Hey 👋",
+            "I just tipped you from Kasanova ☺️",
+            "https://x.com/kasanovawallet/status/2125764257887498696",
+            "notkasanova.io",
+            "kasanova.",
+        ] {
+            assert!(!has_kasanova_link(text), "{text}");
         }
     }
 

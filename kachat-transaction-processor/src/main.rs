@@ -409,6 +409,37 @@ async fn main() -> Result<()> {
                 Ok(_) => {}
                 Err(e) => error!("Room picture cleanup failed: {}", e),
             }
+            // Posts and room messages with a kasanova link stored before the gates refused them
+            // (docs/KASANOVA_LINKS.md). Posts are tombstoned so a reindex never stores them again.
+            match sqlx::query_scalar::<_, i64>(
+                "WITH gone AS (DELETE FROM k_contents WHERE message_text ~* $1 RETURNING transaction_id), \
+                 tombstones AS (INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
+                   SELECT transaction_id, $2 FROM gone ON CONFLICT (transaction_id) DO NOTHING) \
+                 SELECT COUNT(*) FROM gone",
+            )
+            .bind(k_protocol::KASANOVA_LINK_PATTERN)
+            .bind(now_ms)
+            .fetch_one(&prune_pool)
+            .await
+            {
+                Ok(n) if n > 0 => info!("Kasanova links: removed {} stored post(s)", n),
+                Ok(_) => {}
+                Err(e) => error!("Kasanova link cleanup failed: {}", e),
+            }
+            match sqlx::query(
+                "DELETE FROM kachat_broadcasts WHERE channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
+                 AND content ~* $1",
+            )
+            .bind(k_protocol::KASANOVA_LINK_PATTERN)
+            .execute(&prune_pool)
+            .await
+            {
+                Ok(r) if r.rows_affected() > 0 => {
+                    info!("Kasanova links: removed {} stored room message(s)", r.rows_affected())
+                }
+                Ok(_) => {}
+                Err(e) => error!("Kasanova link room cleanup failed: {}", e),
+            }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
