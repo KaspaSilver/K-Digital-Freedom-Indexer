@@ -96,6 +96,10 @@ impl BlockCompactHeaderPartition {
         Ok(self.0.inner().len()?)
     }
 
+    pub fn approximate_len(&self) -> usize {
+        self.0.approximate_len()
+    }
+
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.0.inner().is_empty()?)
     }

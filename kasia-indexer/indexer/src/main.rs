@@ -310,15 +310,20 @@ async fn main() -> anyhow::Result<()> {
 
     let push_registered_devices = device_registration_partition.approximate_len() as u64;
 
+    // Every count here is approximate: an exact `len()` walks the whole partition, and the
+    // chat messages' and blocks' took about 1.5 minutes on mainnet, all before the API listens,
+    // so /metrics (the apps' liveness check) answered 502 that long after each restart
+    // (METRICS_502.md). The periodic processor resets the message count to the approximate one
+    // every tick anyway.
     let metrics = create_shared_metrics_from_snapshot(IndexerMetricsSnapshot {
         handshakes_by_sender: handshake_by_sender_partition.approximate_len() as u64,
         uniq_handshakes_by_receiver: tx_id_to_handshake_partition.approximate_len() as u64,
         payments_by_sender: payment_by_sender_partition.approximate_len() as u64,
         uniq_payments_by_receiver: tx_id_to_payment_partition.approximate_len() as u64,
-        contextual_messages: contextual_message_partition.len()? as u64,
+        contextual_messages: contextual_message_partition.approximate_len() as u64,
         group_messages: group_message_by_blinded_group_id_partition.approximate_len() as u64,
         group_controls: tx_id_to_group_control_partition.approximate_len() as u64,
-        blocks_processed: block_compact_header_partition.len()? as u64,
+        blocks_processed: block_compact_header_partition.approximate_len() as u64,
         latest_block: metadata_partition
             .get_latest_block_cursor_rtx(&tx_keyspace.read_tx())?
             .unwrap_or_default()
