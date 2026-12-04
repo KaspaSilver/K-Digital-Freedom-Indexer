@@ -3004,7 +3004,7 @@ impl PushDispatcher {
                         continue;
                     }
                     let (payload, data) =
-                        broadcast_push(&channel, &subtitle, &body, &tx_id, mention.then_some(sender_address.as_str()));
+                        broadcast_push(&channel, &subtitle, &body, &tx_id, &sender_address, mention);
                     self.deliver(tokens, &payload, &data, Some(&tx_id), true).await;
                 }
                 Ok(())
@@ -5155,15 +5155,18 @@ fn normalize_kaposts_blocked(
 }
 
 /// A room push: the APNs payload and its FCM data mirror (Android builds the notification from
-/// these fields). `mention_sender`: a room @mention, which carries `mention: true` and the
-/// sender's address (ROOM_MENTION_PUSHES.md).
+/// these fields). Every one carries the sender's address, for the sender's picture and name
+/// (ROOM_PUSH_SENDER.md); only a room @mention carries `mention: true` (ROOM_MENTION_PUSHES.md),
+/// which is what lets it through a muted room's bell.
 fn broadcast_push(
     channel: &str,
     subtitle: &str,
     body: &str,
     tx_id: &str,
-    mention_sender: Option<&str>,
+    sender: &str,
+    mention: bool,
 ) -> (ExtensionPayload, BTreeMap<String, String>) {
+    let sender = Some(sender.trim()).filter(|s| !s.is_empty());
     let payload = ExtensionPayload {
         aps: ExtensionAps {
             alert: ExtensionAlert {
@@ -5181,8 +5184,8 @@ fn broadcast_push(
         post_id: None,
         kaposts_kind: None,
         actor_pubkey: None,
-        mention: mention_sender.map(|_| true),
-        sender: mention_sender.map(str::to_string),
+        mention: mention.then_some(true),
+        sender: sender.map(str::to_string),
     };
     let mut data = BTreeMap::new();
     data.insert("type".to_string(), "broadcast".to_string());
@@ -5192,8 +5195,10 @@ fn broadcast_push(
     data.insert("body".to_string(), body.to_string());
     data.insert("thread_id".to_string(), format!("broadcast:{channel}"));
     data.insert("tx_id".to_string(), tx_id.to_string());
-    if let Some(sender) = mention_sender {
+    if mention {
         data.insert("mention".to_string(), "true".to_string());
+    }
+    if let Some(sender) = sender {
         data.insert("sender".to_string(), sender.to_string());
     }
     (payload, data)
@@ -6372,7 +6377,7 @@ mod kaposts_watch_tests {
         assert_eq!(rung, vec!["aa".repeat(32)]);
         assert!(registry.tokens_for_room_mention(&[], &sender).unwrap().is_empty());
 
-        let (payload, data) = broadcast_push("general", "kaspa:qq…xx", "@bob hi", "ab", Some(&sender));
+        let (payload, data) = broadcast_push("general", "kaspa:qq…xx", "@bob hi", "ab", &sender, true);
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["mention"], true);
         assert_eq!(json["sender"], sender.as_str());
@@ -6381,11 +6386,17 @@ mod kaposts_watch_tests {
         assert_eq!(data["mention"], "true");
         assert_eq!(data["sender"], sender);
         assert_eq!(data["type"], "broadcast");
-        // The ordinary room push carries neither.
-        let (payload, data) = broadcast_push("general", "kaspa:qq…xx", "hi", "ab", None);
+        // The ordinary room push carries the sender, never `mention` (ROOM_PUSH_SENDER.md).
+        let (payload, data) = broadcast_push("general", "kaspa:qq…xx", "hi", "ab", &sender, false);
         let json = serde_json::to_value(&payload).unwrap();
-        assert!(json.get("mention").is_none() && json.get("sender").is_none());
+        assert!(json.get("mention").is_none());
+        assert_eq!(json["sender"], sender.as_str());
         assert!(!data.contains_key("mention"));
+        assert_eq!(data["sender"], sender);
+        // No sender known: neither field.
+        let (payload, data) = broadcast_push("general", "kaspa:qq…xx", "hi", "ab", " ", false);
+        assert!(serde_json::to_value(&payload).unwrap().get("sender").is_none());
+        assert!(!data.contains_key("sender"));
     }
 
     #[test]
