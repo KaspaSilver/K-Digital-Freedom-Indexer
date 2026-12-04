@@ -3,6 +3,9 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
+> **From the K iOS app (2026-12-03), open:** `ROOM_PUSH_SENDER.md` (send `sender`, the sender's address, in every
+> public chat push, not only mentions: K's notifications show the sender's picture).
+
 > **From the K iOS app (2026-12-03), done (9f07234):** `PUSH_REGISTRATION_LIMITS.md` (a registration over 256 group ids,
 > chats or aliases is refused whole, so people in many groups get no pushes: raise the limits and cut instead).
 
