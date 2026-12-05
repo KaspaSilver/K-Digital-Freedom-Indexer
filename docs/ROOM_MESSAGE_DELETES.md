@@ -68,3 +68,15 @@ change makes it complete:
 - the absence check cleans up everyone else.
 
 Add a Status note here with the commit when done.
+
+## Since 2026-12-05 (docs/AUDIT_2026-12-05.md)
+
+- **Reactions and edits by index:** each reaction and edit is stored with its target
+  (`kachat_broadcasts.target_tx`, indexed). A delete removes them by it, instead of reading the
+  whole room with `ILIKE` (rooms are kept for good, so that scan only grew). Rows stored before
+  are filled in once at start (51 on the live data).
+- **A message and its delete at the same moment:** a room message is checked for a delete again
+  after it is saved, as posts are. One processed on another worker at the same time could leave
+  the message stored and pushed.
+- **A delete, reaction or edit whose `targetTxId` is missing or not a tx id** is not stored. It
+  was stored and pushed as if it were text.

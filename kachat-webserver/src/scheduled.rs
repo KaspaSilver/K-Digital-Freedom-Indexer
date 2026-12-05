@@ -332,6 +332,15 @@ async fn unspent_outpoints(address: &Address) -> Result<HashSet<Outpoint>, Strin
     if !node.is_connected() {
         return Err("node not connected".to_string());
     }
+    // A node still syncing lists coins it hasn't caught up on: a due post could be failed as
+    // "already spent" against it.
+    let synced = tokio::time::timeout(NODE_CALL_TIMEOUT, node.get_sync_status())
+        .await
+        .map_err(|_| "getSyncStatus timed out".to_string())?
+        .map_err(|e| format!("getSyncStatus: {e}"))?;
+    if !synced {
+        return Err("node is not synced".to_string());
+    }
     let entries = tokio::time::timeout(NODE_CALL_TIMEOUT, node.get_utxos_by_addresses(vec![address.clone()]))
         .await
         .map_err(|_| "getUtxosByAddresses timed out".to_string())?
@@ -340,6 +349,29 @@ async fn unspent_outpoints(address: &Address) -> Result<HashSet<Outpoint>, Strin
         .into_iter()
         .map(|e| (e.outpoint.transaction_id.to_string().to_lowercase(), e.outpoint.index))
         .collect())
+}
+
+/// Whether transaction `tid` already reached the node: in its mempool, or accepted (an output of
+/// it is an unspent coin of the key's address, where a post pays its change). A relay that timed
+/// out after the node took the post left it waiting, and its spent coins then failed it.
+async fn already_sent(tid: &str, unspent: &HashSet<Outpoint>) -> bool {
+    if unspent.iter().any(|(t, _)| t == tid) {
+        return true;
+    }
+    let (Some(node), Ok(id)) = (node(), kaspa_rpc_core::RpcTransactionId::from_str(tid)) else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(NODE_CALL_TIMEOUT, node.get_mempool_entry(id, false, false)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// The three byte forms one key posts under (x, 02‖x, 03‖x). The processor treats them as one
+/// author, so the quota and the one-row-per-coin rule count them together.
+fn key_forms(pubkey_bytes: &[u8]) -> Vec<Vec<u8>> {
+    let x = if pubkey_bytes.len() == 33 { &pubkey_bytes[1..] } else { pubkey_bytes };
+    vec![x.to_vec(), [&[2u8][..], x].concat(), [&[3u8][..], x].concat()]
 }
 
 fn node_unavailable() -> (StatusCode, Json<ApiError>) {
@@ -514,8 +546,8 @@ async fn schedule_post(
     let pubkey_bytes = hex::decode(&pubkey).map_err(|_| bad_request("pubkey is not hex"))?;
     // A txId seen before: a retry of a waiting post is answered as before; a finished one is
     // refused, never answered "scheduled" (SCHEDULED_POST_EDITS.md).
-    if let Some(status) = existing_status(state, &tx_id_bytes).await? {
-        return answer_existing(tx_id, req.not_before, &status);
+    if let Some((status, stored_not_before)) = existing_status(state, &tx_id_bytes).await? {
+        return answer_existing(tx_id, stored_not_before, &status);
     }
     let preview = payload_preview(&payload);
     let address = pubkey_address(network_prefix(), &pubkey).ok_or_else(|| bad_request("pubkey is not a public key"))?;
@@ -526,8 +558,8 @@ async fn schedule_post(
 
     // 5) A key that has never posted may only schedule 48 h ahead (IDX-019).
     if req.not_before > now + MAX_SCHEDULE_AHEAD_NEW_KEY_MS {
-        let seen: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM k_contents WHERE sender_pubkey = $1)")
-            .bind(&pubkey_bytes)
+        let seen: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM k_contents WHERE sender_pubkey = ANY($1))")
+            .bind(key_forms(&pubkey_bytes))
             .fetch_one(&state.scheduled_pool)
             .await
             .map_err(storage_error)?;
@@ -536,15 +568,35 @@ async fn schedule_post(
         }
     }
 
-    // 6) Quota: a key's waiting posts (a retry of the same txId is not counted), and no coin
-    //    may back two waiting posts.
+    // 6) Every input must be an unspent coin of the key's own address (IDX-019): a waiting
+    //    row then costs real funds. No node, no row: unverified rows are never accepted.
+    let unspent = match unspent_outpoints(&address).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!("schedule-post: cannot check coins of {address}: {e}");
+            return Err(node_unavailable());
+        }
+    };
+    if let Some((txid, index)) = first_missing(&inputs, &unspent) {
+        return Err(bad_request(&format!("input {txid}:{index} is not an unspent coin of {address}")));
+    }
+
+    // 7) Quota: a key's waiting posts (a retry of the same txId is not counted), and no coin
+    //    may back two waiting posts. Checked and stored in one transaction, under a lock on the
+    //    key, so two requests at once can't both pass.
+    let mut db = state.scheduled_pool.begin().await.map_err(storage_error)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('k_scheduled_posts:' || $1, 0))")
+        .bind(hex::encode(&key_forms(&pubkey_bytes)[0]))
+        .execute(&mut *db)
+        .await
+        .map_err(storage_error)?;
     let waiting = sqlx::query(
         "SELECT encode(tx_id, 'hex') AS tid, transaction_json FROM k_scheduled_posts \
-         WHERE pubkey = $1 AND status IN ('scheduled', 'submitting') AND tx_id <> $2",
+         WHERE pubkey = ANY($1) AND status IN ('scheduled', 'submitting') AND tx_id <> $2",
     )
-    .bind(&pubkey_bytes)
+    .bind(key_forms(&pubkey_bytes))
     .bind(&tx_id_bytes)
-    .fetch_all(&state.scheduled_pool)
+    .fetch_all(&mut *db)
     .await
     .map_err(storage_error)?;
     if waiting.len() >= MAX_SCHEDULED_PER_PUBKEY {
@@ -567,19 +619,6 @@ async fn schedule_post(
         ));
     }
 
-    // 7) Every input must be an unspent coin of the key's own address (IDX-019): a waiting
-    //    row then costs real funds. No node, no row: unverified rows are never accepted.
-    let unspent = match unspent_outpoints(&address).await {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::warn!("schedule-post: cannot check coins of {address}: {e}");
-            return Err(node_unavailable());
-        }
-    };
-    if let Some((txid, index)) = first_missing(&inputs, &unspent) {
-        return Err(bad_request(&format!("input {txid}:{index} is not an unspent coin of {address}")));
-    }
-
     // Idempotent on txId.
     let res = sqlx::query(
         r#"
@@ -595,18 +634,22 @@ async fn schedule_post(
     .bind(&transaction_json)
     .bind(&preview)
     .bind(now)
-    .execute(&state.scheduled_pool)
+    .execute(&mut *db)
     .await;
 
     match res {
         Err(e) => return Err(storage_error(e)),
         // Stored by another request since the check above.
         Ok(r) if r.rows_affected() == 0 => {
-            let status = existing_status(state, &tx_id_bytes).await?.unwrap_or_else(|| "scheduled".to_string());
-            return answer_existing(tx_id, req.not_before, &status);
+            drop(db);
+            let (status, stored_not_before) = existing_status(state, &tx_id_bytes)
+                .await?
+                .unwrap_or_else(|| ("scheduled".to_string(), req.not_before));
+            return answer_existing(tx_id, stored_not_before, &status);
         }
         Ok(_) => {}
     }
+    db.commit().await.map_err(storage_error)?;
 
     Ok(Json(ScheduleAck {
         tx_id,
@@ -615,8 +658,13 @@ async fn schedule_post(
     }))
 }
 
-async fn existing_status(state: &Arc<AppState>, tx_id: &[u8]) -> Result<Option<String>, (StatusCode, Json<ApiError>)> {
-    sqlx::query_scalar("SELECT status FROM k_scheduled_posts WHERE tx_id = $1")
+/// A stored txId's status and time. The stored time is the one answered: a retry with another
+/// notBefore doesn't move the post.
+async fn existing_status(
+    state: &Arc<AppState>,
+    tx_id: &[u8],
+) -> Result<Option<(String, i64)>, (StatusCode, Json<ApiError>)> {
+    sqlx::query_as("SELECT status, not_before FROM k_scheduled_posts WHERE tx_id = $1")
         .bind(tx_id)
         .fetch_optional(&state.scheduled_pool)
         .await
@@ -645,6 +693,21 @@ fn answer_existing(
 #[derive(Deserialize)]
 pub struct ScheduledListQuery {
     pub pubkey: Option<String>,
+    /// Optional proof of ownership: `ts` (ms) and a signature over `list-scheduled:<pubkey>:<ts>`.
+    pub ts: Option<i64>,
+    pub signature: Option<String>,
+}
+
+/// How far a signed list request's `ts` may be from now.
+const LIST_SIGNATURE_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+/// Whether a list request proves it comes from the key's owner.
+fn list_signed(pubkey: &str, ts: Option<i64>, signature: Option<&str>, now: i64) -> bool {
+    let (Some(ts), Some(signature)) = (ts, signature) else {
+        return false;
+    };
+    ts.abs_diff(now) <= LIST_SIGNATURE_WINDOW_MS as u64
+        && verify_kaspa_signature(&format!("list-scheduled:{pubkey}:{ts}"), signature, pubkey)
 }
 
 #[derive(Serialize)]
@@ -668,6 +731,8 @@ pub struct ScheduledListResponse {
 }
 
 /// GET /scheduled-posts?pubkey= — the owner's scheduled posts. Never serves the transaction bytes.
+/// Every author's key is public, so without the owner's signature (`ts`, `signature`) the text
+/// of a post not published yet is left out: the apps read only each row's outcome.
 pub async fn handle_scheduled_posts(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
@@ -679,13 +744,14 @@ pub async fn handle_scheduled_posts(
         return Err(bad_request("missing pubkey"));
     }
     let pubkey_bytes = hex::decode(&pubkey).map_err(|_| bad_request("pubkey is not hex"))?;
+    let signed = list_signed(&pubkey, q.ts, q.signature.as_deref(), now_ms());
     let rows = sqlx::query(
         r#"
         SELECT encode(tx_id, 'hex') as tid, not_before, status, submitted_at, error, post_content
-        FROM k_scheduled_posts WHERE pubkey = $1 ORDER BY not_before DESC LIMIT 500
+        FROM k_scheduled_posts WHERE pubkey = ANY($1) ORDER BY not_before DESC LIMIT 500
         "#,
     )
-    .bind(&pubkey_bytes)
+    .bind(key_forms(&pubkey_bytes))
     .fetch_all(&state.scheduled_pool)
     .await
     .map_err(|e| {
@@ -701,13 +767,17 @@ pub async fn handle_scheduled_posts(
 
     let posts = rows
         .into_iter()
-        .map(|r| ScheduledItem {
-            tx_id: r.get("tid"),
-            not_before: r.get("not_before"),
-            status: r.get("status"),
-            submitted_at: r.get("submitted_at"),
-            error: r.get("error"),
-            post_content: r.get("post_content"),
+        .map(|r| {
+            let status: String = r.get("status");
+            let published = status == "submitted";
+            ScheduledItem {
+                tx_id: r.get("tid"),
+                not_before: r.get("not_before"),
+                submitted_at: r.get("submitted_at"),
+                error: r.get("error"),
+                post_content: if signed || published { r.get("post_content") } else { None },
+                status,
+            }
         })
         .collect();
     Ok(Json(ScheduledListResponse { posts }))
@@ -872,7 +942,12 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
         }
         if let Some(Some(unspent)) = coins.get(&pk) {
             if let Some((txid, index)) = first_missing(&inputs, unspent) {
-                mark_failed(state, &tid, &format!("input {txid}:{index} is already spent")).await;
+                if already_sent(&tid, unspent).await {
+                    mark_submitted(state, &tid).await;
+                    tracing::info!("[scheduled] {tid} was already on the node; submitted");
+                } else {
+                    mark_failed(state, &tid, &format!("input {txid}:{index} is already spent")).await;
+                }
                 continue;
             }
         }
@@ -893,14 +968,7 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
         }
         match rb.send().await {
             Ok(resp) if resp.status().is_success() => {
-                let _ = sqlx::query(
-                    "UPDATE k_scheduled_posts SET status='submitted', submitted_at=$2, error=NULL \
-                     WHERE tx_id=$1 AND status='submitting'",
-                )
-                .bind(hex::decode(&tid).unwrap_or_default())
-                .bind(now_ms())
-                .execute(&state.scheduled_pool)
-                .await;
+                mark_submitted(state, &tid).await;
                 tracing::info!("[scheduled] submitted {tid}");
                 // Its coins are spent now, for this key's later rows in the same tick.
                 if let Some(Some(unspent)) = coins.get_mut(&pk) {
@@ -909,19 +977,23 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
                     }
                 }
             }
-            Ok(resp) => {
-                // Node rejected it (e.g. inputs already spent) — terminal, no retry (§5.10).
+            Ok(resp) if relay_rejected(resp.status()) => {
+                // The node refused the transaction itself (e.g. inputs already spent): terminal,
+                // no retry (§5.10).
                 let msg = resp.text().await.unwrap_or_default();
                 mark_failed(state, &tid, &format!("submit rejected: {msg}")).await;
             }
+            Ok(resp) => {
+                // The node or the relay couldn't take it now (a node restart answers 503): its
+                // coins are unspent, so the next tick tries again.
+                let status = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                unclaim(state, &tid).await;
+                tracing::warn!("[scheduled] relay answered {status} for {tid}, will retry: {msg}");
+            }
             Err(e) => {
                 // Relay unreachable — transient; back to 'scheduled' so the next tick retries.
-                let _ = sqlx::query(
-                    "UPDATE k_scheduled_posts SET status='scheduled' WHERE tx_id=$1 AND status='submitting'",
-                )
-                .bind(hex::decode(&tid).unwrap_or_default())
-                .execute(&state.scheduled_pool)
-                .await;
+                unclaim(state, &tid).await;
                 tracing::warn!("[scheduled] relay unreachable for {tid}, will retry: {e}");
             }
         }
@@ -955,6 +1027,31 @@ async fn prune(state: &Arc<AppState>, now: i64) {
     {
         tracing::warn!("[scheduled] clearing finished transactions failed: {e}");
     }
+}
+
+/// The relay's answers that end a post: the transaction itself was refused (400 bad transaction
+/// JSON, 422 refused by the node). Every other one (5xx, a node restart, a bad secret) leaves it
+/// to be tried again.
+fn relay_rejected(status: StatusCode) -> bool {
+    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+}
+
+async fn unclaim(state: &Arc<AppState>, tid_hex: &str) {
+    let _ = sqlx::query("UPDATE k_scheduled_posts SET status='scheduled' WHERE tx_id=$1 AND status='submitting'")
+        .bind(hex::decode(tid_hex).unwrap_or_default())
+        .execute(&state.scheduled_pool)
+        .await;
+}
+
+async fn mark_submitted(state: &Arc<AppState>, tid_hex: &str) {
+    let _ = sqlx::query(
+        "UPDATE k_scheduled_posts SET status='submitted', submitted_at=$2, error=NULL \
+         WHERE tx_id=$1 AND status IN ('scheduled', 'submitting')",
+    )
+    .bind(hex::decode(tid_hex).unwrap_or_default())
+    .bind(now_ms())
+    .execute(&state.scheduled_pool)
+    .await;
 }
 
 async fn mark_failed(state: &Arc<AppState>, tid_hex: &str, error: &str) {
@@ -992,6 +1089,51 @@ mod tests {
         );
         let id = tx.id().to_string();
         (tx, id)
+    }
+
+    #[test]
+    fn one_key_counts_once_in_all_its_forms() {
+        let x = vec![7u8; 32];
+        let forms = key_forms(&x);
+        assert_eq!(forms, key_forms(&[&[3u8][..], &x].concat()));
+        assert_eq!(forms, key_forms(&[&[2u8][..], &x].concat()));
+        assert_eq!(forms[0], x);
+        assert_eq!(forms[1][0], 2);
+        assert_eq!(forms[2][0], 3);
+    }
+
+    #[test]
+    fn only_a_refused_transaction_ends_a_post() {
+        assert!(relay_rejected(StatusCode::BAD_REQUEST));
+        assert!(relay_rejected(StatusCode::UNPROCESSABLE_ENTITY));
+        for retry in [
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(!relay_rejected(retry), "{retry}");
+        }
+    }
+
+    #[test]
+    fn a_list_request_is_signed_only_by_the_owner_and_only_now() {
+        use kaspa_wallet_core::message::{sign_message, PersonalMessage, SignMessageOptions};
+        let secp = secp256k1::Secp256k1::new();
+        let secret = secp256k1::SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let (xonly, _) = secp256k1::Keypair::from_secret_key(&secp, &secret).x_only_public_key();
+        let pubkey = hex::encode(xonly.serialize());
+        let now = 1_000_000_000;
+        let sign = |text: String| {
+            hex::encode(sign_message(&PersonalMessage(&text), &secret.secret_bytes(), &SignMessageOptions { no_aux_rand: true }).unwrap())
+        };
+        let good = sign(format!("list-scheduled:{pubkey}:{now}"));
+        assert!(list_signed(&pubkey, Some(now), Some(&good), now + 1000));
+        assert!(!list_signed(&pubkey, Some(now), Some(&good), now + LIST_SIGNATURE_WINDOW_MS + 1));
+        assert!(!list_signed(&pubkey, Some(now + 1), Some(&good), now));
+        assert!(!list_signed(&pubkey, None, Some(&good), now));
+        let other = hex::encode([0x22; 32]);
+        assert!(!list_signed(&other, Some(now), Some(&good), now));
     }
 
     #[test]

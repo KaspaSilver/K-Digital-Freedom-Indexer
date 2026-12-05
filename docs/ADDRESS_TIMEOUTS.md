@@ -45,6 +45,9 @@ POST /api/timeouts/remove  { "address": "kaspa:q…" }
 - **Re-adding a running timeout** restarts it: the 24 hours count from now again, the note is
   replaced, and the last 24 hours are purged again.
 - **Removing a timeout** ends it early. What was deleted does not come back.
+  - What the timeout purged is tombstoned (`kachat_removed_txs`), profile records included.
+  - So is everything the processor and the profiles follower drop during it.
+  - A reindex or a restart's catch-up after it ends skips them.
 - **Ended timeouts** drop out of the list. Admin clears them within 30 s.
 - **Counting:** `kaposts` counts rows, including the polls, translations and mentions that went
   with a post.

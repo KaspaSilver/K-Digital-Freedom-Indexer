@@ -36,6 +36,11 @@ const MAX_ALIASES: usize = 1_000;
 /// so a single registration can't blow up the global gate set or the per-event device scan. A
 /// KasSigner multisig wallet can add a hundred addresses by itself.
 const MAX_WATCH_ONLY_ADDRESSES: usize = 1_000;
+/// Room bells and hidden senders: at most this many rooms each, this many hidden senders in all,
+/// and names this long (the indexed rooms are a short admin-set list; a sender is an address).
+const MAX_BROADCAST_CHANNELS: usize = 200;
+const MAX_HIDDEN_BROADCAST_SENDERS: usize = 2_000;
+const MAX_BROADCAST_CHANNEL_LEN_BYTES: usize = 64;
 /// Cap on `kaposts_watch_authors` (the KaPosts new-post bell list) per device.
 const MAX_KAPOSTS_WATCH_AUTHORS: usize = 500;
 const MAX_ALIAS_LEN_BYTES: usize = 64;
@@ -1086,7 +1091,7 @@ impl PushRegistry {
         let mut tokens = Vec::new();
         for entry in self.device_partition.iter_values_rtx(&rtx) {
             let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
+            let Ok(reg) = serde_json::from_slice::<RoomPushView>(value.as_ref()) else {
                 continue;
             };
             if !reg.watched_broadcast_channels.iter().any(|c| c == &channel) {
@@ -1124,7 +1129,7 @@ impl PushRegistry {
         let mut tokens = Vec::new();
         for entry in self.device_partition.iter_values_rtx(&rtx) {
             let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
+            let Ok(reg) = serde_json::from_slice::<RoomPushView>(value.as_ref()) else {
                 continue;
             };
             let Some(primary) = reg.primary_address.as_deref() else {
@@ -2773,6 +2778,33 @@ pub struct DeviceRegistration {
     pub last_seen: u64,
 }
 
+/// Cut sorted `tokens` to MAX_PUSH_FANOUT starting at a place picked by `tx_id`, so a room with
+/// more bells than that doesn't leave the same devices out of every push.
+fn cut_fanout(tokens: &mut Vec<String>, tx_id: &str) {
+    if tokens.len() <= MAX_PUSH_FANOUT {
+        return;
+    }
+    let start = tx_id
+        .bytes()
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
+        % tokens.len();
+    tokens.rotate_left(start);
+    tokens.truncate(MAX_PUSH_FANOUT);
+}
+
+/// The fields a room push reads. Room pushes scan every device, and reading only these skips
+/// building every other list a registration holds.
+#[derive(Deserialize)]
+struct RoomPushView {
+    device_token: String,
+    #[serde(default)]
+    primary_address: Option<String>,
+    #[serde(default)]
+    watched_broadcast_channels: Vec<String>,
+    #[serde(default)]
+    hidden_broadcast_senders: std::collections::HashMap<String, Vec<String>>,
+}
+
 /// Aggregate registry census returned by `GET /push/stats`. Counts the whole device store so the
 /// panel / an operator can see totals without grepping logs.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -2994,11 +3026,12 @@ impl PushDispatcher {
                     .await?;
                 mention_tokens.sort_unstable();
                 mention_tokens.dedup();
-                mention_tokens.truncate(MAX_PUSH_FANOUT);
+                cut_fanout(&mut mention_tokens, &tx_id);
+                mention_tokens.sort_unstable();
                 tokens.sort_unstable();
                 tokens.dedup();
                 tokens.retain(|t| mention_tokens.binary_search(t).is_err());
-                tokens.truncate(MAX_PUSH_FANOUT);
+                cut_fanout(&mut tokens, &tx_id);
                 for (tokens, mention) in [(tokens, false), (mention_tokens, true)] {
                     if tokens.is_empty() {
                         continue;
@@ -4746,7 +4779,9 @@ fn device_binding_matches_registration(
 
     // Migration compatibility: old wallet-bound registrations may not have a stored
     // device key yet. In that case a verified device-auth request may unregister the
-    // token so a newer client can bind it again.
+    // token so a newer client can bind it again. Kept on purpose (AUDIT_2026-12-05.md):
+    // without it, a phone that switched wallets could never bind its token again; the
+    // misuse needs the victim's push token.
     if registration.device_key_id.is_none() || registration.device_key_public_key_b64.is_none() {
         return true;
     }
@@ -4924,33 +4959,53 @@ fn normalize_primary_address(address: Option<String>) -> Option<String> {
 
 // KaChat fork: normalizers for the broadcast/KaPosts push prefs. Deterministic (trim, lowercase
 // channels/pubkey, dedup, sort) so the fast-path "unchanged" comparison is stable.
+// Both are cut to their limits (MAX_BROADCAST_CHANNELS, MAX_HIDDEN_BROADCAST_SENDERS): every room
+// push reads every device's lists, so an unbounded one slowed every push behind it.
 fn normalize_broadcast_channels(channels: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = channels
         .into_iter()
         .map(|c| c.trim().to_lowercase())
-        .filter(|c| !c.is_empty())
+        .filter(|c| !c.is_empty() && c.len() <= MAX_BROADCAST_CHANNEL_LEN_BYTES)
         .collect();
     out.sort_unstable();
     out.dedup();
+    out.truncate(MAX_BROADCAST_CHANNELS);
     out
 }
 
 fn normalize_hidden_broadcast_senders(
     map: std::collections::HashMap<String, Vec<String>>,
 ) -> std::collections::HashMap<String, Vec<String>> {
-    map.into_iter()
+    let mut channels: Vec<(String, Vec<String>)> = map
+        .into_iter()
         .map(|(channel, senders)| {
             let mut s: Vec<String> = senders
                 .into_iter()
                 .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
+                .filter(|a| !a.is_empty() && a.len() <= MAX_ADDRESS_LEN_BYTES)
                 .collect();
             s.sort_unstable();
             s.dedup();
             (channel.trim().to_lowercase(), s)
         })
-        .filter(|(channel, senders)| !channel.is_empty() && !senders.is_empty())
-        .collect()
+        .filter(|(channel, senders)| {
+            !channel.is_empty() && channel.len() <= MAX_BROADCAST_CHANNEL_LEN_BYTES && !senders.is_empty()
+        })
+        .collect();
+    // Sorted so the cut is the same on every call.
+    channels.sort_unstable();
+    channels.truncate(MAX_BROADCAST_CHANNELS);
+    let mut left = MAX_HIDDEN_BROADCAST_SENDERS;
+    let mut out = std::collections::HashMap::new();
+    for (channel, mut senders) in channels {
+        if left == 0 {
+            break;
+        }
+        senders.truncate(left);
+        left -= senders.len();
+        out.insert(channel, senders);
+    }
+    out
 }
 
 /// A device's own chatting address for self-send checks: its signer-bound `primary_address`
@@ -5344,7 +5399,10 @@ mod tests {
         DeviceRegistration, GROUP_V1_CAPABILITY, MAX_ADDRESS_LEN_BYTES, MAX_ALIAS_LEN_BYTES,
         MAX_ALIASES, MAX_WATCH_ONLY_ADDRESSES, MAX_WATCHED_ADDRESSES, MAX_WATCHED_GROUP_IDS,
         PushRegistry, PushRegistryActor, WalletBinding, address_to_payload, cap_registration_lists,
-        format_kas, normalize_device_token,
+        format_kas, normalize_device_token, MAX_BROADCAST_CHANNELS,
+        MAX_BROADCAST_CHANNEL_LEN_BYTES, MAX_HIDDEN_BROADCAST_SENDERS, MAX_PUSH_FANOUT, cut_fanout,
+        normalize_broadcast_channels,
+        normalize_hidden_broadcast_senders,
         normalize_platform, normalize_wallet_pubkey, normalize_watch_only_addresses,
         resolve_wallet_binding, token_from_index_key, validate_registration_limits,
     };
@@ -5462,6 +5520,43 @@ mod tests {
         let mut short = vec!["a".to_string()];
         cap_registration_lists(&mut short, &mut Vec::new(), &mut Vec::new());
         assert_eq!(short, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn room_bell_and_hidden_lists_are_capped() {
+        let channels: Vec<String> = (0..MAX_BROADCAST_CHANNELS + 10)
+            .map(|i| format!("Room{i:04}"))
+            .chain(["x".repeat(MAX_BROADCAST_CHANNEL_LEN_BYTES + 1)])
+            .collect();
+        let channels = normalize_broadcast_channels(channels);
+        assert_eq!(channels.len(), MAX_BROADCAST_CHANNELS);
+        assert_eq!(channels[0], "room0000");
+
+        let hidden: std::collections::HashMap<String, Vec<String>> = (0..MAX_BROADCAST_CHANNELS + 5)
+            .map(|i| (format!("r{i:04}"), (0..50).map(|j| format!("kaspa:q{j}")).collect()))
+            .collect();
+        let hidden = normalize_hidden_broadcast_senders(hidden);
+        assert!(hidden.len() <= MAX_BROADCAST_CHANNELS);
+        assert_eq!(hidden.values().map(Vec::len).sum::<usize>(), MAX_HIDDEN_BROADCAST_SENDERS);
+        assert_eq!(hidden.get("r0000").map(Vec::len), Some(50), "the cut keeps the first rooms whole");
+        assert_eq!(normalize_hidden_broadcast_senders(hidden.clone()), hidden);
+    }
+
+    #[test]
+    fn room_fanout_cut_moves_with_the_tx() {
+        let tokens: Vec<String> = (0..MAX_PUSH_FANOUT + 100).map(|i| format!("t{i:05}")).collect();
+        let mut short = tokens[..10].to_vec();
+        cut_fanout(&mut short, "tx");
+        assert_eq!(short, tokens[..10].to_vec());
+        let firsts: std::collections::HashSet<String> = (0..20)
+            .map(|i| {
+                let mut cut = tokens.clone();
+                cut_fanout(&mut cut, &format!("tx{i}"));
+                assert_eq!(cut.len(), MAX_PUSH_FANOUT);
+                cut[0].clone()
+            })
+            .collect();
+        assert!(firsts.len() > 1, "every push left out the same devices");
     }
 
     #[test]

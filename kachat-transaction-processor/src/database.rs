@@ -449,6 +449,38 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
+        // A reaction's or edit's target (ROOM_MESSAGE_DELETES.md), so a delete finds what hangs
+        // off its message by index: it scanned the whole room, and rooms are kept for good.
+        sqlx::query("ALTER TABLE kachat_broadcasts ADD COLUMN IF NOT EXISTS target_tx BYTEA")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_bcast_target ON kachat_broadcasts(target_tx) WHERE target_tx IS NOT NULL",
+        )
+        .execute(&self.pool)
+        .await?;
+        // Rows stored before the column, once.
+        let filled: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM k_vars WHERE key = 'room_targets_filled')")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(true);
+        if !filled {
+            let n = sqlx::query(
+                "UPDATE kachat_broadcasts SET target_tx = decode(lower(content::jsonb->>'targetTxId'), 'hex') \
+                 WHERE target_tx IS NULL AND CASE WHEN pg_input_is_valid(content, 'jsonb') \
+                     THEN content::jsonb->>'type' IN ('reaction', 'edit') \
+                          AND coalesce(content::jsonb->>'targetTxId', '') ~ '^[0-9a-fA-F]{64}$' \
+                     ELSE false END",
+            )
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            sqlx::query("INSERT INTO k_vars (key, value) VALUES ('room_targets_filled', '1') ON CONFLICT (key) DO NOTHING")
+                .execute(&self.pool)
+                .await?;
+            info!("Room reactions and edits: filled in the target of {} stored row(s)", n);
+        }
         // ROOM_MESSAGE_DELETES.md: every sender delete seen (`{"type":"delete","targetTxId":…}`),
         // so one that arrives before its target still removes it. `applied` = the target, from
         // the same sender in the same room, was found and removed.

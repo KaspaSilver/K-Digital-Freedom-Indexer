@@ -393,6 +393,16 @@ pub fn room_envelope_target(content: &str) -> Option<(String, String)> {
         .then(|| (kind.to_string(), target.to_ascii_lowercase()))
 }
 
+/// A delete, reaction or edit envelope whose `targetTxId` is missing or not a 64-hex tx id. It
+/// points at nothing, so it is not stored: it was kept and pushed as if it were text.
+pub fn is_broken_envelope(content: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(content.trim()) else {
+        return false;
+    };
+    v.get("type").and_then(|t| t.as_str()).is_some_and(|t| matches!(t, "delete" | "reaction" | "edit"))
+        && room_envelope_target(content).is_none()
+}
+
 /// The note or photo a Public Chats media part belongs to: its kind (`voice` or `photo`), its
 /// lowercased id and its `count`, or None for anything that isn't a well-formed part (a plain
 /// voice message or photo pushes as before). KaChat's long voice notes and large photos go out as
@@ -985,5 +995,12 @@ mod tests {
         assert_eq!(room_envelope_target(r#"{"type":"delete","targetTxId":"abc"}"#), None);
         assert_eq!(room_envelope_target(&format!(r#"{{"type":"reply","replyToId":"{lower}"}}"#)), None);
         assert_eq!(room_envelope_target(&format!("delete {lower}")), None);
+        // An envelope with no valid target is broken; a plain message or a good one is not.
+        for broken in [r#"{"type":"delete","targetTxId":"abc"}"#, r#"{"type":"reaction"}"#, r#"{"type":"edit","targetTxId":7}"#] {
+            assert!(is_broken_envelope(broken), "{broken}");
+        }
+        for fine in [delete.as_str(), reaction.as_str(), "delete it", r#"{"type":"reply","text":"x"}"#, "[1,2]"] {
+            assert!(!is_broken_envelope(fine), "{fine}");
+        }
     }
 }

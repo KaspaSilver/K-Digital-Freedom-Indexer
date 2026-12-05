@@ -53,6 +53,18 @@ impl TxAltReceiverPartition {
             .transpose()
     }
 
+    /// The committed alt receiver of `tx_id`.
+    pub fn get(&self, tx_id: &[u8; 32]) -> anyhow::Result<Option<AltReceiver>> {
+        self.0
+            .inner()
+            .get(tx_id)?
+            .map(|bytes| {
+                AltReceiver::read_from_bytes(bytes.as_ref())
+                    .map_err(|_| anyhow::anyhow!("db corrupted, failed to read alt receiver"))
+            })
+            .transpose()
+    }
+
     pub fn remove_wtx(&self, wtx: &mut WriteTransaction, tx_id: &[u8; 32]) {
         wtx.remove(&self.0, tx_id)
     }

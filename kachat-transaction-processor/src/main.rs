@@ -397,7 +397,7 @@ async fn main() -> Result<()> {
             // Pictures stored before the room gate refused them (docs/ROOM_IMAGES.md).
             match sqlx::query(
                 "DELETE FROM kachat_broadcasts WHERE channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
-                 AND (content ILIKE '%data:image/%' OR content ~ $1)",
+                 AND (replace(content, '\\/', '/') ILIKE '%data:image/%' OR replace(content, '\\/', '/') ~ $1)",
             )
             .bind(k_protocol::IMAGE_BASE64_PATTERN)
             .execute(&prune_pool)
@@ -410,11 +410,18 @@ async fn main() -> Result<()> {
                 Err(e) => error!("Room picture cleanup failed: {}", e),
             }
             // Posts and room messages with a kasanova link stored before the gates refused them
-            // (docs/KASANOVA_LINKS.md). Posts are tombstoned so a reindex never stores them again.
+            // (docs/KASANOVA_LINKS.md). Posts are tombstoned so a reindex never stores them again;
+            // what hangs off them (polls, votes, mentions, translations, edits) goes with them.
             match sqlx::query_scalar::<_, i64>(
                 "WITH gone AS (DELETE FROM k_contents WHERE message_text ~* $1 RETURNING transaction_id), \
                  tombstones AS (INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
-                   SELECT transaction_id, $2 FROM gone ON CONFLICT (transaction_id) DO NOTHING) \
+                   SELECT transaction_id, $2 FROM gone ON CONFLICT (transaction_id) DO NOTHING), \
+                 polls AS (DELETE FROM k_polls WHERE post_id IN (SELECT transaction_id FROM gone)), \
+                 poll_votes AS (DELETE FROM k_poll_votes WHERE poll_id IN (SELECT transaction_id FROM gone)), \
+                 translations AS (DELETE FROM post_translations WHERE post_id IN (SELECT transaction_id FROM gone)), \
+                 mentions AS (DELETE FROM k_mentions WHERE content_id IN (SELECT transaction_id FROM gone)), \
+                 votes AS (DELETE FROM k_votes WHERE post_id IN (SELECT transaction_id FROM gone)), \
+                 edits AS (DELETE FROM k_edits WHERE post_id IN (SELECT transaction_id FROM gone)) \
                  SELECT COUNT(*) FROM gone",
             )
             .bind(k_protocol::KASANOVA_LINK_PATTERN)

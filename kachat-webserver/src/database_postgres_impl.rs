@@ -816,6 +816,8 @@ const DEFAULT_BROADCAST_CHANNELS: [&str; 17] = [
 ];
 
 /// KaPlay's hidden rooms: followed for the boards, never listed as public rooms.
+/// Most messages sharing the last block time added to a room history page.
+const BROADCAST_TIE_MAX: i64 = 500;
 const KAPLAY_CHANNELS: [&str; 3] = [crate::chess::ARENA_CHANNEL, crate::chess::BOTS_CHANNEL, crate::arcade::ARCADE_CHANNEL];
 
 /// The tracked rooms from the configured list (None = the defaults), without KaPlay's.
@@ -2810,7 +2812,7 @@ impl DatabaseInterface for PostgresDbManager {
     ) -> DatabaseResult<(Vec<BroadcastMessage>, bool)> {
         let lim = limit as i64;
         let fetch = lim + 1;
-        let base = "SELECT encode(transaction_id, 'hex') AS tx, channel, sender_address, \
+        let base = "SELECT id, encode(transaction_id, 'hex') AS tx, channel, sender_address, \
                     content, block_time FROM kachat_broadcasts WHERE channel = $1";
 
         let rows = if let Some(b) = before {
@@ -2833,20 +2835,46 @@ impl DatabaseInterface for PostgresDbManager {
         }
         .map_err(|e| DatabaseError::QueryError(format!("Failed to fetch broadcasts: {}", e)))?;
 
-        let mut messages: Vec<BroadcastMessage> = rows
-            .iter()
-            .map(|row| BroadcastMessage {
-                tx_id: row.get("tx"),
-                channel: row.get("channel"),
-                sender_address: row.get("sender_address"),
-                content: row.get("content"),
-                block_time: row.get("block_time"),
-            })
-            .collect();
+        let to_message = |row: &sqlx::postgres::PgRow| BroadcastMessage {
+            tx_id: row.get("tx"),
+            channel: row.get("channel"),
+            sender_address: row.get("sender_address"),
+            content: row.get("content"),
+            block_time: row.get("block_time"),
+        };
+        let mut messages: Vec<BroadcastMessage> = rows.iter().map(to_message).collect();
 
-        let has_more = messages.len() > lim as usize;
+        let mut has_more = messages.len() > lim as usize;
         if has_more {
             messages.pop();
+        }
+        // The next page asks for `block_time < ` the last one here, so a page must not end
+        // inside a block time: the rest of the messages sharing it come on this page, or the
+        // next page skipped them.
+        if has_more
+            && lim > 0
+            && rows[lim as usize].get::<i64, _>("block_time") == rows[lim as usize - 1].get::<i64, _>("block_time")
+        {
+            let last = &rows[lim as usize - 1];
+            let last_time: i64 = last.get("block_time");
+            let rest = sqlx::query(&format!(
+                "{base} AND block_time = $2 AND id < $3 ORDER BY id DESC LIMIT {BROADCAST_TIE_MAX}"
+            ))
+            .bind(channel)
+            .bind(last_time)
+            .bind(last.get::<i64, _>("id"))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| DatabaseError::QueryError(format!("Failed to fetch broadcasts: {}", e)))?;
+            messages.extend(rest.iter().map(to_message));
+            has_more = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM kachat_broadcasts WHERE channel = $1 AND block_time < $2)",
+            )
+            .bind(channel)
+            .bind(last_time)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| DatabaseError::QueryError(format!("Failed to fetch broadcasts: {}", e)))?;
         }
         Ok((messages, has_more))
     }

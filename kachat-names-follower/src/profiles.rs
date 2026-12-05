@@ -78,7 +78,12 @@ impl Settings {
 
     /// Whether a profile stamped to `address` is saved.
     fn takes(&self, address: Option<&str>) -> bool {
-        self.profiles_on && address.is_some_and(|a| !self.blocked.contains(&a.to_ascii_lowercase()))
+        self.profiles_on && address.is_some_and(|a| !self.is_blocked(a))
+    }
+
+    /// Whether `address` is blocked or in a timeout.
+    fn is_blocked(&self, address: &str) -> bool {
+        self.blocked.contains(&address.to_ascii_lowercase())
     }
 }
 
@@ -401,11 +406,52 @@ pub async fn run(args: &Args) -> Result<()> {
             }
         };
         // Profiles switched off, or stamped to a blocked address: the follower never sees them,
-        // so nothing is saved, and the chain is still followed.
+        // so nothing is saved, and the chain is still followed. A record removed by the operator
+        // (`kachat_removed_txs`) is never saved again either: one dropped for a block or a
+        // timeout is marked there, so a rescan after it ends doesn't bring it back.
         let mut batch = batch;
+        let profile_address = |t: &kachat_names::ingest::Tx| {
+            t.outputs.first().and_then(|o| spk_address(prefix, &o.script_public_key))
+        };
+        let is_profile = |t: &kachat_names::ingest::Tx| t.payload.starts_with(b"kchat:1:profile:");
+        let blocked_ids: Vec<Vec<u8>> = batch
+            .accepted
+            .iter()
+            .filter(|t| is_profile(t) && profile_address(t).is_some_and(|a| settings.is_blocked(&a)))
+            .map(|t| t.id.to_vec())
+            .collect();
+        if !blocked_ids.is_empty()
+            && let Err(e) = sqlx::query(
+                "INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
+                 SELECT id, (EXTRACT(EPOCH FROM now()) * 1000)::BIGINT FROM unnest($1::bytea[]) AS id \
+                 ON CONFLICT (transaction_id) DO NOTHING",
+            )
+            .bind(&blocked_ids)
+            .execute(&pool)
+            .await
+        {
+            warn!("[profiles] could not mark blocked records removed ({e})");
+        }
+        let profile_ids: Vec<Vec<u8>> = batch.accepted.iter().filter(|t| is_profile(t)).map(|t| t.id.to_vec()).collect();
+        let removed: HashSet<Vec<u8>> = if profile_ids.is_empty() {
+            HashSet::new()
+        } else {
+            match sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT transaction_id FROM kachat_removed_txs WHERE transaction_id = ANY($1)",
+            )
+            .bind(&profile_ids)
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(ids) => ids.into_iter().collect(),
+                Err(e) => {
+                    warn!("[profiles] could not read removed records ({e})");
+                    HashSet::new()
+                }
+            }
+        };
         batch.accepted.retain(|t| {
-            !t.payload.starts_with(b"kchat:1:profile:")
-                || settings.takes(t.outputs.first().and_then(|o| spk_address(prefix, &o.script_public_key)).as_deref())
+            !is_profile(t) || (settings.takes(profile_address(t).as_deref()) && !removed.contains(t.id.as_slice()))
         });
         let fetched_blocks = batch.tip.is_some();
         let has_profile_tx = batch.accepted.iter().any(|t| t.payload.starts_with(b"kchat:1:profile:"));

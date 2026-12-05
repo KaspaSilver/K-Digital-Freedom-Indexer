@@ -13,9 +13,14 @@ already take only game data.
   - one pasted into a reply's text, which is what showed in `#kaspa`;
   - a data URL in plain text.
 - Bare base64 picture data: the start of a JPEG (`/9j/`), PNG (`iVBORw0KGgo`) or GIF
-  (`R0lGODdh`/`R0lGODlh`), followed by at least 100 more base64 characters.
+  (`R0lGODdh`/`R0lGODlh`) at the start of a base64 run, followed by at least 100 more base64
+  characters.
+- Both are checked on the message as sent and, for a JSON message, on every string in it
+  decoded, so a JSON escape (`\/9j\/`) doesn't hide one.
 
-Voice notes (`data:audio/`) and text are not affected.
+Voice notes (`data:audio/`) and text are not affected. Until 2026-12-05 the marker counted
+anywhere, also by chance inside a voice note's base64, about once in 200 voice-note parts; none
+of the 7 stored voice notes had it.
 
 **Pictures already stored** are deleted by the processor's hourly prune, and once at start, with
 the same pattern in SQL. On 2026-11-30 that covered two live messages, one in `#kaspa` and one in

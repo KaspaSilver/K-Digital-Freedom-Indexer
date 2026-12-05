@@ -166,63 +166,88 @@ pub async fn post_word_filter_purge(
     let filter = WordFilter::new(words);
     let mut matches = Vec::new();
 
-    let rooms = sqlx::query(
-        "SELECT transaction_id, channel, content, block_time FROM kachat_broadcasts \
-         WHERE channel <> ALL($1) ORDER BY block_time DESC, id DESC",
-    )
-    .bind(&GAME_CHANNELS[..])
-    .fetch_all(&state.pool)
-    .await
-    .map_err(ApiError::db)?;
+    // Read a page at a time (by id), keeping only the newest samples: loading every post and
+    // room message at once held the whole store in memory.
     let mut room_txs: Vec<Vec<u8>> = Vec::new();
-    for r in &rooms {
-        let content: String = r.get("content");
-        if let Some(word) = filter.first_match(&room_texts(&content)) {
-            let tx: Vec<u8> = r.get("transaction_id");
-            matches.push(PurgeMatch {
-                tx_id: hex::encode(&tx),
-                kind: "public_chat",
-                channel: Some(r.get("channel")),
-                word: word.to_string(),
-                preview: content.chars().take(200).collect(),
-                timestamp: r.get("block_time"),
-            });
-            room_txs.push(tx);
+    let mut after = 0i64;
+    loop {
+        let rooms = sqlx::query(
+            "SELECT id, transaction_id, channel, content, block_time FROM kachat_broadcasts \
+             WHERE channel <> ALL($1) AND id > $2 ORDER BY id LIMIT $3",
+        )
+        .bind(&GAME_CHANNELS[..])
+        .bind(after)
+        .bind(PURGE_PAGE)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(ApiError::db)?;
+        let Some(last) = rooms.last() else { break };
+        after = last.get("id");
+        for r in &rooms {
+            let content: String = r.get("content");
+            if let Some(word) = filter.first_match(&room_texts(&content)) {
+                let tx: Vec<u8> = r.get("transaction_id");
+                keep_sample(&mut matches, PurgeMatch {
+                    tx_id: hex::encode(&tx),
+                    kind: "public_chat",
+                    channel: Some(r.get("channel")),
+                    word: word.to_string(),
+                    preview: content.chars().take(200).collect(),
+                    timestamp: r.get("block_time"),
+                });
+                room_txs.push(tx);
+            }
         }
     }
 
     // A post's current text (an edit rewrites `message_text`), a poll's options, a profile
     // broadcast's nickname and message.
-    let posts = sqlx::query(
-        "SELECT c.transaction_id, coalesce(c.message_text, '') AS text, coalesce(p.options, '') AS options, \
-                c.block_time, 'c' AS src \
-         FROM k_contents c LEFT JOIN k_polls p ON p.post_id = c.transaction_id \
-         UNION ALL \
-         SELECT transaction_id, coalesce(nickname_text, '') || ' ' || coalesce(kachat_b64_utf8(base64_encoded_message), ''), \
-                '', block_time, 'b' FROM k_broadcasts",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(ApiError::db)?;
     let mut content_txs: Vec<Vec<u8>> = Vec::new();
     let mut profile_txs: Vec<Vec<u8>> = Vec::new();
-    for r in &posts {
-        let text: String = r.get("text");
-        let options: String = r.get("options");
-        let mut texts = vec![text.clone()];
-        // Poll options are stored as base64.
-        texts.extend(options.split(',').filter(|o| !o.is_empty()).filter_map(decode_b64));
-        if let Some(word) = filter.first_match(&texts) {
-            let tx: Vec<u8> = r.get("transaction_id");
-            matches.push(PurgeMatch {
-                tx_id: hex::encode(&tx),
-                kind: "kapost",
-                channel: None,
-                word: word.to_string(),
-                preview: text.trim().chars().take(200).collect(),
-                timestamp: r.get("block_time"),
-            });
-            if r.get::<String, _>("src") == "c" { content_txs.push(tx) } else { profile_txs.push(tx) }
+    for (src, sql) in [
+        (
+            "c",
+            "SELECT c.id, c.transaction_id, coalesce(c.message_text, '') AS text, coalesce(p.options, '') AS options, \
+                    c.block_time \
+             FROM k_contents c LEFT JOIN k_polls p ON p.post_id = c.transaction_id \
+             WHERE c.id > $1 ORDER BY c.id LIMIT $2",
+        ),
+        (
+            "b",
+            "SELECT id, transaction_id, coalesce(nickname_text, '') || ' ' || coalesce(kachat_b64_utf8(base64_encoded_message), '') AS text, \
+                    '' AS options, block_time \
+             FROM k_broadcasts WHERE id > $1 ORDER BY id LIMIT $2",
+        ),
+    ] {
+        let mut after = 0i64;
+        loop {
+            let posts = sqlx::query(sql)
+                .bind(after)
+                .bind(PURGE_PAGE)
+                .fetch_all(&state.pool)
+                .await
+                .map_err(ApiError::db)?;
+            let Some(last) = posts.last() else { break };
+            after = last.get("id");
+            for r in &posts {
+                let text: String = r.get("text");
+                let options: String = r.get("options");
+                let mut texts = vec![text.clone()];
+                // Poll options are stored as base64.
+                texts.extend(options.split(',').filter(|o| !o.is_empty()).filter_map(decode_b64));
+                if let Some(word) = filter.first_match(&texts) {
+                    let tx: Vec<u8> = r.get("transaction_id");
+                    keep_sample(&mut matches, PurgeMatch {
+                        tx_id: hex::encode(&tx),
+                        kind: "kapost",
+                        channel: None,
+                        word: word.to_string(),
+                        preview: text.trim().chars().take(200).collect(),
+                        timestamp: r.get("block_time"),
+                    });
+                    if src == "c" { content_txs.push(tx) } else { profile_txs.push(tx) }
+                }
+            }
         }
     }
 
@@ -230,6 +255,7 @@ pub async fn post_word_filter_purge(
     let kaposts = (content_txs.len() + profile_txs.len()) as u64;
     if !req.dry_run && public_chats + kaposts > 0 {
         let now = now_ms();
+        let mut tx = state.pool.begin().await.map_err(ApiError::db)?;
         for (table, txs) in [("kachat_broadcasts", &room_txs), ("k_contents", &content_txs), ("k_broadcasts", &profile_txs)] {
             if txs.is_empty() {
                 continue;
@@ -239,16 +265,31 @@ pub async fn post_word_filter_purge(
             )))
             .bind(now)
             .bind(txs)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(ApiError::db)?;
         }
+        // What hangs off the posts goes with them: a mention notification outlived its post.
+        crate::timeouts::with_posts(&mut tx, &content_txs).await.map_err(ApiError::db)?;
+        tx.commit().await.map_err(ApiError::db)?;
         info!("kachat-admin word filter purge removed {public_chats} room message(s) and {kaposts} KaPost(s)");
     }
 
     matches.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     matches.truncate(MAX_SAMPLES);
     Ok(Json(PurgeResult { dry_run: req.dry_run, public_chats, kaposts, total: public_chats + kaposts, matches }))
+}
+
+/// Rows read per page by the purge.
+const PURGE_PAGE: i64 = 2_000;
+
+/// Add a sample, keeping the newest MAX_SAMPLES once there are twice as many.
+fn keep_sample(matches: &mut Vec<PurgeMatch>, sample: PurgeMatch) {
+    matches.push(sample);
+    if matches.len() >= 2 * MAX_SAMPLES {
+        matches.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        matches.truncate(MAX_SAMPLES);
+    }
 }
 
 fn decode_b64(b64: &str) -> Option<String> {

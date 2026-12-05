@@ -696,8 +696,24 @@ async fn internal_submit_tx(
         Ok(txid) => (StatusCode::OK, txid.to_string()),
         Err(e) => {
             // Surfaced back to the scheduler, which records it as the row's `error`.
-            (StatusCode::BAD_GATEWAY, format!("submit failed: {e}"))
+            let message = format!("submit failed: {e}");
+            (submit_error_status(&message, state.rpc_client.is_connected()), message)
         }
+    }
+}
+
+/// How a node's submit error is answered to the scheduler. 200: the node already has the
+/// transaction (a retry after a timed-out relay). 422: the node refused it, so it never goes
+/// out. 503: anything else (not connected, timed out, a node restart), tried again next tick.
+/// A 502 for every error, as before, failed for good each post due while the node restarted.
+fn submit_error_status(message: &str, connected: bool) -> StatusCode {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("already in the mempool") || lower.contains("already accepted") {
+        StatusCode::OK
+    } else if connected && lower.contains("rejected transaction") {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
@@ -939,13 +955,13 @@ async fn register_device(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     let watched_sample: Vec<&String> = payload.watched_addresses.iter().take(4).collect();
     tracing::info!(
-        "[Push] register platform={} token=...{} watched={} watched_sample={:?} groups={} bcast_channels={:?} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} apns_topic={:?} primary={} auth={}",
+        "[Push] register platform={} token=...{} watched={} watched_sample={:?} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} apns_topic={:?} primary={} auth={}",
         payload.platform,
         token_suffix,
         payload.watched_addresses.len(),
         watched_sample,
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
-        payload.watched_broadcast_channels,
+        payload.watched_broadcast_channels.len(),
         payload.kaposts_pubkey.is_some(),
         payload.kaposts_watch_authors.len(),
         payload.watch_only_addresses.len(),
@@ -1067,11 +1083,11 @@ async fn update_registration(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     // apns_topic is the requested one; a topic not in APNS_ALLOWED_TOPICS is dropped on store.
     tracing::info!(
-        "[Push] update token=...{} watched={} groups={} bcast_channels={:?} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} apns_topic={:?} primary={} auth={}",
+        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} apns_topic={:?} primary={} auth={}",
         token_suffix,
         payload.watched_addresses.len(),
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
-        payload.watched_broadcast_channels,
+        payload.watched_broadcast_channels.len(),
         payload.kaposts_pubkey.is_some(),
         payload.kaposts_watch_authors.len(),
         payload.watch_only_addresses.len(),
@@ -2727,6 +2743,26 @@ mod registration_guard_tests {
         assert_eq!(keep(PushAuthMode::Mixed, &other, None), None);
         assert_eq!(keep(PushAuthMode::Legacy, &other, None), Some(other.clone()));
         assert_eq!(kaposts_pubkey_for_signer(PushAuthMode::Mixed, None, Some(&binding)), None);
+    }
+
+    #[test]
+    fn only_a_node_refusal_ends_a_scheduled_post() {
+        use axum::http::StatusCode;
+        assert_eq!(
+            submit_error_status("submit failed: Rejected transaction ab: transaction ab is already in the mempool", true),
+            StatusCode::OK
+        );
+        assert_eq!(
+            submit_error_status("submit failed: Rejected transaction ab: already spent by transaction cd in the mempool", true),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(submit_error_status("submit failed: not connected", false), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(submit_error_status("submit failed: RPC request timeout", true), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            submit_error_status("submit failed: Rejected transaction ab: x", false),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a refusal with no node behind it is not trusted"
+        );
     }
 
     #[test]

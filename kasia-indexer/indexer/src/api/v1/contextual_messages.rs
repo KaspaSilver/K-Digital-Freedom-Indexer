@@ -107,9 +107,8 @@ async fn import_contextual_messages(
     Json(txs): Json<Vec<ImportTx>>,
 ) -> impl IntoResponse {
     let outcome = spawn_blocking(move || -> anyhow::Result<ImportResult> {
-        let mut imported = 0usize;
         let mut skipped = 0usize;
-        let mut wtx = state.tx_keyspace.write_tx()?;
+        let mut rows = Vec::new();
         for t in &txs {
             let Ok(payload) = import_hex_vec(&t.payload) else {
                 skipped += 1;
@@ -143,9 +142,6 @@ async fn import_contextual_messages(
             let mut alias = [0u8; 16];
             let len = cm.alias.len().min(16);
             alias[..len].copy_from_slice(&cm.alias[..len]);
-            state
-                .tx_id_to_contextual_message_partition
-                .insert_wtx(&mut wtx, &tx_id, cm.sealed_hex);
             let cmk = ContextualMessageBySenderKey {
                 sender: addr,
                 alias,
@@ -155,13 +151,26 @@ async fn import_contextual_messages(
                 version: 1,
                 tx_id,
             };
-            state
-                .contextual_message_by_sender_partition
-                .insert(&mut wtx, &cmk);
-            imported += 1;
+            rows.push((cmk, cm.sealed_hex.to_vec()));
         }
-        let _ = wtx.commit()?;
-        Ok(ImportResult { imported, skipped })
+        // A conflict with the indexer's own writes used to be dropped and the import reported
+        // done; it is written again until it lands.
+        loop {
+            let mut wtx = state.tx_keyspace.write_tx()?;
+            for (cmk, sealed_hex) in &rows {
+                state
+                    .tx_id_to_contextual_message_partition
+                    .insert_wtx(&mut wtx, &cmk.tx_id, sealed_hex);
+                state
+                    .contextual_message_by_sender_partition
+                    .insert(&mut wtx, cmk);
+            }
+            if wtx.commit()?.is_ok() {
+                break;
+            }
+            tracing::warn!("contextual-messages import: commit conflict, retrying");
+        }
+        Ok(ImportResult { imported: rows.len(), skipped })
     })
     .await;
 

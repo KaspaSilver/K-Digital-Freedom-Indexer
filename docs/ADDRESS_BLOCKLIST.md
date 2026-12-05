@@ -29,8 +29,15 @@ POST /api/blocklist/remove { "address": "kaspa:q…" }
 - `chats` and `groups` count transactions. The other figures count rows.
 - `warning`: the address is listed and blocked anyway, but its chat messages were not purged
   (the chat indexer was down or refused). Adding it again retries the purge.
-- Removing an address only stops blocking. Purged data does not come back. KaPosts can be
-  rebuilt with the KaPosts reindex, which skips addresses that are still blocked.
+- Removing an address only stops blocking. Purged data does not come back:
+  - every transaction purged is tombstoned (`kachat_removed_txs`);
+  - so is everything the processor and the profiles follower drop while the address is blocked;
+  - a reindex or a restart's catch-up skips tombstoned transactions, so neither brings them
+    back after the unblock.
+- KaPosts purged by key match all three forms of the key (`02x`, `03x`, bare `x`). Others'
+  votes on the purged posts go with them.
+- A second pass runs 20 seconds after an add, for what the processes stored before they reread
+  the list (as for timeouts).
 
 ## What is blocked, and where
 

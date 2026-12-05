@@ -966,6 +966,18 @@ async fn handle_stats(
     // Check rate limit first
     check_rate_limit(&app_state, addr).await?;
 
+    // Seven COUNT(*)s and the chat indexer's slice per request: kept for STATS_CACHE_FOR, and
+    // one request at a time builds it.
+    static CACHE: tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> =
+        tokio::sync::Mutex::const_new(None);
+    const STATS_CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut cache = CACHE.lock().await;
+    if let Some((at, value)) = cache.as_ref()
+        && at.elapsed() < STATS_CACHE_FOR
+    {
+        return Ok(Json(value.clone()));
+    }
+
     match app_state.db.get_stats().await {
         Ok(stats) => {
             let mut out = serde_json::json!({
@@ -985,6 +997,7 @@ async fn handle_stats(
                     o.insert(k.clone(), v.clone());
                 }
             }
+            *cache = Some((std::time::Instant::now(), out.clone()));
             Ok(Json(out))
         }
         Err(e) => {

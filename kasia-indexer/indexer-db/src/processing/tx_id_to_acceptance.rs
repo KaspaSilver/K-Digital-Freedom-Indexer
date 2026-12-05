@@ -190,6 +190,35 @@ impl TxIDToAcceptancePartition {
         })
     }
 
+    /// The chain block `accepting_block_hash` was removed: the record goes back to not accepted
+    /// (a zero header) until a chain block accepts the tx again. A record accepted by another
+    /// block is left as it is. Returns what update_acceptance_wtx returns.
+    pub fn clear_acceptance_wtx(
+        &self,
+        wtx: &mut WriteTransaction,
+        k: &AcceptanceKey,
+        accepting_block_hash: [u8; 32],
+    ) -> anyhow::Result<LookupOutput> {
+        let old_value = wtx.fetch_update(&self.0, k.as_bytes(), |old_value| {
+            let old_value = old_value?;
+            let (header, _) = AcceptanceValueHeader::read_from_prefix(old_value.as_ref()).ok()?;
+            if header.accepting_block_hash != accepting_block_hash {
+                return Some(old_value.clone());
+            }
+            let mut v = old_value.to_vec();
+            v[..size_of::<AcceptanceValueHeader>()]
+                .copy_from_slice(AcceptanceValueHeader::new_zeroed().as_bytes());
+            Some(v.into())
+        })?;
+        Ok(match old_value {
+            None => LookupOutput::KeyDoesNotExist,
+            Some(value) if value.len() > size_of::<AcceptanceValueHeader>() => {
+                LookupOutput::KeysExistsWithEntries
+            }
+            Some(_) => LookupOutput::KeyExistsNoEntries,
+        })
+    }
+
     pub fn resolve_entries_wtx(
         &self,
         wtx: &mut WriteTransaction,
@@ -216,6 +245,31 @@ impl TxIDToAcceptancePartition {
             entries = &entries[2 + key_len..];
         }
         Ok(true)
+    }
+
+    /// The entries waiting on the sender (committed state), left in place: each one's partition
+    /// and key.
+    pub fn entries(
+        &self,
+        k: &AcceptanceKey,
+        key_len_fn: impl Fn(PartitionId) -> usize,
+    ) -> anyhow::Result<Vec<(PartitionId, Vec<u8>)>> {
+        let Some(value) = self.0.inner().get(k.as_bytes())? else {
+            return Ok(Vec::new());
+        };
+        let mut entries = value.get(size_of::<AcceptanceValueHeader>()..).unwrap_or_default();
+        let mut out = Vec::new();
+        while !entries.is_empty() {
+            let partition_id = PartitionId::try_read_from_bytes(&entries[..1])
+                .map_err(|_| anyhow::anyhow!("Invalid partition id: {}", entries[0]))?;
+            let key_len = key_len_fn(partition_id);
+            let key = entries
+                .get(2..2 + key_len)
+                .ok_or_else(|| anyhow::anyhow!("Truncated acceptance entry"))?;
+            out.push((partition_id, key.to_vec()));
+            entries = &entries[2 + key_len..];
+        }
+        Ok(out)
     }
 
     /// Cut the record back to its header, dropping the entries that wait on the sender. Returns

@@ -70,3 +70,6 @@ as with `feature_kaplay`). Off = new messages are not checked; the list is kept.
 
 - Adding a word does not touch stored messages. The panel offers the purge preview after a change.
 - Removing a word does not bring purged messages back.
+- A purged post's polls and poll votes, mentions, votes, translations and edits go with it, so
+  no mention notification outlives its post.
+- The purge reads 2,000 rows at a time, not the whole store at once.

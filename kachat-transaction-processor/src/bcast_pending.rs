@@ -104,6 +104,7 @@ async fn sweep(pool: &DbPool) -> Result<u64> {
             AND (substring(t.payload FROM 1 FOR length($3)) = $3 \
                  OR substring(t.payload FROM 1 FOR length($4)) = $4) \
             AND NOT EXISTS (SELECT 1 FROM kachat_broadcasts b WHERE b.transaction_id = t.transaction_id) \
+            AND NOT EXISTS (SELECT 1 FROM kachat_removed_txs r WHERE r.transaction_id = t.transaction_id) \
          ON CONFLICT (transaction_id) DO NOTHING",
     )
     .bind(now)

@@ -325,18 +325,39 @@ pub const MAX_KACHAT_MESSAGE_CHARS: usize = 25_000;
 const MIN_ART_GLYPHS: usize = 30;
 const ART_GLYPH_PERCENT: usize = 30;
 
-/// Base64 picture data without a `data:` prefix: the start of a JPEG, PNG or GIF file and enough
-/// of the rest that it can't be a word or a link. Postgres reads the same pattern (`~`) in the
-/// room-image cleanup, so both find the same messages.
-pub const IMAGE_BASE64_PATTERN: &str = "(/9j/|iVBORw0KGgo|R0lGOD[dl]h)[A-Za-z0-9+/]{100}";
+/// Base64 picture data without a `data:` prefix: the start of a JPEG, PNG or GIF file, at the
+/// start of a base64 run, and enough of the rest that it can't be a word or a link. Inside a run
+/// the marker is only chance: `/9j/` turns up in about 1 in 200 voice-note parts. Postgres reads
+/// the same pattern (`~`) in the room-image cleanup, so both find the same messages.
+pub const IMAGE_BASE64_PATTERN: &str = "(^|[^A-Za-z0-9+/])(/9j/|iVBORw0KGgo|R0lGOD[dl]h)[A-Za-z0-9+/]{100}";
+
+/// What the room gates read: the content as sent and, for a JSON message, every string in it
+/// decoded, so a JSON escape (`\/`, `\u002e`) can't hide a picture or a link.
+pub fn gate_texts(content: &str) -> Vec<String> {
+    fn strings(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![content.to_string()];
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(content.trim()) {
+        strings(&value, &mut out);
+    }
+    out
+}
 
 /// Whether a room message carries a picture: a `data:image/` URL anywhere (a file message, or one
 /// pasted into a reply's text) or bare base64 picture data. Rooms are text: apps don't show these
 /// pictures, only a wall of characters, so they are never stored.
 pub fn carries_image(content: &str) -> bool {
     static BASE64: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    content.to_ascii_lowercase().contains("data:image/")
-        || BASE64.get_or_init(|| regex::Regex::new(IMAGE_BASE64_PATTERN).expect("valid pattern")).is_match(content)
+    let base64 = BASE64.get_or_init(|| regex::Regex::new(IMAGE_BASE64_PATTERN).expect("valid pattern"));
+    gate_texts(content)
+        .iter()
+        .any(|text| text.to_ascii_lowercase().contains("data:image/") || base64.is_match(text))
 }
 
 /// A link to a kasanova site (`cdn.kasanova.io/…`, `kasanova.app`, …), not the bare word. Read
@@ -1255,9 +1276,10 @@ impl KProtocolProcessor {
             if let Some(pk) = action_sender_pubkey(&action_type) {
                 if is_kaposts_denied(pk) || is_pubkey_blocked(pk) {
                     tracing::debug!(
-                        "Skipping KaPosts content from blocked/muted author {} (tx {})",
+                        "Skipping post content from blocked/muted author {} (tx {})",
                         pk, transaction_id
                     );
+                    self.tombstone(transaction_id).await;
                     return Ok(());
                 }
             }
@@ -1431,7 +1453,7 @@ impl KProtocolProcessor {
             info!("Broadcast {} on #{} not stored: carries a picture", transaction_id, channel);
             return Ok(BcastOutcome::Done);
         }
-        if has_kasanova_link(content) {
+        if gate_texts(content).iter().any(|text| has_kasanova_link(text)) {
             info!("Broadcast {} on #{} not stored: kasanova link", transaction_id, channel);
             return Ok(BcastOutcome::Done);
         }
@@ -1562,10 +1584,15 @@ impl KProtocolProcessor {
         // Address blocklist: a blocked sender's room messages and game stamps are never stored.
         if is_address_blocked(&sender_address) {
             debug!("Broadcast {} from blocked address {} not stored", transaction_id, sender_address);
+            self.tombstone(transaction_id).await;
             return Ok(BcastOutcome::Done);
         }
 
         let block_time = transaction.block_time.unwrap_or(0);
+        if crate::push_notify::is_broken_envelope(content) {
+            info!("Broadcast {} on #{} not stored: an envelope with no valid target", transaction_id, channel);
+            return Ok(BcastOutcome::Done);
+        }
         let envelope = crate::push_notify::room_envelope_target(content);
         let inserted = self
             .store_room_message(&transaction_id_bytes, &channel, &sender_address, content, block_time, &envelope)
@@ -1634,11 +1661,16 @@ impl KProtocolProcessor {
                 return Ok(None);
             }
         }
+        // A reaction's or edit's target, for a later delete of that message to find it by index.
+        let target_tx = envelope
+            .as_ref()
+            .filter(|(kind, _)| kind == "reaction" || kind == "edit")
+            .and_then(|(_, target)| hex::decode(target).ok());
         let inserted = sqlx::query(
             r#"
             INSERT INTO kachat_broadcasts (
-                transaction_id, block_time, channel, sender_address, content
-            ) VALUES ($1, $2, $3, $4, $5)
+                transaction_id, block_time, channel, sender_address, content, target_tx
+            ) VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (transaction_id) DO NOTHING
             "#,
         )
@@ -1647,10 +1679,35 @@ impl KProtocolProcessor {
         .bind(channel)
         .bind(sender)
         .bind(content)
+        .bind(target_tx)
         .execute(&self.db_pool)
         .await?
         .rows_affected()
             > 0;
+        // Asked again AFTER saving, as posts do (`drop_if_deleted`): a delete on another worker
+        // may have looked for this message before it was saved. Each writes, then reads, so one
+        // of the two always sees the other.
+        if inserted && self.room_delete_waiting(tx, channel, sender).await? {
+            sqlx::query("DELETE FROM kachat_broadcasts WHERE transaction_id = $1")
+                .bind(tx)
+                .execute(&self.db_pool)
+                .await?;
+            info!("Broadcast {} on #{} not kept: its sender deleted it", hex::encode(tx), channel);
+            return Ok(None);
+        }
+        // The same for a reaction or edit: its message's delete may have run before it was saved.
+        if let Some((kind, target)) = envelope
+            && inserted
+            && kind != "delete"
+            && self.room_message_deleted(target, channel).await?
+        {
+            sqlx::query("DELETE FROM kachat_broadcasts WHERE transaction_id = $1")
+                .bind(tx)
+                .execute(&self.db_pool)
+                .await?;
+            debug!("Broadcast {} not kept: a {} on deleted message {}", hex::encode(tx), kind, target);
+            return Ok(None);
+        }
         if let Some((kind, target)) = envelope {
             if kind == "delete" {
                 self.apply_room_delete(tx, target, channel, sender, block_time).await?;
@@ -1692,7 +1749,7 @@ impl KProtocolProcessor {
         .await?
         .rows_affected();
         if removed > 0 {
-            self.finish_room_delete(&target, target_hex, channel).await?;
+            self.finish_room_delete(&target, channel).await?;
             info!("Room message {} on #{} deleted by its sender", target_hex, channel);
         }
         Ok(())
@@ -1711,7 +1768,7 @@ impl KProtocolProcessor {
         .await?
             > 0;
         if waiting {
-            self.finish_room_delete(tx, &hex::encode(tx), channel).await?;
+            self.finish_room_delete(tx, channel).await?;
         }
         Ok(waiting)
     }
@@ -1730,24 +1787,18 @@ impl KProtocolProcessor {
     }
 
     /// Mark a deleted message's delete applied and remove the reactions and edits on it.
-    async fn finish_room_delete(&self, target: &[u8], target_hex: &str, channel: &str) -> Result<()> {
+    async fn finish_room_delete(&self, target: &[u8], channel: &str) -> Result<()> {
         sqlx::query("UPDATE kachat_room_deletes SET applied = true WHERE target_tx = $1 AND channel = $2")
             .bind(target)
             .bind(channel)
             .execute(&self.db_pool)
             .await?;
-        // The LIKE narrows to rows naming the target; the JSON check confirms. pg_input_is_valid
-        // keeps a plain-text row from failing the cast.
-        sqlx::query(
-            "DELETE FROM kachat_broadcasts WHERE channel = $1 AND content ILIKE '%' || $2 || '%' \
-             AND CASE WHEN pg_input_is_valid(content, 'jsonb') \
-                 THEN content::jsonb->>'type' IN ('reaction', 'edit') AND lower(content::jsonb->>'targetTxId') = $2 \
-                 ELSE false END",
-        )
-        .bind(channel)
-        .bind(target_hex)
-        .execute(&self.db_pool)
-        .await?;
+        // By the reactions' and edits' stored target (`target_tx`, indexed).
+        sqlx::query("DELETE FROM kachat_broadcasts WHERE target_tx = $1 AND channel = $2")
+            .bind(target)
+            .bind(channel)
+            .execute(&self.db_pool)
+            .await?;
         Ok(())
     }
 
@@ -3585,6 +3636,9 @@ impl KProtocolProcessor {
             || is_kaposts_denied(&k_tip.sender_pubkey)
             || is_pubkey_blocked(&k_tip.sender_pubkey)
         {
+            if FEATURE_KAPOSTS.load(std::sync::atomic::Ordering::Relaxed) {
+                self.tombstone(transaction_id).await;
+            }
             return Ok(BcastOutcome::Done);
         }
 
@@ -4270,6 +4324,26 @@ impl KProtocolProcessor {
         Ok(r.rows_affected() > 0)
     }
 
+    /// Mark a transaction dropped for its blocked, muted or timed-out sender as removed
+    /// (`kachat_removed_txs`), so it stays out once the block or timeout ends: a reindex or the
+    /// restart catch-up would store it otherwise. A failure is only logged.
+    async fn tombstone(&self, transaction_id: &str) {
+        let Ok(tx_id) = hex::decode(transaction_id) else {
+            return;
+        };
+        if let Err(e) = sqlx::query(
+            "INSERT INTO kachat_removed_txs (transaction_id, removed_at) VALUES ($1, $2) \
+             ON CONFLICT (transaction_id) DO NOTHING",
+        )
+        .bind(tx_id)
+        .bind(crate::bcast_pending::now_ms())
+        .execute(&self.db_pool)
+        .await
+        {
+            warn!("Cannot tombstone {}: {}", transaction_id, e);
+        }
+    }
+
     /// Whether the operator removed this transaction's content (`kachat_removed_txs`, written by
     /// the admin API when it deletes a post or a room message). A removed transaction is never
     /// stored again, whatever delivers it once more: the startup catch-up, a reindex, a retry.
@@ -4425,6 +4499,18 @@ mod broadcast_channel_tests {
         ] {
             assert!(!carries_image(content), "{content}");
         }
+        // The marker by chance inside a voice note's base64, as sent and with JSON's escaped
+        // slashes: no picture.
+        let run = format!("GkXfo59ChoEBQveBAULygQRC{}/9j/{}", "Q".repeat(40), "Z".repeat(150));
+        let voice = format!(r#"{{"type":"file","mimeType":"audio/webm","content":"data:audio/webm;base64,{run}"}}"#);
+        assert!(!carries_image(&voice));
+        assert!(!carries_image(&voice.replace('/', "\\/")));
+        // A picture hidden behind JSON escapes is still found.
+        let escaped = format!(r#"{{"type":"reply","text":"\/9j\/4AAQSkZJRgABAQAAAQABAAD{}"}}"#, "A".repeat(120));
+        assert!(carries_image(&escaped), "{escaped}");
+        let dotted = r#"{"type":"reply","text":"go to kasanova\u002eapp"}"#;
+        assert!(!has_kasanova_link(dotted));
+        assert!(gate_texts(dotted).iter().any(|t| has_kasanova_link(t)));
     }
 
     #[test]
@@ -4735,7 +4821,8 @@ mod room_delete_tests {
             "DROP SCHEMA IF EXISTS room_delete_test CASCADE",
             "CREATE SCHEMA room_delete_test",
             "CREATE TABLE kachat_broadcasts (id BIGSERIAL PRIMARY KEY, transaction_id BYTEA UNIQUE NOT NULL, \
-             block_time BIGINT NOT NULL, channel VARCHAR(36) NOT NULL, sender_address TEXT NOT NULL, content TEXT NOT NULL)",
+             block_time BIGINT NOT NULL, channel VARCHAR(36) NOT NULL, sender_address TEXT NOT NULL, content TEXT NOT NULL, \
+             target_tx BYTEA)",
             "CREATE TABLE kachat_room_deletes (transaction_id BYTEA PRIMARY KEY, target_tx BYTEA NOT NULL, \
              channel VARCHAR(36) NOT NULL, sender_address TEXT NOT NULL, block_time BIGINT NOT NULL, \
              applied BOOLEAN NOT NULL DEFAULT false)",

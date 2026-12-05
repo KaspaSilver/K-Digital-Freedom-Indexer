@@ -11,6 +11,8 @@ stored, so no app reading this indexer shows it, and no push goes out for it.
 - **Public rooms:** every room. A reply whose quote of an earlier message carries the link is
   dropped too.
 - **Not covered:** profile broadcasts, and direct and group chats.
+- In a room, the message is checked as sent and with every JSON string in it decoded, so a JSON
+  escape (`kasanova\u002eapp`) doesn't hide a link.
 - **A link** is `kasanova.<letters>` as a domain, any subdomain, any case: `cdn.kasanova.io/…`,
   `kasanova.app`. The pattern is `KASANOVA_LINK_PATTERN` in
   `kachat-transaction-processor/src/k_protocol.rs`.
@@ -20,7 +22,8 @@ stored, so no app reading this indexer shows it, and no push goes out for it.
 **Already stored** posts and room messages are deleted by the processor's hourly prune, and once
 at start, with the same pattern in SQL. KaPlay's game rooms are left out, as for pictures.
 - Posts are tombstoned (`kachat_removed_txs`), so a reindex never stores them again. Their
-  hashtags go with them; replies to them stay.
+  hashtags, polls and poll votes, mentions, votes, translations and edits go with them; replies
+  to them stay.
 - Room messages are not tombstoned: the room gate refuses them on a reindex.
 
 On the live data (2026-12-03) that is:

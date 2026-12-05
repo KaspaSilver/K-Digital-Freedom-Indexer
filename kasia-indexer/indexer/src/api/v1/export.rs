@@ -327,19 +327,23 @@ pub async fn purge_all(State(state): State<ExportApi>) -> impl IntoResponse {
             let part = state
                 .tx_keyspace
                 .open_partition(name, PartitionCreateOptions::default())?;
-            let keys: Vec<Vec<u8>> = {
-                let rtx = state.tx_keyspace.read_tx();
-                rtx.iter(&part)
-                    .filter_map(|kv| kv.ok().map(|(k, _)| k.to_vec()))
-                    .collect()
-            };
-            let mut wtx = state.tx_keyspace.write_tx()?;
-            for k in keys {
-                wtx.remove(&part, k);
-                removed += 1;
-            }
-            if wtx.commit()?.is_err() {
-                anyhow::bail!("commit conflict during purge");
+            // A conflict with the indexer's own writes is tried again with a fresh read, so the
+            // purge never stops with some partitions wiped and the rest kept.
+            loop {
+                let keys: Vec<Vec<u8>> = {
+                    let rtx = state.tx_keyspace.read_tx();
+                    rtx.keys(&part).map(|k| k.map(|k| k.to_vec())).collect::<Result<_, _>>()?
+                };
+                let count = keys.len();
+                let mut wtx = state.tx_keyspace.write_tx()?;
+                for k in keys {
+                    wtx.remove(&part, k);
+                }
+                if wtx.commit()?.is_ok() {
+                    removed += count;
+                    break;
+                }
+                tracing::warn!("purge-all: commit conflict on {name}, retrying");
             }
         }
         Ok(removed)

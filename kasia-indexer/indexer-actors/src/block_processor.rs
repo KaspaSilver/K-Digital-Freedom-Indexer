@@ -109,6 +109,9 @@ pub struct BlockProcessor {
     last_watched_prune: Option<Instant>,
     /// Where the sweep of watched outpoints whose address nobody watches any more resumes.
     watched_gc_cursor: Option<WatchedOutpointKey>,
+    /// The prune state before a pass whose block isn't committed yet. A retry after a conflict
+    /// puts it back, so the prune runs again instead of waiting out WATCHED_PRUNE_INTERVAL.
+    watched_prune_undo: Option<(Option<Instant>, Option<WatchedOutpointKey>)>,
     /// Sender lookups for the block being written, sent once it commits: (accepting daa, tx id).
     #[builder(default)]
     sender_requests: Vec<(u64, [u8; 32])>,
@@ -373,6 +376,10 @@ impl BlockProcessor {
     ) -> anyhow::Result<()> {
         // A retry after a conflict starts over.
         self.sender_requests.clear();
+        if let Some((last_prune, cursor)) = self.watched_prune_undo.take() {
+            self.last_watched_prune = last_prune;
+            self.watched_gc_cursor = cursor;
+        }
         let already_processed = self.block_compact_header_partition.insert_compact_header_wtx(
             wtx,
             block.header.hash.as_ref(),
@@ -402,6 +409,8 @@ impl BlockProcessor {
     /// source also waits on this thread. A request that doesn't fit keeps its pending key, so the
     /// next start asks again.
     fn send_sender_requests(&mut self) {
+        // Called once the block committed: its prune pass stands.
+        self.watched_prune_undo = None;
         for (daa_score, tx_id) in self.sender_requests.drain(..) {
             if self
                 .command_tx
@@ -430,6 +439,7 @@ impl BlockProcessor {
         {
             return Ok(());
         }
+        self.watched_prune_undo = Some((self.last_watched_prune, self.watched_gc_cursor));
         self.last_watched_prune = Some(Instant::now());
         let cutoff_ms = unix_ms().saturating_sub(WATCHED_SPEND_RETENTION.as_millis() as u64);
         let expired = self
@@ -651,7 +661,12 @@ impl BlockProcessor {
         // sender instead. With nothing configured, everything is stored (public default). The
         // acceptance record below is still written unconditionally so sender resolution for OTHER
         // (personal) transactions that spend these outputs keeps working.
-        let store_content = match &op {
+        // With the sender not known yet, nothing can be checked: the record is stored, and the
+        // sender resolution drops it if it isn't mine (virtual_chain_processor
+        // `personal_keeps`). Checked against no sender, my own outgoing handshakes and payments
+        // were never stored.
+        let sender_pending = sender.is_none() && crate::personal_filtering_active();
+        let store_content = sender_pending || match &op {
             SealedOperation::GroupMessageV1(gm) => {
                 // Decode the blinded id for the allowlist check; if it's malformed, fall back to
                 // the sender-is-mine half (the handler will reject the malformed id again at :896).

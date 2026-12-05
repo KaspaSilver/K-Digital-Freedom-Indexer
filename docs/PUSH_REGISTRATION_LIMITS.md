@@ -40,3 +40,13 @@ add a Status note here with the commit.
 - Other checks still refuse the whole registration: an empty or over-long address, an over-long
   alias, more than 32 capabilities.
 - Tests: the refusal test now checks the cut. All 69 chat indexer tests pass.
+
+## Since 2026-12-05 (docs/AUDIT_2026-12-05.md)
+
+- **Room bells and hidden senders are capped too:** 200 rooms with the bell on, 2,000 hidden
+  senders in all, room names up to 64 bytes. Longer lists are cut, not refused.
+- **Room pushes read only what they need** from each registration (its token, own address, bells
+  and hidden senders), not the whole registration.
+- **Register and update logs** show how many rooms have the bell on, not the list.
+- **A room with over 512 bells on:** each push starts the cut at a place picked by its tx, so it
+  isn't always the same devices that are left out.

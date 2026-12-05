@@ -652,9 +652,11 @@ impl VirtualProcessor {
                 .tx_id_to_acceptance_partition
                 .key_by_tx_id(tx_id)?
                 .expect("Key must exists");
+            // Not accepted any more: marking it accepted by the removed block (as before) made
+            // the APIs name a block no longer on the chain until the tx was accepted again.
             let lookup_results = self
                 .tx_id_to_acceptance_partition
-                .update_acceptance_wtx(wtx, &key, block, daa)?;
+                .clear_acceptance_wtx(wtx, &key, block)?;
             if let LookupOutput::KeysExistsWithEntries = lookup_results {
                 self.pending_sender_resolution_partition.remove_wtx(
                     wtx,
@@ -851,11 +853,60 @@ impl VirtualProcessor {
     /// still to be indexed by sender are never written; the ones already written under the
     /// receiver, inbox tag, group or recipient (with an unknown sender) are removed, along with
     /// the payload. No push.
-    fn discard_blocked_sender(
+    /// Personal mode, with the sender now known: whether the block processor would have stored
+    /// this record (its `store_content`). A record whose sender was unknown is stored until then.
+    fn personal_keeps(
+        &self,
+        key: &AcceptanceKey,
+        sender: &AddressPayload,
+        tx_id: &[u8; 32],
+    ) -> anyhow::Result<bool> {
+        let entries = self.tx_id_to_acceptance_partition.entries(key, entry_key_len)?;
+        // Nothing waits: already resolved (a second answer for the tx). Its rows stand as decided.
+        if entries.is_empty() {
+            return Ok(true);
+        }
+        // The receiver the block processor picks with the sender known, as the rekey in
+        // `handle_sender_address`: the alt one when the records sit on the sender's change.
+        let alt = self.tx_alt_receiver_partition.get(tx_id)?;
+        let receiver = match alt {
+            Some(alt) if key.receiver == *sender && alt.receiver != *sender => alt.receiver,
+            // On the sender's change with no alt noted (a later copy of a resolved tx): the real
+            // receiver is unknown here, so the record is kept.
+            None if key.receiver == *sender => return Ok(true),
+            _ => key.receiver,
+        };
+        let address_allows = crate::personal_allows(Some(sender), &receiver);
+        let mut inbox_tag_allows = false;
+        for (partition_id, entry_key) in entries {
+            match partition_id {
+                PartitionId::GroupMessageByBlindedGroupId => {
+                    let entry_key = GroupMessageKeyByBlindedGroupId::try_ref_from_bytes(&entry_key)
+                        .map_err(|_| anyhow::anyhow!("Key conversion error"))?;
+                    return Ok(crate::personal_group_message_allows(
+                        Some(sender),
+                        &entry_key.blinded_group_id,
+                    ));
+                }
+                PartitionId::ContextualMessageByInbox => {
+                    let entry_key = ContextualMessageByInboxKey::try_ref_from_bytes(&entry_key)
+                        .map_err(|_| anyhow::anyhow!("Key conversion error"))?;
+                    inbox_tag_allows |= crate::is_personal_inbox_tag(&entry_key.inbox_tag);
+                }
+                _ => {}
+            }
+        }
+        Ok(address_allows || inbox_tag_allows)
+    }
+
+    /// Drop a record that waited on its sender: a blocked sender's (`blocked`), or one personal
+    /// mode doesn't keep.
+    fn discard_sender_record(
         &self,
         key: &AcceptanceKey,
         tx_id: [u8; 32],
         daa: DaaScore,
+        blocked: bool,
     ) -> anyhow::Result<()> {
         let open = |name: &str| self.tx_keyspace.open_partition(name, PartitionCreateOptions::default());
         let payloads = crate::CHAT_TX_ID_PARTITIONS.map(open);
@@ -893,12 +944,16 @@ impl VirtualProcessor {
             }
             self.tx_alt_receiver_partition.remove_wtx(&mut wtx, &tx_id);
             if wtx.commit()?.is_ok() {
-                // Another block can carry the same tx, with its sender unknown then.
-                crate::remember_blocked_tx(tx_id);
-                debug!(tx_id = %tx_id.to_hex_64(), "Dropped a blocked sender's record");
+                if blocked {
+                    // Another block can carry the same tx, with its sender unknown then.
+                    crate::remember_blocked_tx(tx_id);
+                    debug!(tx_id = %tx_id.to_hex_64(), "Dropped a blocked sender's record");
+                } else {
+                    debug!(tx_id = %tx_id.to_hex_64(), "Dropped a record personal mode doesn't keep");
+                }
                 return Ok(());
             }
-            warn!("Conflict detected, retry dropping a blocked sender's record");
+            warn!("Conflict detected, retry dropping a record that waited on its sender");
         }
     }
 
@@ -915,7 +970,10 @@ impl VirtualProcessor {
             .key_by_tx_id(&tx_id)?
             .expect("Key must exists");
         if crate::is_blocked_address(&sender) {
-            return self.discard_blocked_sender(&key, tx_id, daa);
+            return self.discard_sender_record(&key, tx_id, daa, true);
+        }
+        if crate::personal_filtering_active() && !self.personal_keeps(&key, &sender, &tx_id)? {
+            return self.discard_sender_record(&key, tx_id, daa, false);
         }
         loop {
             let mut wtx = self.tx_keyspace.write_tx()?;

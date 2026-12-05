@@ -328,6 +328,15 @@ async fn purge(pool: &PgPool, address: &str, xonly: Option<Vec<u8>>, since: i64)
             .await?;
     purged.profiles = saves.len() as i64;
     if !saves.is_empty() {
+        // Tombstoned like the rest, so the profiles follower never saves them again.
+        sqlx::query(
+            "INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
+             SELECT id, $2 FROM unnest($1::bytea[]) AS id ON CONFLICT (transaction_id) DO NOTHING",
+        )
+        .bind(&saves)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE names_profiles p SET profile = s.profile, daa = s.daa, tx_id = s.tx_id, updated_at = s.block_time \
              FROM (SELECT DISTINCT ON (spk) spk, profile, daa, tx_id, block_time FROM profile_saves \
@@ -349,17 +358,24 @@ async fn purge(pool: &PgPool, address: &str, xonly: Option<Vec<u8>>, since: i64)
     Ok(purged)
 }
 
-/// The rows keyed by deleted posts: polls, cached translations and mentions. Hashtags cascade.
-async fn with_posts(tx: &mut Transaction<'_, Postgres>, posts: &[Vec<u8>]) -> Result<i64, sqlx::Error> {
+/// The rows keyed by a post, which go with it: its poll and the poll's votes, cached
+/// translations, mentions, votes and edits. Hashtags cascade. `$1` is the posts' ids.
+pub(crate) const POST_DEPENDENTS: [&str; 6] = [
+    "DELETE FROM k_polls WHERE post_id = ANY($1)",
+    "DELETE FROM k_poll_votes WHERE poll_id = ANY($1)",
+    "DELETE FROM post_translations WHERE post_id = ANY($1)",
+    "DELETE FROM k_mentions WHERE content_id = ANY($1)",
+    "DELETE FROM k_votes WHERE post_id = ANY($1)",
+    "DELETE FROM k_edits WHERE post_id = ANY($1)",
+];
+
+/// The rows keyed by deleted posts (POST_DEPENDENTS).
+pub(crate) async fn with_posts(tx: &mut Transaction<'_, Postgres>, posts: &[Vec<u8>]) -> Result<i64, sqlx::Error> {
     if posts.is_empty() {
         return Ok(0);
     }
     let mut n = 0;
-    for sql in [
-        "DELETE FROM k_polls WHERE post_id = ANY($1)",
-        "DELETE FROM post_translations WHERE post_id = ANY($1)",
-        "DELETE FROM k_mentions WHERE content_id = ANY($1)",
-    ] {
+    for sql in POST_DEPENDENTS {
         n += sqlx::query(sql).bind(posts).execute(&mut **tx).await?.rows_affected() as i64;
     }
     Ok(n)

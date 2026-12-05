@@ -236,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(std::sync::Arc::from);
+    let token_set = admin_token.is_some();
     if admin_token.is_none() && !is_loopback_bind(&args.bind_address) {
         tracing::warn!(
             "ADMIN_TOKEN is not set and the admin API listens on {}: anything that can reach \
@@ -296,7 +297,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024))
         // No CORS layer (kachat-audits IDX-003): the dashboard is same-origin or
         // proxied server-side by the panel, so other web origins get no access.
-        .layer(axum::middleware::from_fn(refuse_cross_site))
+        .layer(axum::middleware::from_fn(move |req, next| refuse_cross_site(token_set, req, next)))
         .layer(axum::middleware::from_fn(move |req, next| {
             require_admin_token(admin_token.clone(), req, next)
         }))
@@ -364,16 +365,28 @@ mod admin_token_tests {
 /// `Sec-Fetch-Site: cross-site`. A plain HTML form POST from any web page used to be
 /// enough to purge the chat store. Server-side callers (the panel's proxy, curl)
 /// send no Origin and are unaffected.
-async fn refuse_cross_site(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+///
+/// With no ADMIN_TOKEN, a browser's Origin must also name the dashboard by an IP address or
+/// localhost: DNS rebinding points an attacker's name at this machine, and its page's Origin
+/// then equals the Host. Rebinding can't add the token, so with one set any name works.
+async fn refuse_cross_site(
+    token_set: bool,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
     use axum::http::{Method, StatusCode};
     use axum::response::IntoResponse;
-    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && is_cross_site(req.headers()) {
-        return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && is_cross_site(req.headers(), token_set) {
+        return (
+            StatusCode::FORBIDDEN,
+            "cross-site request refused (open the dashboard by IP address or localhost, or set ADMIN_TOKEN)",
+        )
+            .into_response();
     }
     next.run(req).await
 }
 
-fn is_cross_site(headers: &axum::http::HeaderMap) -> bool {
+fn is_cross_site(headers: &axum::http::HeaderMap, token_set: bool) -> bool {
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     if get("sec-fetch-site") == Some("cross-site") {
         return true;
@@ -382,14 +395,28 @@ fn is_cross_site(headers: &axum::http::HeaderMap) -> bool {
         None => false,
         Some(origin) => {
             let origin_host = origin.split_once("://").map(|(_, rest)| rest).unwrap_or(origin);
-            Some(origin_host.trim_end_matches('/')) != get("host")
+            let origin_host = origin_host.trim_end_matches('/');
+            Some(origin_host) != get("host") || (!token_set && !rebinding_safe(origin_host))
         }
     }
 }
 
+/// A host (with or without a port) no one else's DNS can point here: an IP address, or
+/// localhost, which browsers resolve to this machine themselves.
+fn rebinding_safe(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, port)| {
+            if port.bytes().all(|b| b.is_ascii_digit()) { name } else { host }
+        }),
+    };
+    let name = name.to_ascii_lowercase();
+    name.parse::<std::net::IpAddr>().is_ok() || name == "localhost" || name.ends_with(".localhost")
+}
+
 #[cfg(test)]
 mod cross_site_tests {
-    use super::is_cross_site;
+    use super::{is_cross_site, rebinding_safe};
     use axum::http::HeaderMap;
 
     fn h(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
@@ -402,10 +429,27 @@ mod cross_site_tests {
 
     #[test]
     fn refuses_other_origins_and_allows_same_origin_or_none() {
-        assert!(is_cross_site(&h(&[("origin", "http://evil.example"), ("host", "localhost:3081")])));
-        assert!(is_cross_site(&h(&[("sec-fetch-site", "cross-site"), ("host", "localhost:3081")])));
-        assert!(!is_cross_site(&h(&[("origin", "http://localhost:3081"), ("host", "localhost:3081")])));
-        assert!(!is_cross_site(&h(&[("host", "kachat-app:3081")])), "server-side proxy sends no Origin");
+        for token_set in [false, true] {
+            assert!(is_cross_site(&h(&[("origin", "http://evil.example"), ("host", "localhost:3081")]), token_set));
+            assert!(is_cross_site(&h(&[("sec-fetch-site", "cross-site"), ("host", "localhost:3081")]), token_set));
+            assert!(!is_cross_site(&h(&[("origin", "http://localhost:3081"), ("host", "localhost:3081")]), token_set));
+            assert!(!is_cross_site(&h(&[("origin", "http://192.168.1.5:3081"), ("host", "192.168.1.5:3081")]), token_set));
+            assert!(!is_cross_site(&h(&[("host", "kachat-app:3081")]), token_set), "server-side proxy sends no Origin");
+        }
+        // DNS rebinding: the attacker's name, same in Origin and Host. Only the token stops it.
+        let rebound = h(&[("origin", "http://evil.example:3081"), ("host", "evil.example:3081")]);
+        assert!(is_cross_site(&rebound, false));
+        assert!(!is_cross_site(&rebound, true));
+    }
+
+    #[test]
+    fn only_addresses_and_localhost_are_rebinding_safe() {
+        for host in ["127.0.0.1:3081", "localhost", "LOCALHOST:3081", "[::1]:3081", "app.localhost:1", "10.0.0.2"] {
+            assert!(rebinding_safe(host), "{host}");
+        }
+        for host in ["evil.example", "evil.example:3081", "localhost.evil.example", "kachat-app:3081"] {
+            assert!(!rebinding_safe(host), "{host}");
+        }
     }
 }
 
@@ -901,86 +945,28 @@ async fn post_remove(
     }
     let pubkey_bytes = hex::decode(&pubkey).map_err(|_| ApiError::bad_request("Invalid pubkey hex"))?;
 
-    let (mentions, contents, votes, broadcasts, blocks, follows) = if req.dry_run {
-        // Preview: count only.
-        let row = sqlx::query(
-            r#"
-            SELECT
-                (SELECT COUNT(*) FROM k_mentions   WHERE sender_pubkey = $1) AS mentions,
-                (SELECT COUNT(*) FROM k_contents   WHERE sender_pubkey = $1) AS contents,
-                (SELECT COUNT(*) FROM k_votes      WHERE sender_pubkey = $1) AS votes,
-                (SELECT COUNT(*) FROM k_broadcasts WHERE sender_pubkey = $1) AS broadcasts,
-                (SELECT COUNT(*) FROM k_blocks     WHERE sender_pubkey = $1) AS blocks,
-                (SELECT COUNT(*) FROM k_follows    WHERE sender_pubkey = $1) AS follows
-            "#,
-        )
-        .bind(&pubkey_bytes)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(ApiError::db)?;
-        (
-            row.get::<i64, _>("mentions"),
-            row.get::<i64, _>("contents"),
-            row.get::<i64, _>("votes"),
-            row.get::<i64, _>("broadcasts"),
-            row.get::<i64, _>("blocks"),
-            row.get::<i64, _>("follows"),
-        )
-    } else {
-        // Execute: atomic delete of every row authored by this pubkey (k_hashtags cascade
-        // from k_contents via FK). Mirrors kachat-content-remover's execute_removal. The
-        // deleted posts are tombstoned ($2 = removed_at) so the processor never re-stores them.
-        let row = sqlx::query(
-            r#"
-            WITH deleted_mentions AS (
-                DELETE FROM k_mentions WHERE sender_pubkey = $1 RETURNING id
-            ),
-            deleted_contents AS (
-                DELETE FROM k_contents WHERE sender_pubkey = $1 RETURNING id, transaction_id
-            ),
-            tombstones AS (
-                INSERT INTO kachat_removed_txs (transaction_id, removed_at)
-                SELECT transaction_id, $2 FROM deleted_contents
-                ON CONFLICT (transaction_id) DO NOTHING
-            ),
-            deleted_votes AS (
-                DELETE FROM k_votes WHERE sender_pubkey = $1 RETURNING id
-            ),
-            deleted_broadcasts AS (
-                DELETE FROM k_broadcasts WHERE sender_pubkey = $1 RETURNING id
-            ),
-            deleted_blocks AS (
-                DELETE FROM k_blocks WHERE sender_pubkey = $1 RETURNING id
-            ),
-            deleted_follows AS (
-                DELETE FROM k_follows WHERE sender_pubkey = $1 RETURNING id
-            )
-            SELECT
-                (SELECT COUNT(*) FROM deleted_mentions)   AS mentions,
-                (SELECT COUNT(*) FROM deleted_contents)   AS contents,
-                (SELECT COUNT(*) FROM deleted_votes)      AS votes,
-                (SELECT COUNT(*) FROM deleted_broadcasts) AS broadcasts,
-                (SELECT COUNT(*) FROM deleted_blocks)     AS blocks,
-                (SELECT COUNT(*) FROM deleted_follows)    AS follows
-            "#,
-        )
-        .bind(&pubkey_bytes)
+    // Everything the author sent on posts, under any form of the key (`02x`, `03x`, bare `x`
+    // are one author to the processor), tombstoned so the processor never stores it again. A
+    // preview runs the same statement and rolls it back.
+    let xonly = pubkey_bytes[pubkey_bytes.len() - 32..].to_vec();
+    let mut tx = state.pool.begin().await.map_err(ApiError::db)?;
+    let row = sqlx::query(&blocklist::author_purge_sql())
+        .bind(&xonly)
         .bind(now_ms())
-        .fetch_one(&state.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(ApiError::db)?;
+    if req.dry_run {
+        tx.rollback().await.map_err(ApiError::db)?;
+    } else {
+        tx.commit().await.map_err(ApiError::db)?;
         info!("kachat-admin executed content removal for {}", pubkey);
-        (
-            row.get::<i64, _>("mentions"),
-            row.get::<i64, _>("contents"),
-            row.get::<i64, _>("votes"),
-            row.get::<i64, _>("broadcasts"),
-            row.get::<i64, _>("blocks"),
-            row.get::<i64, _>("follows"),
-        )
-    };
-
-    let total = mentions + contents + votes + broadcasts + blocks + follows;
+    }
+    let count = |cte: &str| row.get::<i64, _>(cte);
+    let (mentions, contents, votes, broadcasts, blocks, follows) =
+        (count("d0"), count("contents"), count("d1"), count("d9"), count("d2"), count("d3"));
+    // Tips, edits, polls and the rest are in the total.
+    let total = count("total");
     Ok(Json(RemovalStats {
         dry_run: req.dry_run,
         pubkey,
@@ -1394,30 +1380,15 @@ async fn post_denylist_add(
     .await
     .map_err(ApiError::db)?;
 
-    // Purge everything this author has already published (same atomic CTE as moderation remove).
-    let row = sqlx::query(
-        r#"
-        WITH deleted_mentions AS (DELETE FROM k_mentions WHERE sender_pubkey = $1 RETURNING id),
-             deleted_contents AS (DELETE FROM k_contents WHERE sender_pubkey = $1 RETURNING id),
-             deleted_votes    AS (DELETE FROM k_votes    WHERE sender_pubkey = $1 RETURNING id),
-             deleted_blocks   AS (DELETE FROM k_blocks   WHERE sender_pubkey = $1 RETURNING id),
-             deleted_follows  AS (DELETE FROM k_follows  WHERE sender_pubkey = $1 RETURNING id)
-        SELECT (SELECT COUNT(*) FROM deleted_mentions) AS mentions,
-               (SELECT COUNT(*) FROM deleted_contents) AS contents,
-               (SELECT COUNT(*) FROM deleted_votes)    AS votes,
-               (SELECT COUNT(*) FROM deleted_blocks)   AS blocks,
-               (SELECT COUNT(*) FROM deleted_follows)  AS follows
-        "#,
-    )
-    .bind(&bytes)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(ApiError::db)?;
-    let purged = row.get::<i64, _>("mentions")
-        + row.get::<i64, _>("contents")
-        + row.get::<i64, _>("votes")
-        + row.get::<i64, _>("blocks")
-        + row.get::<i64, _>("follows");
+    // Purge everything this author has already published, under any form of the key, and
+    // tombstone it (the same statement as moderation remove).
+    let row = sqlx::query(&blocklist::author_purge_sql())
+        .bind(&bytes[bytes.len() - 32..])
+        .bind(now_ms())
+        .fetch_one(&state.pool)
+        .await
+        .map_err(ApiError::db)?;
+    let purged = row.get::<i64, _>("total");
     info!("kachat-admin {} author {} and purged {} existing rows", kind, pk, purged);
     Ok(Json(serde_json::json!({ "pubkey": pk, "kind": kind, "purged": purged })))
 }

@@ -35,6 +35,25 @@ row was affected). Then `submitted` on success, or back to `scheduled` / `failed
 as today. A cancel after the claim finds no `scheduled` row and answers `NOT_FOUND`.
 `GET /scheduled-posts` may list `submitting` as is; K treats an unknown status as still waiting.
 
+Since 2026-12-05 (docs/AUDIT_2026-12-05.md):
+- **The list hides unpublished text.** `GET /scheduled-posts?pubkey=` without the owner's
+  signature leaves out `postContent` of every post not `submitted`. Rows, statuses, errors and
+  times are listed as before; the apps read only those.
+  - To get the text, a request adds `ts` (ms, within 5 minutes of the server's clock) and
+    `signature`: the key's signature over `list-scheduled:<pubkey>:<ts>`, the same signing as
+    cancel.
+- **A post due while the node is down or restarting** is tried again on the next tick.
+  - Before, the relay answered 502 for every error, and the scheduler failed the post for good.
+  - Now the relay answers 422 when the node refused the transaction (the only answer that fails
+    a post), and 503 for anything else.
+  - A transaction the node already has counts as sent.
+- **A post whose relay timed out after the node took it** is marked `submitted`, not `failed`:
+  its spent coins are checked against the node's mempool and the key's own coins first.
+- **A node that is still syncing** is not asked for coins: the tick relays unchecked.
+- **A repeat of a waiting txId** is answered with the stored `notBefore`, not the new one.
+- **The 50-post quota and the one-row-per-coin rule** count all three forms of the key. They
+  are checked and stored in one transaction under a lock on the key.
+
 ## How K reads the answers
 
 - Cancel `NOT_FOUND` for a post the indexer held: K checks whether the original's coins are
