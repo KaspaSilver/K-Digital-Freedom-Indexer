@@ -1,6 +1,6 @@
 # Push when a Kaspa gift or invite is opened
 
-**For:** the indexer session (push service). **From:** K iOS, 2026-12-05. **Status:** open.
+**For:** the indexer session (push service). **From:** K iOS, 2026-12-05. **Status:** done (51ddc7e).
 
 The owner, 2026-12-05: "for this alone we can introduce the indexer to have notifications when
 closed". Until now no indexer had any part in gifts or invites (K finds them from the words and
@@ -72,3 +72,29 @@ the list, and don't use it for anything else.
    with your invite" (or "Someone new").
 3. A gift taken back (K open on the giver's phone when it ends): no visible notification.
 4. Send 0.01 KAS to an opened link's address, then spend it: no push.
+
+## Done (51ddc7e)
+
+Built as asked, with these details:
+- **Missing field:** a register or update without `gift_addresses` keeps the stored list, so an
+  update that leaves it out doesn't forget waiting links. An empty list clears it. Addresses that
+  aren't P2SH are skipped.
+- **Links paid before they were registered:** the indexer only sees a link's coin if the address
+  was already registered when the coin was paid. So on every register and update that carries
+  `gift_addresses`, it also looks the addresses up in the node's UTXO index, once at once and once
+  30 s later. This needs the node to run with `--utxoindex` (the KaChat node does). Without it,
+  only links paid after registering are matched.
+- **Where it's kept:** the coins sit in a new `gift_outpoints` partition until their spend is
+  accepted, or until no device lists the address any more.
+- **When the push goes out:** a spend is held from its block until the tx is accepted. A spend
+  never accepted within 15 minutes is dropped. If the indexer restarts between the block and the
+  acceptance, that one push is lost.
+- **Who gets it:** only K takes `gift_opened`. The push filter sends it to no other app.
+  - Android gets it as a data-only message, so the app decides what to show.
+  - No push from this indexer sets a badge, so this one doesn't either.
+- **Payload:** `outputs` is in the APNs payload as an array. In the FCM and Web Push data it is a
+  JSON string.
+- **Privacy:** the log shows only how many gift addresses a device sent and the tx id of a push,
+  never the addresses.
+- **Not tested:** the push against a real gift on a phone (steps above).
+
