@@ -40,6 +40,7 @@ use indexer_db::processing::pending_senders::PendingSenderResolutionPartition;
 use indexer_db::processing::alt_receiver::TxAltReceiverPartition;
 use indexer_db::processing::output0_owner::TxOutput0OwnerPartition;
 use indexer_db::processing::tx_id_to_acceptance::TxIDToAcceptancePartition;
+use indexer_db::processing::gift_outpoints::GiftOutpointPartition;
 use indexer_db::processing::watched_outpoints::{
     WatchedOutpointPartition, WatchedOutpointSpendPartition,
 };
@@ -294,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
     let pending_sender_resolution_partition = PendingSenderResolutionPartition::new(&tx_keyspace)?;
     let watched_outpoint_partition = WatchedOutpointPartition::new(&tx_keyspace)?;
     let watched_outpoint_spend_partition = WatchedOutpointSpendPartition::new(&tx_keyspace)?;
+    let gift_outpoint_partition = GiftOutpointPartition::new(&tx_keyspace)?;
     let handshake_by_sender_partition = HandshakeBySenderPartition::new(&tx_keyspace)?;
     let payment_by_sender_partition = PaymentBySenderPartition::new(&tx_keyspace)?;
     let block_gaps_partition = BlockGapsPartition::new(&tx_keyspace)?;
@@ -381,11 +383,14 @@ async fn main() -> anyhow::Result<()> {
     let (ring_push_tx, ring_push_rx) = flume::bounded(256);
     // Address Activity: funds-received events from the block processor to the push dispatcher.
     let (funds_push_tx, funds_push_rx) = flume::bounded(2048);
+    // Gift and invite links opened: accepted spends from the virtual chain processor.
+    let (gift_push_tx, gift_push_rx) = flume::bounded(256);
     let push_dispatcher = PushDispatcher::new(
         push_rx,
         ext_push_rx,
         ring_push_rx,
         funds_push_rx,
+        gift_push_rx,
         push_registry.clone(),
         &context,
     );
@@ -447,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
         .push_funds_tx(funds_push_tx.clone())
         .watched_outpoint_partition(watched_outpoint_partition.clone())
         .watched_outpoint_spend_partition(watched_outpoint_spend_partition.clone())
+        .gift_outpoint_partition(gift_outpoint_partition.clone())
         .build();
     let mut virtual_processor = VirtualProcessor::builder()
         .synced_capacity(3_000_000)
@@ -485,6 +491,8 @@ async fn main() -> anyhow::Result<()> {
         .runtime(tokio::runtime::Handle::current())
         .push_tx(push_tx.clone())
         .push_funds_tx(funds_push_tx.clone())
+        .gift_outpoint_partition(gift_outpoint_partition)
+        .push_gift_tx(gift_push_tx)
         .build();
 
     let mut ticker = Ticker::new(

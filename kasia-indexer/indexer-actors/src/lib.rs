@@ -202,6 +202,78 @@ pub fn self_send_contains(addr: &AddressPayload) -> bool {
         .unwrap_or(false)
 }
 
+/// Union of every device's registered `gift_addresses`: its Kaspa gift and invite links still
+/// waiting to be opened (GIFT_OPENED_PUSH.md). Kept in sync by the push registry. Empty = the
+/// block processor does no gift work.
+static GIFT_ADDRESSES: LazyLock<RwLock<HashSet<AddressPayload>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Replace the gift address set (called by the push registry on any registration change).
+pub fn set_gift_addresses(addrs: HashSet<AddressPayload>) {
+    if let Ok(mut guard) = GIFT_ADDRESSES.write() {
+        *guard = addrs;
+    }
+}
+
+pub fn gift_addresses_empty() -> bool {
+    GIFT_ADDRESSES.read().map(|g| g.is_empty()).unwrap_or(true)
+}
+
+pub fn gift_address_contains(addr: &AddressPayload) -> bool {
+    GIFT_ADDRESSES
+        .read()
+        .map(|g| g.contains(addr))
+        .unwrap_or(false)
+}
+
+/// A coin on a gift address: (funding tx id, output index, address, sompi).
+pub type GiftCoinFound = ([u8; 32], u32, AddressPayload, u64);
+
+/// Coins the push API found on newly registered gift addresses in the node's UTXO index: the link
+/// was paid before the device registered it, so the block processor never recorded the coin. The
+/// block processor stores them at its next block.
+static FOUND_GIFT_COINS: LazyLock<std::sync::Mutex<Vec<GiftCoinFound>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// At most this many found coins wait for the block processor; more are dropped.
+const FOUND_GIFT_COINS_CAP: usize = 10_000;
+
+pub fn add_found_gift_coins(coins: Vec<GiftCoinFound>) {
+    if let Ok(mut found) = FOUND_GIFT_COINS.lock() {
+        let room = FOUND_GIFT_COINS_CAP.saturating_sub(found.len());
+        found.extend(coins.into_iter().take(room));
+    }
+}
+
+pub fn take_found_gift_coins() -> Vec<GiftCoinFound> {
+    FOUND_GIFT_COINS
+        .lock()
+        .map(|mut found| std::mem::take(&mut *found))
+        .unwrap_or_default()
+}
+
+/// Gift spends seen in a block, held until the spending tx is accepted (GIFT_OPENED_PUSH.md: no
+/// push for a copy that is never accepted). Spends never accepted age out.
+static PENDING_GIFT_SPENDS: LazyLock<std::sync::Mutex<PendingGiftSpends>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+type PendingGiftSpends = std::collections::HashMap<[u8; 32], (std::time::Instant, crate::push::GiftOpenedEvent)>;
+
+/// How long a gift spend waits for its acceptance.
+const PENDING_GIFT_SPEND_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+pub fn hold_gift_spend(event: crate::push::GiftOpenedEvent) {
+    if let Ok(mut pending) = PENDING_GIFT_SPENDS.lock() {
+        let now = std::time::Instant::now();
+        pending.retain(|_, (at, _)| now.duration_since(*at) < PENDING_GIFT_SPEND_TTL);
+        pending.insert(event.tx_id, (now, event));
+    }
+}
+
+/// The gift spend held for this tx, now that it is accepted.
+pub fn take_gift_spend(tx_id: &[u8; 32]) -> Option<crate::push::GiftOpenedEvent> {
+    PENDING_GIFT_SPENDS.lock().ok()?.remove(tx_id).map(|(_, event)| event)
+}
+
 /// Replace the personal-mode address allowlist. An empty vec turns personal mode OFF.
 pub fn set_personal_addresses(addrs: Vec<AddressPayload>) {
     if let Ok(mut guard) = PERSONAL_ADDRESSES.write() {

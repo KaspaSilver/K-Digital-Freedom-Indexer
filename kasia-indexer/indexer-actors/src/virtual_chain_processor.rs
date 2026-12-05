@@ -1,7 +1,7 @@
 pub mod message;
 
 use crate::data_source::{Command, Request};
-use crate::push::{FundsPushEvent, PushEvent, PushEventKind, parse_self_stash_alias};
+use crate::push::{FundsPushEvent, GiftOpenedEvent, PushEvent, PushEventKind, parse_self_stash_alias};
 use crate::util::ToHex64;
 use crate::virtual_chain_syncer::{NotificationAck, VirtualChainSyncer};
 use fjall::{PartitionCreateOptions, TxKeyspace, WriteTransaction};
@@ -38,6 +38,7 @@ use indexer_db::processing::pending_senders::{
 use indexer_db::processing::tx_id_to_acceptance::{
     AcceptanceKey, Action, LookupOutput, TxIDToAcceptancePartition,
 };
+use indexer_db::processing::gift_outpoints::GiftOutpointPartition;
 use indexer_db::processing::watched_outpoints::{WatchedOutpointKey, WatchedOutpointPartition};
 use indexer_db::{AddressPayload, IntoBytes, PartitionId, TryFromBytes};
 use kaspa_consensus_core::BlueWorkType;
@@ -105,6 +106,15 @@ pub struct VirtualProcessor {
     /// commits: a conflict retries the transaction, which must find them again.
     #[builder(default)]
     taken_coinbase: RefCell<HashMap<[u8; 32], crate::HeldCoinbase>>,
+    /// Kaspa gift and invite links (GIFT_OPENED_PUSH.md): a coin spent by an accepted tx is
+    /// removed here.
+    gift_outpoint_partition: GiftOutpointPartition,
+    /// "Gift opened" pushes, sent once the spending tx is accepted.
+    push_gift_tx: Option<flume::Sender<GiftOpenedEvent>>,
+    /// Gift spends taken from the held set by the write transaction being built, kept until it
+    /// commits, as for `taken_coinbase`.
+    #[builder(default)]
+    taken_gift_spends: RefCell<HashMap<[u8; 32], GiftOpenedEvent>>,
 }
 
 struct State {
@@ -592,6 +602,7 @@ impl VirtualProcessor {
             }
         };
         self.send_coinbase_pushes();
+        self.send_gift_pushes();
         Ok(resp)
     }
     fn handle_vc_resp(
@@ -625,6 +636,7 @@ impl VirtualProcessor {
             }
         };
         self.send_coinbase_pushes();
+        self.send_gift_pushes();
         Ok(resp)
     }
 
@@ -692,6 +704,17 @@ impl VirtualProcessor {
                     );
                 }
             }
+            if let Some(gift) = self.held_gift_spend(&tx.as_bytes()) {
+                for (tx_id, index) in &gift.spent {
+                    self.gift_outpoint_partition.remove_wtx(
+                        wtx,
+                        &WatchedOutpointKey {
+                            tx_id: *tx_id,
+                            index: (*index).into(),
+                        },
+                    );
+                }
+            }
             let Some(key) = self
                 .tx_id_to_acceptance_partition
                 .key_by_tx_id(tx.as_ref())?
@@ -750,6 +773,29 @@ impl VirtualProcessor {
                 && funds_tx.try_send(event).is_err()
             {
                 warn!("Dropping funds push event; queue is full");
+            }
+        }
+    }
+
+    /// The gift spend the block processor held for this accepted tx, if any. Taken once; a
+    /// retried write transaction finds it in `taken_gift_spends`.
+    fn held_gift_spend(&self, tx_id: &[u8; 32]) -> Option<GiftOpenedEvent> {
+        let mut taken = self.taken_gift_spends.borrow_mut();
+        if let Some(event) = taken.get(tx_id) {
+            return Some(event.clone());
+        }
+        let event = crate::take_gift_spend(tx_id)?;
+        taken.insert(*tx_id, event.clone());
+        Some(event)
+    }
+
+    /// The "gift opened" pushes of the gift spends accepted by the transaction just committed.
+    fn send_gift_pushes(&self) {
+        for (_, event) in self.taken_gift_spends.borrow_mut().drain() {
+            if let Some(gift_tx) = &self.push_gift_tx
+                && gift_tx.try_send(event).is_err()
+            {
+                warn!("Dropping gift push event; queue is full");
             }
         }
     }
@@ -1556,6 +1602,7 @@ mod resolution_tests {
             flume::Sender<CompactHeader>,
             flume::Sender<RealTimeVccNotification>,
         ),
+        gifts: flume::Receiver<GiftOpenedEvent>,
     }
 
     impl Harness {
@@ -1571,6 +1618,7 @@ mod resolution_tests {
             let (vcc_tx, vcc_rx) = flume::bounded(1);
             let (syncer_tx, syncer_rx) = flume::bounded(1);
             let (command_tx, commands) = workflow_core::channel::bounded(64);
+            let (gift_tx, gifts) = flume::bounded(4);
             let processor = VirtualProcessor::builder()
                 .synced_capacity(16)
                 .processed_block_tx(processed_rx)
@@ -1615,6 +1663,8 @@ mod resolution_tests {
                 .tx_alt_receiver_partition(TxAltReceiverPartition::new(&ks).unwrap())
                 .tx_output0_owner_partition(TxOutput0OwnerPartition::new(&ks).unwrap())
                 .watched_outpoint_partition(WatchedOutpointPartition::new(&ks).unwrap())
+                .gift_outpoint_partition(GiftOutpointPartition::new(&ks).unwrap())
+                .push_gift_tx(gift_tx)
                 .runtime(runtime.handle().clone())
                 .build();
             Self {
@@ -1624,6 +1674,7 @@ mod resolution_tests {
                 processor,
                 _commands: commands,
                 _channels: (processed_tx, vcc_tx),
+                gifts,
             }
         }
 
@@ -1638,6 +1689,58 @@ mod resolution_tests {
                 .map(|k| k.unwrap().to_vec())
                 .collect()
         }
+    }
+
+    #[test]
+    fn a_gift_push_goes_out_once_its_spend_is_accepted() {
+        use indexer_db::processing::gift_outpoints::GiftCoin;
+        let h = Harness::new();
+        let p = &h.processor;
+        let coin = WatchedOutpointKey {
+            tx_id: [0xa1; 32],
+            index: 0.into(),
+        };
+        let gift = AddressPayload::default();
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.gift_outpoint_partition.insert_wtx(
+            &mut wtx,
+            &coin,
+            &GiftCoin {
+                address: gift,
+                amount: 500_000_000.into(),
+            },
+        );
+        wtx.commit().unwrap().unwrap();
+        crate::hold_gift_spend(GiftOpenedEvent {
+            tx_id: [0xa2; 32],
+            taken: vec![(gift, 500_000_000)],
+            spent: vec![([0xa1; 32], 0)],
+            outputs: vec![],
+        });
+
+        let accepting = [0xa3; 32];
+        let state = StateShared::new(
+            vec![CompactHeader {
+                block_hash: accepting,
+                blue_work: BlueWorkType::from_u64(1),
+                daa_score: 10,
+            }],
+            true,
+        );
+        let accepted = RpcAcceptedTransactionIds {
+            accepting_block_hash: RpcHash::from_bytes(accepting),
+            accepted_transaction_ids: vec![RpcHash::from_bytes([0xa2; 32])],
+        };
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.handle_vcc_addition(&mut wtx, &accepted, &state).unwrap();
+        assert!(h.gifts.try_recv().is_err(), "nothing before the commit");
+        wtx.commit().unwrap().unwrap();
+        p.send_gift_pushes();
+
+        let event = h.gifts.try_recv().expect("pushed once accepted");
+        assert_eq!(event.tx_id, [0xa2; 32]);
+        assert!(h.keys("gift_outpoints").is_empty(), "the spent coin is forgotten");
+        assert!(h.gifts.try_recv().is_err());
     }
 
     #[test]

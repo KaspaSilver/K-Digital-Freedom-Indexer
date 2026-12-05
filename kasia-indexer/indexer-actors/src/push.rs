@@ -122,6 +122,19 @@ pub struct FundsPushEvent {
     pub chat_tx: bool,
 }
 
+/// An accepted tx spent coins of registered gift or invite links (GIFT_OPENED_PUSH.md). Fed from
+/// the virtual chain processor, on acceptance, to the push dispatcher.
+#[derive(Debug, Clone)]
+pub struct GiftOpenedEvent {
+    pub tx_id: [u8; 32],
+    /// Each gift address it spent from, with the sompi it took from that address.
+    pub taken: Vec<(AddressPayload, u64)>,
+    /// The coins it spent, removed from `gift_outpoints` once accepted: (tx id, output index).
+    pub spent: Vec<([u8; 32], u32)>,
+    /// Every output of the tx that pays an address: (address, sompi).
+    pub outputs: Vec<(AddressPayload, u64)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PushEvent {
     pub kind: PushEventKind,

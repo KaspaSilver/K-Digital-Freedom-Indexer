@@ -6,6 +6,7 @@ use crate::push::{
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use indexer_actors::push::ExtensionPushEvent;
+use indexer_db::AddressPayload;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use utoipa::ToSchema;
 
@@ -177,6 +178,11 @@ pub struct PushRegistrationRequest {
     #[serde(default)]
     #[serde(rename = "watch_only_addresses")]
     pub watch_only_addresses: Vec<String>,
+    // Kaspa gift and invite links this device gave that are still waiting to be opened (P2SH,
+    // GIFT_OPENED_PUSH.md): a `gift_opened` push when one is spent. Replaces the stored list;
+    // absent keeps it. Never logged. Kept out of the auth preimage.
+    #[serde(default)]
+    pub gift_addresses: Option<Vec<String>>,
     // Per-device APNs environment ("development"/"production"). Absent = unknown (server learns it
     // via BadDeviceToken fallback). Kept out of the auth preimage.
     #[serde(default)]
@@ -323,6 +329,11 @@ pub struct PushUpdateRequest {
     #[serde(default)]
     #[serde(rename = "watch_only_addresses")]
     pub watch_only_addresses: Vec<String>,
+    // Kaspa gift and invite links this device gave that are still waiting to be opened (P2SH,
+    // GIFT_OPENED_PUSH.md): a `gift_opened` push when one is spent. Replaces the stored list;
+    // absent keeps it. Never logged. Kept out of the auth preimage.
+    #[serde(default)]
+    pub gift_addresses: Option<Vec<String>>,
     #[serde(default)]
     #[serde(rename = "apns_environment")]
     pub apns_environment: Option<String>,
@@ -936,6 +947,58 @@ async fn get_web_config() -> axum::response::Response {
     }
 }
 
+/// Gift and invite links (GIFT_OPENED_PUSH.md) paid before the device registered them were never
+/// seen by the block processor: their coins are looked up in the node's UTXO index (needs
+/// `--utxoindex`; without it, only links paid after registering are matched). Asked again after
+/// `GIFT_LOOKUP_RETRY`, for a link paid moments before that wasn't in the index yet.
+fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<String>>) {
+    let addresses: Vec<RpcAddress> = gift_addresses
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|address| RpcAddress::try_from(address.trim()).ok())
+        .filter(|address| address.version == kaspa_addresses::Version::ScriptHash)
+        .take(100)
+        .collect();
+    if addresses.is_empty() {
+        return;
+    }
+    let rpc_client = rpc_client.clone();
+    tokio::spawn(async move {
+        for wait in [Duration::ZERO, GIFT_LOOKUP_RETRY] {
+            tokio::time::sleep(wait).await;
+            let entries = match tokio::time::timeout(
+                Duration::from_secs(10),
+                rpc_client.get_utxos_by_addresses(addresses.clone()),
+            )
+            .await
+            {
+                Ok(Ok(entries)) => entries,
+                Ok(Err(err)) => {
+                    tracing::debug!("[Push] gift coin lookup failed: {err}");
+                    return;
+                }
+                Err(_) => continue,
+            };
+            let coins: Vec<indexer_actors::GiftCoinFound> = entries
+                .iter()
+                .filter_map(|entry| {
+                    let address =
+                        AddressPayload::try_from(&entry.utxo_entry.script_public_key).ok()?;
+                    Some((
+                        entry.outpoint.transaction_id.as_bytes(),
+                        entry.outpoint.index,
+                        address,
+                        entry.utxo_entry.amount,
+                    ))
+                })
+                .collect();
+            indexer_actors::add_found_gift_coins(coins);
+        }
+    });
+}
+
+const GIFT_LOOKUP_RETRY: Duration = Duration::from_secs(30);
+
 #[utoipa::path(
     post,
     path = "/v1/push/register",
@@ -955,7 +1018,7 @@ async fn register_device(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     let watched_sample: Vec<&String> = payload.watched_addresses.iter().take(4).collect();
     tracing::info!(
-        "[Push] register platform={} token=...{} watched={} watched_sample={:?} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} apns_topic={:?} primary={} auth={}",
+        "[Push] register platform={} token=...{} watched={} watched_sample={:?} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} apns_topic={:?} primary={} auth={}",
         payload.platform,
         token_suffix,
         payload.watched_addresses.len(),
@@ -965,6 +1028,7 @@ async fn register_device(
         payload.kaposts_pubkey.is_some(),
         payload.kaposts_watch_authors.len(),
         payload.watch_only_addresses.len(),
+        payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1016,6 +1080,7 @@ async fn register_device(
         Err(err) => return Err(err.into_response()),
     };
 
+    let gift_addresses = payload.gift_addresses.clone();
     let result = state
         .registry
         .register(
@@ -1045,6 +1110,7 @@ async fn register_device(
                 kaposts_blocked_pubkeys: payload.kaposts_blocked_pubkeys,
                 notify_sound: payload.notify_sound,
                 app: payload.app,
+                gift_addresses: gift_addresses.clone(),
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,
@@ -1052,9 +1118,12 @@ async fn register_device(
         .await;
 
     match result {
-        Ok(()) => Ok(Json(PushResponse {
-            status: "ok".to_string(),
-        })),
+        Ok(()) => {
+            find_gift_coins(&state.rpc_client, gift_addresses);
+            Ok(Json(PushResponse {
+                status: "ok".to_string(),
+            }))
+        }
         Err(err) => Err((
             status_code_for_push_error(&err),
             Json(ErrorResponse {
@@ -1083,7 +1152,7 @@ async fn update_registration(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     // apns_topic is the requested one; a topic not in APNS_ALLOWED_TOPICS is dropped on store.
     tracing::info!(
-        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} apns_topic={:?} primary={} auth={}",
+        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} apns_topic={:?} primary={} auth={}",
         token_suffix,
         payload.watched_addresses.len(),
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
@@ -1091,6 +1160,7 @@ async fn update_registration(
         payload.kaposts_pubkey.is_some(),
         payload.kaposts_watch_authors.len(),
         payload.watch_only_addresses.len(),
+        payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1132,6 +1202,7 @@ async fn update_registration(
         Err(err) => return Err(err.into_response()),
     };
 
+    let gift_addresses = payload.gift_addresses.clone();
     let result = state
         .registry
         .update(
@@ -1160,6 +1231,7 @@ async fn update_registration(
                 kaposts_blocked_pubkeys: payload.kaposts_blocked_pubkeys,
                 notify_sound: payload.notify_sound,
                 app: payload.app,
+                gift_addresses: gift_addresses.clone(),
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,
@@ -1167,9 +1239,12 @@ async fn update_registration(
         .await;
 
     match result {
-        Ok(()) => Ok(Json(PushResponse {
-            status: "ok".to_string(),
-        })),
+        Ok(()) => {
+            find_gift_coins(&state.rpc_client, gift_addresses);
+            Ok(Json(PushResponse {
+                status: "ok".to_string(),
+            }))
+        }
         Err(err) => Err((
             status_code_for_push_error(&err),
             Json(ErrorResponse {

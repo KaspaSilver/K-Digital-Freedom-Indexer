@@ -4,7 +4,7 @@ use crate::BlockGap;
 use crate::block_gap_filler::BlockGapFiller;
 use crate::data_source::{Command, Request};
 use crate::metrics::SharedMetrics;
-use crate::push::{FundsPushEvent, PushEvent, PushEventKind, parse_self_stash_alias};
+use crate::push::{FundsPushEvent, GiftOpenedEvent, PushEvent, PushEventKind, parse_self_stash_alias};
 use crate::util::{ToHex, ToHex64};
 use crate::virtual_chain_processor::CompactHeader;
 use fjall::{TxKeyspace, WriteTransaction};
@@ -43,6 +43,7 @@ use indexer_db::processing::pending_senders::{
 use indexer_db::processing::tx_id_to_acceptance::{
     AcceptanceKey, Action, InsertionEntry, TxIDToAcceptancePartition,
 };
+use indexer_db::processing::gift_outpoints::{GiftCoin, GiftOutpointPartition};
 use indexer_db::processing::watched_outpoints::{
     WatchedOutpointKey, WatchedOutpointPartition, WatchedOutpointSpendKey,
     WatchedOutpointSpendPartition,
@@ -111,13 +112,24 @@ pub struct BlockProcessor {
     watched_gc_cursor: Option<WatchedOutpointKey>,
     /// The prune state before a pass whose block isn't committed yet. A retry after a conflict
     /// puts it back, so the prune runs again instead of waiting out WATCHED_PRUNE_INTERVAL.
-    watched_prune_undo: Option<(Option<Instant>, Option<WatchedOutpointKey>)>,
+    watched_prune_undo: Option<WatchedPruneState>,
+    /// Kaspa gift and invite links (GIFT_OPENED_PUSH.md): the coins on registered gift addresses.
+    gift_outpoint_partition: GiftOutpointPartition,
+    /// Where the sweep of gift coins whose address nobody lists any more resumes.
+    gift_gc_cursor: Option<WatchedOutpointKey>,
+    /// Coins the push API found in the node's UTXO index, written with the next block. Kept
+    /// until that block commits, so a retry writes them again.
+    #[builder(default)]
+    found_gift_coins: Vec<crate::GiftCoinFound>,
     /// Sender lookups for the block being written, sent once it commits: (accepting daa, tx id).
     #[builder(default)]
     sender_requests: Vec<(u64, [u8; 32])>,
     #[builder(default)]
     gaps_filling_in_progress: usize,
 }
+
+/// (last prune, watched sweep cursor, gift sweep cursor).
+type WatchedPruneState = (Option<Instant>, Option<WatchedOutpointKey>, Option<WatchedOutpointKey>);
 
 /// How long a spent watched outpoint stays resolvable: long enough for every parallel block
 /// carrying the spending tx to be processed, gap filling after a restart included.
@@ -376,9 +388,10 @@ impl BlockProcessor {
     ) -> anyhow::Result<()> {
         // A retry after a conflict starts over.
         self.sender_requests.clear();
-        if let Some((last_prune, cursor)) = self.watched_prune_undo.take() {
+        if let Some((last_prune, cursor, gift_cursor)) = self.watched_prune_undo.take() {
             self.last_watched_prune = last_prune;
             self.watched_gc_cursor = cursor;
+            self.gift_gc_cursor = gift_cursor;
         }
         let already_processed = self.block_compact_header_partition.insert_compact_header_wtx(
             wtx,
@@ -397,6 +410,7 @@ impl BlockProcessor {
         )?;
         debug!(hash = %block.header.hash.as_bytes().to_hex_64(), tx_count = block.transactions.len(), "Processing block transactions");
         self.prune_watched_spends(wtx)?;
+        self.store_found_gift_coins(wtx);
         for tx in &block.transactions {
             self.handle_transaction(wtx, &block.header, tx)?;
         }
@@ -409,8 +423,9 @@ impl BlockProcessor {
     /// source also waits on this thread. A request that doesn't fit keeps its pending key, so the
     /// next start asks again.
     fn send_sender_requests(&mut self) {
-        // Called once the block committed: its prune pass stands.
+        // Called once the block committed: its prune pass and found gift coins stand.
         self.watched_prune_undo = None;
+        self.found_gift_coins.clear();
         for (daa_score, tx_id) in self.sender_requests.drain(..) {
             if self
                 .command_tx
@@ -439,7 +454,11 @@ impl BlockProcessor {
         {
             return Ok(());
         }
-        self.watched_prune_undo = Some((self.last_watched_prune, self.watched_gc_cursor));
+        self.watched_prune_undo = Some((
+            self.last_watched_prune,
+            self.watched_gc_cursor,
+            self.gift_gc_cursor,
+        ));
         self.last_watched_prune = Some(Instant::now());
         let cutoff_ms = unix_ms().saturating_sub(WATCHED_SPEND_RETENTION.as_millis() as u64);
         let expired = self
@@ -472,6 +491,110 @@ impl BlockProcessor {
         }
         if unwatched > 0 {
             debug!(count = unwatched, "Removed watched outpoints of addresses no longer watched");
+        }
+
+        // Gift coins of links no device lists any more: opened, taken back, or forgotten.
+        let batch = self
+            .gift_outpoint_partition
+            .scan_after(self.gift_gc_cursor.as_ref(), WATCHED_PRUNE_BATCH)?;
+        self.gift_gc_cursor = if batch.len() < WATCHED_PRUNE_BATCH {
+            None
+        } else {
+            batch.last().map(|(key, _)| *key)
+        };
+        let mut unlisted = 0usize;
+        for (key, coin) in &batch {
+            if !crate::gift_address_contains(&coin.address) {
+                self.gift_outpoint_partition.remove_wtx(wtx, key);
+                unlisted += 1;
+            }
+        }
+        if unlisted > 0 {
+            debug!(count = unlisted, "Removed gift coins of addresses no longer registered");
+        }
+        Ok(())
+    }
+
+    /// Writes the coins the push API found on newly registered gift addresses (paid before the
+    /// device registered them), for the addresses still registered.
+    fn store_found_gift_coins(&mut self, wtx: &mut WriteTransaction) {
+        self.found_gift_coins.extend(crate::take_found_gift_coins());
+        for (tx_id, index, address, amount) in &self.found_gift_coins {
+            if crate::gift_address_contains(address) {
+                self.gift_outpoint_partition.insert_wtx(
+                    wtx,
+                    &WatchedOutpointKey {
+                        tx_id: *tx_id,
+                        index: (*index).into(),
+                    },
+                    &GiftCoin {
+                        address: *address,
+                        amount: (*amount).into(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Kaspa gift and invite links (GIFT_OPENED_PUSH.md): records each output paying a
+    /// registered gift address, and holds a [`GiftOpenedEvent`] for a tx spending one of those
+    /// coins until the tx is accepted (virtual_chain_processor `handle_vcc_addition` sends it).
+    /// No-op while no device registered a gift address.
+    fn note_gift_coins(
+        &self,
+        wtx: &mut WriteTransaction,
+        tx: &RpcTransaction,
+        tx_id: RpcTransactionId,
+    ) -> anyhow::Result<()> {
+        if crate::gift_addresses_empty()
+            || tx.subnetwork_id == kaspa_consensus_core::subnets::SUBNETWORK_ID_COINBASE
+        {
+            return Ok(());
+        }
+        let tx_id_bytes = tx_id.as_bytes();
+        let mut taken: Vec<(AddressPayload, u64)> = Vec::new();
+        let mut spent: Vec<([u8; 32], u32)> = Vec::new();
+        for input in &tx.inputs {
+            let outpoint = WatchedOutpointKey {
+                tx_id: input.previous_outpoint.transaction_id.as_bytes(),
+                index: input.previous_outpoint.index.into(),
+            };
+            let Some(coin) = self.gift_outpoint_partition.get_wtx(wtx, &outpoint)? else {
+                continue;
+            };
+            spent.push((outpoint.tx_id, outpoint.index.get()));
+            match taken.iter_mut().find(|(address, _)| *address == coin.address) {
+                Some((_, sum)) => *sum = sum.saturating_add(coin.amount.get()),
+                None => taken.push((coin.address, coin.amount.get())),
+            }
+        }
+        let mut outputs: Vec<(AddressPayload, u64)> = Vec::new();
+        for (index, output) in tx.outputs.iter().enumerate() {
+            let Ok(address) = AddressPayload::try_from(&output.script_public_key) else {
+                continue;
+            };
+            if crate::gift_address_contains(&address) {
+                self.gift_outpoint_partition.insert_wtx(
+                    wtx,
+                    &WatchedOutpointKey {
+                        tx_id: tx_id_bytes,
+                        index: (index as u32).into(),
+                    },
+                    &GiftCoin {
+                        address,
+                        amount: output.value.into(),
+                    },
+                );
+            }
+            outputs.push((address, output.value));
+        }
+        if !taken.is_empty() {
+            crate::hold_gift_spend(GiftOpenedEvent {
+                tx_id: tx_id_bytes,
+                taken,
+                spent,
+                outputs,
+            });
         }
         Ok(())
     }
@@ -598,6 +721,7 @@ impl BlockProcessor {
         // acceptance; the dispatcher dedups by tx id, but a tx later reorged out of the selected
         // chain could yield a rare false "received" push.
         self.emit_funds_received(wtx, tx, tx_id, block_header)?;
+        self.note_gift_coins(wtx, tx, tx_id)?;
 
         // todo handle the case when tx has many operations
         let Some(op) = parse_sealed_operation(&tx.payload).inspect(|op| {
@@ -1637,6 +1761,7 @@ mod reindex_tests {
                 .push_funds_tx(funds_tx)
                 .watched_outpoint_partition(WatchedOutpointPartition::new(&ks).unwrap())
                 .watched_outpoint_spend_partition(WatchedOutpointSpendPartition::new(&ks).unwrap())
+                .gift_outpoint_partition(indexer_db::processing::gift_outpoints::GiftOutpointPartition::new(&ks).unwrap())
                 .build();
             Self {
                 _dir: dir,
@@ -1801,6 +1926,46 @@ mod reindex_tests {
         h.index(&block(1, vec![tx(0x72, (0x52, 1), &[(5, 100), (6, 5_000)], PAYMENT)]));
         assert!(h.payment_receivers().is_empty());
         assert!(!acceptance_has_entries(&h, [0x72; 32]));
+    }
+
+    #[test]
+    fn a_gift_spend_is_held_with_what_it_took_from_the_link() {
+        let mut h = Harness::new();
+        // Pay-to-script-hash script of a gift link.
+        let p2sh = |byte: u8| {
+            let mut script = vec![0xaa, 0x20];
+            script.extend_from_slice(&[byte; 32]);
+            script.push(0x87);
+            ScriptPublicKey::from_vec(0, script)
+        };
+        let gift = AddressPayload::try_from(&p2sh(0x91)).unwrap();
+        crate::set_gift_addresses(std::collections::HashSet::from([gift]));
+
+        // The giver pays the link, and the push API found an older coin on it in the node.
+        let mut fund = tx(0x81, (0x80, 0), &[(0x92, 500_000_000), (0x93, 5)], b"");
+        fund.outputs[0].script_public_key = p2sh(0x91);
+        h.processor
+            .found_gift_coins
+            .push(([0x82; 32], 1, gift, 20_000_000));
+        h.index(&block(1, vec![fund]));
+        assert!(h.processor.found_gift_coins.is_empty(), "cleared once committed");
+
+        // Opened: both coins are spent to the opener.
+        let mut open = tx(0x83, (0x81, 0), &[(0x94, 519_000_000)], b"");
+        let mut second = open.inputs[0].clone();
+        second.previous_outpoint.transaction_id = RpcHash::from_bytes([0x82; 32]);
+        second.previous_outpoint.index = 1;
+        open.inputs.push(second);
+        // An ordinary payment spends nothing of the link.
+        let other = tx(0x84, (0x81, 1), &[(0x95, 4)], b"");
+        h.index(&block(2, vec![open, other]));
+
+        assert!(crate::take_gift_spend(&[0x84; 32]).is_none());
+        let held = crate::take_gift_spend(&[0x83; 32]).expect("held until accepted");
+        assert_eq!(held.taken, vec![(gift, 520_000_000)]);
+        assert_eq!(held.spent, vec![([0x81; 32], 0), ([0x82; 32], 1)]);
+        assert_eq!(held.outputs, vec![(addr(0x94), 519_000_000)]);
+        crate::set_gift_addresses(std::collections::HashSet::new());
     }
 
     #[test]

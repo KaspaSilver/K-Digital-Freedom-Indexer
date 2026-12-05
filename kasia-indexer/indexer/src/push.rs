@@ -5,7 +5,9 @@ use crate::fcm::{FcmClient, FcmError};
 use crate::webpush::{self, WebPushClient, WebPushConfig, WebPushSendResult, WebPushSubscription};
 use futures_util::{StreamExt, stream};
 use indexer_actors::metrics::SharedMetrics;
-use indexer_actors::push::{ExtensionPushEvent, FundsPushEvent, PushEvent, PushEventKind};
+use indexer_actors::push::{
+    ExtensionPushEvent, FundsPushEvent, GiftOpenedEvent, PushEvent, PushEventKind,
+};
 use indexer_actors::util::ToHex;
 use indexer_db::AddressPayload;
 use indexer_db::messages::contextual_message::INBOX_TAG_LEN;
@@ -36,6 +38,11 @@ const MAX_ALIASES: usize = 1_000;
 /// so a single registration can't blow up the global gate set or the per-event device scan. A
 /// KasSigner multisig wallet can add a hundred addresses by itself.
 const MAX_WATCH_ONLY_ADDRESSES: usize = 1_000;
+/// Gift and invite links per device (GIFT_OPENED_PUSH.md: K sends at most 100).
+const MAX_GIFT_ADDRESSES: usize = 100;
+/// A gift push needs at least this much taken from the link: 0.1 KAS. Specks sent to a link after
+/// it was opened are below it.
+const GIFT_OPENED_MIN_SOMPI: u64 = 10_000_000;
 /// Room bells and hidden senders: at most this many rooms each, this many hidden senders in all,
 /// and names this long (the indexed rooms are a short admin-set list; a sender is an address).
 const MAX_BROADCAST_CHANNELS: usize = 200;
@@ -114,6 +121,9 @@ pub struct PushRegistry {
     /// Address Activity: who watches what, in memory. Built once at startup and kept up to date
     /// by register/update/unregister, so neither a registration nor a funds event scans the store.
     watch_only_index: WatchOnlyIndex,
+    /// Gift and invite links (GIFT_OPENED_PUSH.md): each registered gift address to the devices
+    /// that gave it. Kept like `watch_only_index`.
+    gift_index: GiftIndex,
 }
 
 impl PushRegistry {
@@ -138,6 +148,7 @@ impl PushRegistry {
             primary_cache: HashMap::new(),
             capability_cache: HashMap::new(),
             watch_only_index: WatchOnlyIndex::default(),
+            gift_index: GiftIndex::default(),
         };
         // The same mode the API authenticates with (main.rs reads it from the same config).
         let legacy = crate::config::get_indexer_config()
@@ -299,6 +310,8 @@ impl PushRegistry {
             .notify_sound
             .or_else(|| existing.as_ref().and_then(|reg| reg.notify_sound));
         let normalized_app = normalize_app(device_prefs.app, existing.as_ref());
+        let normalized_gift_addresses =
+            normalize_gift_addresses(device_prefs.gift_addresses, existing.as_ref());
         let effective_wallet_binding = resolve_wallet_binding(existing.as_ref(), wallet_binding)?;
         let effective_wallet_pubkey = effective_wallet_binding
             .as_ref()
@@ -380,6 +393,7 @@ impl PushRegistry {
                     && reg.kaposts_blocked_pubkeys == normalized_kaposts_blocked
                     && reg.notify_sound == normalized_notify_sound
                     && reg.app == normalized_app
+                    && reg.gift_addresses == normalized_gift_addresses
             })
             .unwrap_or(false);
         if addresses_unchanged
@@ -420,6 +434,7 @@ impl PushRegistry {
             kaposts_notify,
             kaposts_watch_authors: normalized_kaposts_watch_authors,
             watch_only_addresses: normalized_watch_only,
+            gift_addresses: normalized_gift_addresses,
             apns_environment: normalized_apns_environment,
             voip_token: normalized_voip_token,
             web_push: normalized_web_push,
@@ -666,6 +681,8 @@ impl PushRegistry {
             .notify_sound
             .or_else(|| existing.as_ref().and_then(|reg| reg.notify_sound));
         let normalized_app = normalize_app(device_prefs.app, existing.as_ref());
+        let normalized_gift_addresses =
+            normalize_gift_addresses(device_prefs.gift_addresses, existing.as_ref());
         let last_seen_refresh = existing
             .as_ref()
             .map(|reg| should_refresh_last_seen(&token, reg.last_seen, now))
@@ -724,6 +741,7 @@ impl PushRegistry {
                     && reg.kaposts_blocked_pubkeys == normalized_kaposts_blocked
                     && reg.notify_sound == normalized_notify_sound
                     && reg.app == normalized_app
+                    && reg.gift_addresses == normalized_gift_addresses
             })
             .unwrap_or(false);
         if addresses_unchanged
@@ -762,6 +780,7 @@ impl PushRegistry {
             kaposts_notify,
             kaposts_watch_authors: normalized_kaposts_watch_authors,
             watch_only_addresses: normalized_watch_only,
+            gift_addresses: normalized_gift_addresses,
             apns_environment: normalized_apns_environment,
             voip_token: normalized_voip_token,
             web_push: normalized_web_push,
@@ -1214,6 +1233,7 @@ impl PushRegistry {
     /// (the one full scan) and publishes it.
     fn load_watch_only_index(&mut self) {
         let mut index = WatchOnlyIndex::default();
+        let mut gifts = GiftIndex::default();
         let rtx = self.tx_keyspace.read_tx();
         for entry in self.device_partition.iter_values_rtx(&rtx) {
             let Ok(value) = entry else { continue };
@@ -1221,9 +1241,12 @@ impl PushRegistry {
                 continue;
             };
             index.set(&reg.device_token, Some(&reg));
+            gifts.set(&reg.device_token, Some(&reg));
         }
         index.publish();
+        gifts.publish();
         self.watch_only_index = index;
+        self.gift_index = gifts;
     }
 
     /// Address Activity: hand the block processor's global gate the union of every device's
@@ -1232,6 +1255,7 @@ impl PushRegistry {
     /// what pays them without announcing it. Both come from the in-memory index; no scan.
     pub fn rebuild_watch_only_global(&self) {
         self.watch_only_index.publish();
+        self.gift_index.publish();
     }
 
     /// Address Activity: after a registration was stored or removed, updates its index entry and
@@ -1240,6 +1264,41 @@ impl PushRegistry {
         if self.watch_only_index.set(token, registration) {
             self.watch_only_index.publish();
         }
+        if self.gift_index.set(token, registration) {
+            self.gift_index.publish();
+        }
+    }
+
+    /// Gift opened (GIFT_OPENED_PUSH.md): the devices that registered `address`, each of which
+    /// loses it from its stored list, so one link rings each device once.
+    pub fn take_gift_tokens(&mut self, address: &AddressPayload) -> anyhow::Result<Vec<String>> {
+        let tokens: Vec<String> = self
+            .gift_index
+            .by_address
+            .get(address)
+            .map(|tokens| tokens.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut taken = Vec::new();
+        for token in tokens {
+            let Some(mut registration) = self.get_registration(&token)? else {
+                self.refresh_watch_only(&token, None);
+                continue;
+            };
+            registration
+                .gift_addresses
+                .retain(|gift| address_to_payload(gift).ok().as_ref() != Some(address));
+            let bytes = serde_json::to_vec(&registration)?;
+            let mut wtx = self.tx_keyspace.write_tx()?;
+            self.device_partition
+                .insert_wtx(&mut wtx, token.as_bytes(), &bytes);
+            if wtx.commit()?.is_err() {
+                self.metrics.increment_db_commit_conflicts_total();
+                warn!("[PushRegistry] gift address not dropped for one device: commit conflict");
+            }
+            self.refresh_watch_only(&token, Some(&registration));
+            taken.push(token);
+        }
+        Ok(taken)
     }
 
     /// Address Activity: devices to notify that `address` was credited. Matches devices whose
@@ -1793,6 +1852,52 @@ impl WatchOnlyIndex {
     }
 }
 
+/// Gift and invite links, in memory: each registered gift address to the devices that gave it.
+/// The block processor's gift set is the keys.
+#[derive(Default)]
+struct GiftIndex {
+    devices: HashMap<String, HashSet<AddressPayload>>,
+    by_address: HashMap<AddressPayload, HashSet<String>>,
+}
+
+impl GiftIndex {
+    /// Replaces one device's entry. Returns true when the global set gained or lost an address.
+    fn set(&mut self, token: &str, registration: Option<&DeviceRegistration>) -> bool {
+        let after: HashSet<AddressPayload> = registration
+            .map(|reg| {
+                reg.gift_addresses
+                    .iter()
+                    .filter_map(|address| address_to_payload(address).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let before = self.devices.remove(token).unwrap_or_default();
+        let mut changed = false;
+        for address in before.difference(&after) {
+            if let Some(tokens) = self.by_address.get_mut(address) {
+                tokens.remove(token);
+                if tokens.is_empty() {
+                    self.by_address.remove(address);
+                    changed = true;
+                }
+            }
+        }
+        for address in after.difference(&before) {
+            let tokens = self.by_address.entry(*address).or_default();
+            changed |= tokens.is_empty();
+            tokens.insert(token.to_string());
+        }
+        if !after.is_empty() {
+            self.devices.insert(token.to_string(), after);
+        }
+        changed
+    }
+
+    fn publish(&self) {
+        indexer_actors::set_gift_addresses(self.by_address.keys().copied().collect());
+    }
+}
+
 type RegistryResponse<T> = oneshot::Sender<anyhow::Result<T>>;
 
 enum PushRegistryCommand {
@@ -1909,6 +2014,10 @@ enum PushRegistryCommand {
     MatchWatchOnlyTokens {
         address: AddressPayload,
         senders: Vec<AddressPayload>,
+        response: RegistryResponse<Vec<String>>,
+    },
+    TakeGiftTokens {
+        address: AddressPayload,
         response: RegistryResponse<Vec<String>>,
     },
     ApnsEnvironmentForTokens {
@@ -2199,6 +2308,10 @@ impl PushRegistryActor {
                 response,
             } => {
                 let result = registry.watch_only_tokens(&address, &senders);
+                let _ = response.send(result);
+            }
+            PushRegistryCommand::TakeGiftTokens { address, response } => {
+                let result = registry.take_gift_tokens(&address);
                 let _ = response.send(result);
             }
             PushRegistryCommand::ApnsEnvironmentForTokens { tokens, response } => {
@@ -2539,6 +2652,12 @@ impl PushRegistryHandle {
         .await
     }
 
+    /// The devices that registered this gift address, which drop it.
+    pub async fn take_gift_tokens(&self, address: AddressPayload) -> anyhow::Result<Vec<String>> {
+        self.request(|response| PushRegistryCommand::TakeGiftTokens { address, response })
+            .await
+    }
+
     /// Map each token to its stored APNs environment ("sandbox"/"production"/None-if-unknown).
     pub async fn apns_environment_for_tokens(
         &self,
@@ -2691,6 +2810,9 @@ pub struct DevicePrefs {
     pub notify_sound: Option<bool>,
     /// "k" = the K all-in-one app (K_ALL_IN_ONE_PUSH.md), which takes every kind of push.
     pub app: Option<String>,
+    /// The device's Kaspa gift and invite links still waiting to be opened (P2SH addresses,
+    /// GIFT_OPENED_PUSH.md). Replaces the stored list; absent keeps it.
+    pub gift_addresses: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2734,6 +2856,10 @@ pub struct DeviceRegistration {
     // Normalized canonical bech32; stored on the value only (feeds the in-memory watch-only index).
     #[serde(default)]
     pub watch_only_addresses: Vec<String>,
+    /// Kaspa gift and invite links of this device still waiting to be opened
+    /// (GIFT_OPENED_PUSH.md). Never logged or exposed.
+    #[serde(default)]
+    pub gift_addresses: Vec<String>,
     // Per-device APNs environment ("sandbox"/"production"). None = unknown; the dispatcher learns
     // and caches it via the BadDeviceToken host-fallback. Stored on the value only.
     #[serde(default)]
@@ -2831,6 +2957,8 @@ pub struct PushDispatcher {
     /// Call rings, served before everything else (a ring is useless seconds later).
     ring_rx: flume::Receiver<ExtensionPushEvent>,
     funds_rx: flume::Receiver<FundsPushEvent>,
+    /// Gift and invite links opened (GIFT_OPENED_PUSH.md), from the virtual chain processor.
+    gift_rx: flume::Receiver<GiftOpenedEvent>,
     registry: PushRegistryHandle,
     metrics: SharedMetrics,
     /// Master on/off switch (env `KACHAT_PUSH_ENABLED`). When false the dispatcher accepts and
@@ -2858,6 +2986,7 @@ impl PushDispatcher {
         ext_rx: flume::Receiver<ExtensionPushEvent>,
         ring_rx: flume::Receiver<ExtensionPushEvent>,
         funds_rx: flume::Receiver<FundsPushEvent>,
+        gift_rx: flume::Receiver<GiftOpenedEvent>,
         registry: PushRegistryHandle,
         context: &IndexerContext,
     ) -> Self {
@@ -2914,6 +3043,7 @@ impl PushDispatcher {
             ext_rx,
             ring_rx,
             funds_rx,
+            gift_rx,
             metrics: registry.metrics(),
             registry,
             enabled,
@@ -2975,6 +3105,16 @@ impl PushDispatcher {
                     }
                     if let Err(err) = self.handle_funds_event(event).await {
                         warn!("[Push] Failed to handle funds event: {err}");
+                    }
+                }
+                gift = self.gift_rx.recv_async() => {
+                    let Ok(event) = gift else { break };
+                    self.metrics.increment_push_events_total();
+                    if !self.push_enabled() {
+                        continue;
+                    }
+                    if let Err(err) = self.handle_gift_event(event).await {
+                        warn!("[Push] Failed to handle gift event: {err}");
                     }
                 }
             }
@@ -3405,6 +3545,77 @@ impl PushDispatcher {
             // Collapse id omitted: our sent_cache already dedups per (tx, address), and a single
             // tx-wide collapse id would merge two distinct address credits into one notification.
             self.deliver(tokens, &payload, &data, None, true).await;
+        }
+        Ok(())
+    }
+
+    /// Gift opened (GIFT_OPENED_PUSH.md): an accepted tx spent a coin of a registered gift or
+    /// invite link. Each device that gave the link gets one `gift_opened` push, when at least
+    /// 0.1 KAS was taken, and drops the address (a later spend of specks sent there rings no one).
+    /// A take-back is sent too: K's extension words it, or silences it.
+    async fn handle_gift_event(&mut self, event: GiftOpenedEvent) -> anyhow::Result<()> {
+        let tx_hex = event.tx_id.to_hex();
+        let network_type = self.network_type;
+        let address_string = |address: &AddressPayload| {
+            to_rpc_address(address, network_type)
+                .ok()
+                .flatten()
+                .map(|a| a.to_string())
+        };
+        let outputs: Vec<serde_json::Value> = event
+            .outputs
+            .iter()
+            .filter_map(|(address, amount)| {
+                Some(serde_json::json!({
+                    "address": address_string(address)?,
+                    "amount": amount.to_string(),
+                }))
+            })
+            .collect();
+        for (address, taken) in &event.taken {
+            if *taken < GIFT_OPENED_MIN_SOMPI {
+                continue;
+            }
+            let Some(address_str) = address_string(address) else {
+                continue;
+            };
+            if !self.sent_cache.mark_seen(&format!("gift:{tx_hex}:{address_str}")) {
+                self.metrics.increment_push_dedup_dropped_total();
+                continue;
+            }
+            let mut tokens = self.registry.take_gift_tokens(*address).await?;
+            if tokens.is_empty() {
+                continue;
+            }
+            tokens.sort_unstable();
+            let title = "Kaspa gift";
+            let body = "Your gift was opened.";
+            let thread_id = "gifts";
+            let payload = serde_json::json!({
+                "aps": {
+                    "alert": { "title": title, "body": body },
+                    "sound": "default",
+                    "thread-id": thread_id,
+                    "mutable-content": 1,
+                },
+                "type": "gift_opened",
+                "tx_id": tx_hex,
+                "address": address_str,
+                "taken": taken.to_string(),
+                "outputs": outputs,
+            });
+            let mut data = BTreeMap::new();
+            data.insert("type".to_string(), "gift_opened".to_string());
+            data.insert("tx_id".to_string(), tx_hex.clone());
+            data.insert("address".to_string(), address_str.clone());
+            data.insert("taken".to_string(), taken.to_string());
+            data.insert("outputs".to_string(), serde_json::Value::from(outputs.clone()).to_string());
+            data.insert("title".to_string(), title.to_string());
+            data.insert("body".to_string(), body.to_string());
+            data.insert("thread_id".to_string(), thread_id.to_string());
+            // The address is a device's gift link: not logged (GIFT_OPENED_PUSH.md, Privacy).
+            info!("[Push] gift_opened tx {tx_hex} devices={}", tokens.len());
+            self.deliver(tokens, &payload, &data, Some(&tx_hex), false).await;
         }
         Ok(())
     }
@@ -4906,6 +5117,35 @@ fn normalize_addresses(
 /// Address Activity: canonicalize + dedupe + cap a device's watch-only addresses. Invalid entries
 /// are skipped rather than failing the whole registration (a heartbeat must not error on one bad
 /// address). Output is sorted so the fast-path "unchanged" comparison is stable across calls.
+/// Gift addresses: P2SH addresses only, deduped, the first `MAX_GIFT_ADDRESSES` kept (none is
+/// refused), sorted. Absent = the stored list.
+fn normalize_gift_addresses(
+    addresses: Option<Vec<String>>,
+    existing: Option<&DeviceRegistration>,
+) -> Vec<String> {
+    let Some(addresses) = addresses else {
+        return existing.map(|reg| reg.gift_addresses.clone()).unwrap_or_default();
+    };
+    let mut normalized: Vec<String> = Vec::new();
+    for address in addresses {
+        let Ok(rpc) = RpcAddress::try_from(address.trim()) else {
+            continue;
+        };
+        if rpc.version != kaspa_addresses::Version::ScriptHash {
+            continue;
+        }
+        let string = rpc.to_string();
+        if !normalized.contains(&string) {
+            normalized.push(string);
+        }
+        if normalized.len() >= MAX_GIFT_ADDRESSES {
+            break;
+        }
+    }
+    normalized.sort();
+    normalized
+}
+
 fn normalize_watch_only_addresses(
     addresses: Vec<String>,
 ) -> (Vec<String>, Vec<AddressPayload>) {
@@ -5634,6 +5874,7 @@ mod tests {
             kaposts_notify: None,
             kaposts_watch_authors: vec![],
             watch_only_addresses: vec![],
+            gift_addresses: vec![],
             app_attest_key_id: None,
             app_attest_public_key_spki_b64: None,
             app_attest_sign_count: None,
@@ -6066,6 +6307,7 @@ mod kaposts_watch_tests {
             kaposts_blocked_pubkeys: Some(vec![format!("02{}", "B".repeat(64)), "not a key".into()]),
             notify_sound: Some(false),
             app: None,
+            gift_addresses: None,
         };
         register(&mut registry, blocked, vec![troll.clone(), friend.clone()]).expect("registered");
         let reg = registry.get_registration(&token).unwrap().unwrap();
@@ -6083,7 +6325,7 @@ mod kaposts_watch_tests {
         assert_eq!(reg.kaposts_blocked_pubkeys, vec!["b".repeat(64)]);
         assert_eq!(reg.notify_sound, Some(false));
         // Unblocking everyone sends an empty list, and sound back on.
-        let cleared = DevicePrefs { kaposts_blocked_pubkeys: Some(vec![]), notify_sound: Some(true), app: None };
+        let cleared = DevicePrefs { kaposts_blocked_pubkeys: Some(vec![]), notify_sound: Some(true), app: None, gift_addresses: None };
         register(&mut registry, cleared, vec![]).expect("re-registered");
         assert_eq!(registry.tokens_for_kaposts(&me, &troll).unwrap(), vec![token.clone()]);
         assert!(registry.silent_tokens(&[token.clone()]).unwrap().is_empty());
@@ -6672,8 +6914,8 @@ mod kaposts_watch_tests {
 #[cfg(test)]
 mod claims_and_index_tests {
     use super::{
-        PushRegistry, PushRegistryActor, WalletBinding, WatchOnlyIndex, address_to_payload,
-        kaposts_key_matches_wallet,
+        DevicePrefs, PushRegistry, PushRegistryActor, WalletBinding, WatchOnlyIndex,
+        address_to_payload, kaposts_key_matches_wallet,
     };
     use indexer_actors::metrics::create_shared_metrics;
     use indexer_db::push::{
@@ -6915,5 +7157,79 @@ mod claims_and_index_tests {
         assert_eq!(handle.stats().await.expect("still serving").total, 0);
         drop(handle);
         actor_thread.join().expect("actor exits cleanly");
+    }
+
+    #[test]
+    fn gift_addresses_are_kept_until_their_link_is_opened_once() {
+        let dir = tempfile::tempdir().expect("temporary database directory");
+        let ks = fjall::Config::new(dir.path())
+            .open_transactional()
+            .expect("transactional keyspace");
+        let mut registry = open(&ks);
+        let token = "ab".repeat(32);
+        let chat = Address::new(Prefix::Mainnet, Version::PubKey, &[1; 32]).to_string();
+        let gift = |b: u8| Address::new(Prefix::Mainnet, Version::ScriptHash, &[b; 32]).to_string();
+        let register = |registry: &mut PushRegistry, gifts: Option<Vec<String>>| {
+            registry
+                .register(
+                    "ab".repeat(32),
+                    "ios".to_string(),
+                    vec![chat.clone()],
+                    vec![],
+                    vec![],
+                    None,
+                    vec![],
+                    vec![],
+                    Default::default(),
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    DevicePrefs { gift_addresses: gifts, ..Default::default() },
+                    None,
+                    None,
+                )
+                .expect("registered")
+        };
+        let stored = |registry: &PushRegistry| {
+            registry
+                .get_registration(&token)
+                .unwrap()
+                .expect("stored")
+                .gift_addresses
+        };
+
+        // P2SH links only, each once, sorted.
+        let mut both = vec![gift(1), gift(2)];
+        both.sort();
+        register(
+            &mut registry,
+            Some(vec![gift(2), gift(1), gift(2), chat.clone(), "junk".into()]),
+        );
+        assert_eq!(stored(&registry), both);
+        let one = address_to_payload(&gift(1)).unwrap();
+        assert!(registry.gift_index.by_address.contains_key(&one));
+
+        // A registration without the field keeps the list.
+        register(&mut registry, None);
+        assert_eq!(stored(&registry), both);
+
+        // Opened: the device is rung once and drops that link.
+        assert_eq!(registry.take_gift_tokens(&one).unwrap(), vec![token.clone()]);
+        assert_eq!(stored(&registry), vec![gift(2)]);
+        assert!(!registry.gift_index.by_address.contains_key(&one));
+        assert!(registry.take_gift_tokens(&one).unwrap().is_empty());
+
+        // The first 100 are kept; an empty list clears them.
+        register(&mut registry, Some((0..150u8).map(gift).collect()));
+        assert_eq!(stored(&registry).len(), 100);
+        register(&mut registry, Some(vec![]));
+        assert!(stored(&registry).is_empty());
+        assert!(registry.gift_index.by_address.is_empty());
     }
 }
