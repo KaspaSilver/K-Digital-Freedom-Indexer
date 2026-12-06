@@ -183,6 +183,11 @@ pub struct PushRegistrationRequest {
     // absent keeps it. Never logged. Kept out of the auth preimage.
     #[serde(default)]
     pub gift_addresses: Option<Vec<String>>,
+    // The device's Gift Request pot (P2SH, GIFT_REQUEST_PUSH.md): a `gift_request` push when
+    // someone asks for a gift through it. Replaces the stored list; absent or empty keeps it.
+    // Never logged. Kept out of the auth preimage.
+    #[serde(default)]
+    pub gift_request_pots: Option<Vec<String>>,
     // Per-device APNs environment ("development"/"production"). Absent = unknown (server learns it
     // via BadDeviceToken fallback). Kept out of the auth preimage.
     #[serde(default)]
@@ -334,6 +339,11 @@ pub struct PushUpdateRequest {
     // absent keeps it. Never logged. Kept out of the auth preimage.
     #[serde(default)]
     pub gift_addresses: Option<Vec<String>>,
+    // The device's Gift Request pot (P2SH, GIFT_REQUEST_PUSH.md): a `gift_request` push when
+    // someone asks for a gift through it. Replaces the stored list; absent or empty keeps it.
+    // Never logged. Kept out of the auth preimage.
+    #[serde(default)]
+    pub gift_request_pots: Option<Vec<String>>,
     #[serde(default)]
     #[serde(rename = "apns_environment")]
     pub apns_environment: Option<String>,
@@ -1018,7 +1028,7 @@ async fn register_device(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     let watched_sample: Vec<&String> = payload.watched_addresses.iter().take(4).collect();
     tracing::info!(
-        "[Push] register platform={} token=...{} watched={} watched_sample={:?} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} apns_topic={:?} primary={} auth={}",
+        "[Push] register platform={} token=...{} watched={} watched_sample={:?} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} apns_topic={:?} primary={} auth={}",
         payload.platform,
         token_suffix,
         payload.watched_addresses.len(),
@@ -1029,6 +1039,7 @@ async fn register_device(
         payload.kaposts_watch_authors.len(),
         payload.watch_only_addresses.len(),
         payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
+        payload.gift_request_pots.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1111,6 +1122,7 @@ async fn register_device(
                 notify_sound: payload.notify_sound,
                 app: payload.app,
                 gift_addresses: gift_addresses.clone(),
+                gift_request_pots: payload.gift_request_pots,
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,
@@ -1152,7 +1164,7 @@ async fn update_registration(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     // apns_topic is the requested one; a topic not in APNS_ALLOWED_TOPICS is dropped on store.
     tracing::info!(
-        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} apns_topic={:?} primary={} auth={}",
+        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} apns_topic={:?} primary={} auth={}",
         token_suffix,
         payload.watched_addresses.len(),
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
@@ -1161,6 +1173,7 @@ async fn update_registration(
         payload.kaposts_watch_authors.len(),
         payload.watch_only_addresses.len(),
         payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
+        payload.gift_request_pots.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1232,6 +1245,7 @@ async fn update_registration(
                 notify_sound: payload.notify_sound,
                 app: payload.app,
                 gift_addresses: gift_addresses.clone(),
+                gift_request_pots: payload.gift_request_pots,
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,

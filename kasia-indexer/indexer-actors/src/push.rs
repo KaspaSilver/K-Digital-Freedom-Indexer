@@ -135,6 +135,24 @@ pub struct GiftOpenedEvent {
     pub outputs: Vec<(AddressPayload, u64)>,
 }
 
+/// An accepted tx asked a registered request pot for a gift (GIFT_REQUEST_PUSH.md). Fed from the
+/// virtual chain processor, on acceptance, to the push dispatcher.
+#[derive(Debug, Clone)]
+pub struct GiftRequestEvent {
+    pub tx_id: [u8; 32],
+    /// The pot the request went through.
+    pub pot: AddressPayload,
+    /// The tx payload (`kchat:1:giftask:` and the note sealed to the pot's owner).
+    pub payload: Vec<u8>,
+}
+
+/// What the virtual chain processor hands the push dispatcher about gifts once a tx is accepted.
+#[derive(Debug, Clone)]
+pub enum GiftPushEvent {
+    Opened(GiftOpenedEvent),
+    Request(GiftRequestEvent),
+}
+
 #[derive(Debug, Clone)]
 pub struct PushEvent {
     pub kind: PushEventKind,

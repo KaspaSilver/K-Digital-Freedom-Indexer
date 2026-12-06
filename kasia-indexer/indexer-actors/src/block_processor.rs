@@ -4,7 +4,10 @@ use crate::BlockGap;
 use crate::block_gap_filler::BlockGapFiller;
 use crate::data_source::{Command, Request};
 use crate::metrics::SharedMetrics;
-use crate::push::{FundsPushEvent, GiftOpenedEvent, PushEvent, PushEventKind, parse_self_stash_alias};
+use crate::push::{
+    FundsPushEvent, GiftOpenedEvent, GiftPushEvent, GiftRequestEvent, PushEvent, PushEventKind,
+    parse_self_stash_alias,
+};
 use crate::util::{ToHex, ToHex64};
 use crate::virtual_chain_processor::CompactHeader;
 use fjall::{TxKeyspace, WriteTransaction};
@@ -137,6 +140,11 @@ const WATCHED_SPEND_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often expired spends are pruned, and at most how many per pass.
 const WATCHED_PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const WATCHED_PRUNE_BATCH: usize = 10_000;
+/// Gift Requests (GIFT_REQUEST_PUSH.md): a request's payload starts with this, its input's
+/// signature script with the push of the pot covenant's `ask` entry tag, and K caps its payload.
+const GIFT_REQUEST_PAYLOAD_PREFIX: &[u8] = b"kchat:1:giftask:";
+const GIFT_REQUEST_ASK_TAG: [u8; 5] = [0x04, 0x03, 0x0e, 0x31, 0x47];
+const GIFT_REQUEST_MAX_PAYLOAD: usize = 700;
 
 impl BlockProcessor {
     pub fn process(&mut self) -> anyhow::Result<()> {
@@ -589,14 +597,56 @@ impl BlockProcessor {
             outputs.push((address, output.value));
         }
         if !taken.is_empty() {
-            crate::hold_gift_spend(GiftOpenedEvent {
-                tx_id: tx_id_bytes,
-                taken,
-                spent,
-                outputs,
-            });
+            crate::hold_gift_spend(
+                tx_id_bytes,
+                GiftPushEvent::Opened(GiftOpenedEvent {
+                    tx_id: tx_id_bytes,
+                    taken,
+                    spent,
+                    outputs,
+                }),
+            );
         }
         Ok(())
+    }
+
+    /// Gift Requests (GIFT_REQUEST_PUSH.md): holds a [`GiftRequestEvent`] for a tx asking a
+    /// registered request pot for a gift, until the tx is accepted. A request spends one pot coin
+    /// straight back to the pot through the covenant's `ask` entry, with a `kchat:1:giftask:`
+    /// payload. The input's redeem script hashing to the pot's script proves the coin is the pot's.
+    /// No-op while no device registered a pot.
+    fn note_gift_request(&self, tx: &RpcTransaction, tx_id: RpcTransactionId) {
+        if crate::gift_request_pots_empty()
+            || tx.inputs.len() != 1
+            || tx.outputs.len() != 1
+            || !tx.payload.starts_with(GIFT_REQUEST_PAYLOAD_PREFIX)
+            || tx.payload.len() > GIFT_REQUEST_MAX_PAYLOAD
+            || !tx.inputs[0].signature_script.starts_with(&GIFT_REQUEST_ASK_TAG)
+        {
+            return;
+        }
+        let script = &tx.outputs[0].script_public_key;
+        let Ok(pot) = AddressPayload::try_from(script) else {
+            return;
+        };
+        if !crate::gift_request_pot_contains(&pot) {
+            return;
+        }
+        let Some(redeem_script) = last_push(&tx.inputs[0].signature_script) else {
+            return;
+        };
+        if kaspa_txscript::pay_to_script_hash_script(redeem_script) != *script {
+            return;
+        }
+        let tx_id_bytes = tx_id.as_bytes();
+        crate::hold_gift_spend(
+            tx_id_bytes,
+            GiftPushEvent::Request(GiftRequestEvent {
+                tx_id: tx_id_bytes,
+                pot,
+                payload: tx.payload.clone(),
+            }),
+        );
     }
 
     /// Address Activity: emit a [`FundsPushEvent`] when `tx` credits at least one watched (owned)
@@ -722,6 +772,7 @@ impl BlockProcessor {
         // chain could yield a rare false "received" push.
         self.emit_funds_received(wtx, tx, tx_id, block_header)?;
         self.note_gift_coins(wtx, tx, tx_id)?;
+        self.note_gift_request(tx, tx_id);
 
         // todo handle the case when tx has many operations
         let Some(op) = parse_sealed_operation(&tx.payload).inspect(|op| {
@@ -1474,6 +1525,31 @@ impl BlockProcessor {
     }
 }
 
+/// The data of a push-only script's last push: a P2SH signature script's redeem script. None when
+/// the script is malformed, holds a non-push opcode, or ends with a small-number opcode.
+fn last_push(script: &[u8]) -> Option<&[u8]> {
+    let mut rest = script;
+    let mut last = None;
+    while let Some((&opcode, tail)) = rest.split_first() {
+        let (len, tail) = match opcode {
+            0x00 => (0, tail),
+            0x01..=0x4b => (opcode as usize, tail),
+            0x4c => (*tail.first()? as usize, &tail[1..]),
+            0x4d => (u16::from_le_bytes(tail.get(..2)?.try_into().ok()?) as usize, &tail[2..]),
+            0x4e => (u32::from_le_bytes(tail.get(..4)?.try_into().ok()?) as usize, &tail[4..]),
+            0x4f | 0x51..=0x60 => {
+                last = None;
+                rest = tail;
+                continue;
+            }
+            _ => return None,
+        };
+        last = Some(tail.get(..len)?);
+        rest = &tail[len..];
+    }
+    last
+}
+
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1960,12 +2036,66 @@ mod reindex_tests {
         let other = tx(0x84, (0x81, 1), &[(0x95, 4)], b"");
         h.index(&block(2, vec![open, other]));
 
-        assert!(crate::take_gift_spend(&[0x84; 32]).is_none());
-        let held = crate::take_gift_spend(&[0x83; 32]).expect("held until accepted");
+        assert!(crate::take_gift_spend(&[0x84; 32]).is_empty());
+        let held = crate::take_gift_spend(&[0x83; 32]);
+        let [GiftPushEvent::Opened(held)] = held.as_slice() else {
+            panic!("held until accepted");
+        };
         assert_eq!(held.taken, vec![(gift, 520_000_000)]);
         assert_eq!(held.spent, vec![([0x81; 32], 0), ([0x82; 32], 1)]);
         assert_eq!(held.outputs, vec![(addr(0x94), 519_000_000)]);
         crate::set_gift_addresses(std::collections::HashSet::new());
+    }
+
+    #[test]
+    fn a_gift_request_through_a_registered_pot_is_held() {
+        let mut h = Harness::new();
+        // The pot's covenant (long enough for an OP_PUSHDATA1 push) and its P2SH script.
+        let covenant = vec![0x51; 100];
+        let pot_script = kaspa_txscript::pay_to_script_hash_script(&covenant);
+        let pot = AddressPayload::try_from(&pot_script).unwrap();
+        crate::set_gift_request_pots(std::collections::HashSet::from([pot]));
+        let spend = |id: u8, tag: &[u8], redeem: &[u8], payload: &[u8]| {
+            let mut t = tx(id, (0xb0, 0), &[(0, 99_990_000)], payload);
+            t.outputs[0].script_public_key = pot_script.clone();
+            let mut script = tag.to_vec();
+            script.extend_from_slice(&[0x4c, redeem.len() as u8]);
+            script.extend_from_slice(redeem);
+            t.inputs[0].signature_script = script;
+            t
+        };
+        let ask = [0x04, 0x03, 0x0e, 0x31, 0x47];
+        let request = spend(0xb1, &ask, &covenant, b"kchat:1:giftask:sealed");
+        let mut take_out = vec![0x41];
+        take_out.extend_from_slice(&[7; 65]);
+        take_out.extend_from_slice(&[0x04, 0x8e, 0x53, 0xbe, 0xf6]);
+        let owner = spend(0xb2, &take_out, &covenant, b"kchat:1:giftask:sealed");
+        // Someone else's script paying the pot, dressed as a request.
+        let forged = spend(0xb3, &ask, &[0x52; 100], b"kchat:1:giftask:sealed");
+        let no_note = spend(0xb4, &ask, &covenant, b"kchat:1:other");
+        h.index(&block(1, vec![request, owner, forged, no_note]));
+
+        let held = crate::take_gift_spend(&[0xb1; 32]);
+        let [GiftPushEvent::Request(held)] = held.as_slice() else {
+            panic!("held until accepted");
+        };
+        assert_eq!(held.pot, pot);
+        assert_eq!(held.payload, b"kchat:1:giftask:sealed");
+        for id in [0xb2, 0xb3, 0xb4] {
+            assert!(crate::take_gift_spend(&[id; 32]).is_empty(), "{id:x} is no request");
+        }
+        crate::set_gift_request_pots(std::collections::HashSet::new());
+    }
+
+    #[test]
+    fn the_last_push_of_a_signature_script_is_its_redeem_script() {
+        assert_eq!(last_push(&[0x02, 1, 2, 0x4c, 3, 7, 8, 9]), Some(&[7, 8, 9][..]));
+        assert_eq!(last_push(&[0x4d, 2, 0, 5, 6]), Some(&[5, 6][..]));
+        assert_eq!(last_push(&[0x00]), Some(&[][..]));
+        assert_eq!(last_push(&[0x02, 1, 2, 0x51]), None, "ends with a number");
+        assert_eq!(last_push(&[0x03, 1, 2]), None, "cut short");
+        assert_eq!(last_push(&[0x02, 1, 2, 0xac]), None, "not push only");
+        assert_eq!(last_push(&[]), None);
     }
 
     #[test]
