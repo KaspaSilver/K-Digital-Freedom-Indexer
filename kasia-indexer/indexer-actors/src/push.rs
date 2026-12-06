@@ -1,5 +1,5 @@
-use indexer_db::AddressPayload;
 use indexer_db::messages::contextual_message::INBOX_TAG_LEN;
+use indexer_db::{AddressPayload, FromBytes, IntoBytes};
 
 #[derive(Debug, Clone, Copy)]
 pub enum PushEventKind {
@@ -124,7 +124,7 @@ pub struct FundsPushEvent {
 
 /// An accepted tx spent coins of registered gift or invite links (GIFT_OPENED_PUSH.md). Fed from
 /// the virtual chain processor, on acceptance, to the push dispatcher.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GiftOpenedEvent {
     pub tx_id: [u8; 32],
     /// Each gift address it spent from, with the sompi it took from that address.
@@ -137,7 +137,7 @@ pub struct GiftOpenedEvent {
 
 /// An accepted tx asked a registered request pot for a gift (GIFT_REQUEST_PUSH.md). Fed from the
 /// virtual chain processor, on acceptance, to the push dispatcher.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GiftRequestEvent {
     pub tx_id: [u8; 32],
     /// The pot the request went through.
@@ -147,11 +147,94 @@ pub struct GiftRequestEvent {
 }
 
 /// What the virtual chain processor hands the push dispatcher about gifts once a tx is accepted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GiftPushEvent {
     Opened(GiftOpenedEvent),
     Request(GiftRequestEvent),
 }
+
+impl GiftPushEvent {
+    /// The kind byte it is held under (`GiftOutpointPartition::hold_event_wtx`).
+    pub fn kind(&self) -> u8 {
+        match self {
+            GiftPushEvent::Opened(_) => GIFT_OPENED_KIND,
+            GiftPushEvent::Request(_) => GIFT_REQUEST_KIND,
+        }
+    }
+
+    /// The bytes it is held as until its tx is accepted.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            GiftPushEvent::Opened(event) => {
+                out.extend_from_slice(&event.tx_id);
+                let mut amounts = |list: &[(AddressPayload, u64)]| {
+                    out.extend_from_slice(&(list.len() as u32).to_be_bytes());
+                    for (address, amount) in list {
+                        out.extend_from_slice(address.as_bytes());
+                        out.extend_from_slice(&amount.to_be_bytes());
+                    }
+                };
+                amounts(&event.taken);
+                amounts(&event.outputs);
+                out.extend_from_slice(&(event.spent.len() as u32).to_be_bytes());
+                for (tx_id, index) in &event.spent {
+                    out.extend_from_slice(tx_id);
+                    out.extend_from_slice(&index.to_be_bytes());
+                }
+            }
+            GiftPushEvent::Request(event) => {
+                out.extend_from_slice(&event.tx_id);
+                out.extend_from_slice(event.pot.as_bytes());
+                out.extend_from_slice(&event.payload);
+            }
+        }
+        out
+    }
+
+    /// Reads what [`Self::encode`] wrote for `kind`. None when it doesn't parse.
+    pub fn decode(kind: u8, bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            rest = tail;
+            Some(head)
+        };
+        let tx_id: [u8; 32] = take(32)?.try_into().ok()?;
+        match kind {
+            GIFT_OPENED_KIND => {
+                let mut amounts = || -> Option<Vec<(AddressPayload, u64)>> {
+                    let count = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
+                    (0..count)
+                        .map(|_| {
+                            let address = AddressPayload::read_from_bytes(take(ADDRESS_LEN)?).ok()?;
+                            Some((address, u64::from_be_bytes(take(8)?.try_into().ok()?)))
+                        })
+                        .collect()
+                };
+                let taken = amounts()?;
+                let outputs = amounts()?;
+                let count = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
+                let spent = (0..count)
+                    .map(|_| {
+                        let tx_id: [u8; 32] = take(32)?.try_into().ok()?;
+                        Some((tx_id, u32::from_be_bytes(take(4)?.try_into().ok()?)))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(GiftPushEvent::Opened(GiftOpenedEvent { tx_id, taken, spent, outputs }))
+            }
+            GIFT_REQUEST_KIND => {
+                let pot = AddressPayload::read_from_bytes(take(ADDRESS_LEN)?).ok()?;
+                Some(GiftPushEvent::Request(GiftRequestEvent { tx_id, pot, payload: rest.to_vec() }))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub const GIFT_OPENED_KIND: u8 = 0;
+pub const GIFT_REQUEST_KIND: u8 = 1;
+const ADDRESS_LEN: usize = size_of::<AddressPayload>();
 
 #[derive(Debug, Clone)]
 pub struct PushEvent {
@@ -188,7 +271,31 @@ pub fn parse_self_stash_alias(raw: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_self_stash_alias;
+    use super::{GiftOpenedEvent, GiftPushEvent, GiftRequestEvent, parse_self_stash_alias};
+    use indexer_db::AddressPayload;
+
+    #[test]
+    fn held_gift_events_read_back_as_written() {
+        let address = |b: u8| AddressPayload { payload: [b; 33], ..Default::default() };
+        let events = [
+            GiftPushEvent::Opened(GiftOpenedEvent {
+                tx_id: [1; 32],
+                taken: vec![(address(2), 500_000_000)],
+                spent: vec![([3; 32], 0), ([4; 32], 7)],
+                outputs: vec![(address(5), 499_000_000), (address(6), 1)],
+            }),
+            GiftPushEvent::Request(GiftRequestEvent {
+                tx_id: [7; 32],
+                pot: address(8),
+                payload: b"kchat:1:giftask:sealed".to_vec(),
+            }),
+        ];
+        for event in events {
+            let bytes = event.encode();
+            assert_eq!(GiftPushEvent::decode(event.kind(), &bytes), Some(event.clone()));
+            assert_eq!(GiftPushEvent::decode(event.kind(), &bytes[..bytes.len() - 1]).is_some(), matches!(event, GiftPushEvent::Request(_)));
+        }
+    }
 
     #[test]
     fn parses_plain_alias() {

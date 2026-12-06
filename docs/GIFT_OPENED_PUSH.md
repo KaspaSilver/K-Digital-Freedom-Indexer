@@ -96,8 +96,9 @@ Built as asked, with these details:
   away, the coins come back. A push already sent stays sent, and its device no longer lists the
   link, so the spend that wins rings only devices that still list it.
 - **When the push goes out:** a spend is held from its block until the tx is accepted. A spend
-  never accepted within 15 minutes is dropped. If the indexer restarts between the block and the
-  acceptance, that one push is lost.
+  never accepted within 15 minutes is dropped. Since 2026-12-06 it is held in the store
+  (`gift_pending_events`), so a restart between the block and the acceptance no longer loses the
+  push, and the spent coin's row is still removed.
 - **Who gets it:** only K takes `gift_opened`. The push filter sends it to no other app.
   - Android gets it as a data-only message, so the app decides what to show.
   - No push from this indexer sets a badge, so this one doesn't either.

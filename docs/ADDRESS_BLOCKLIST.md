@@ -69,14 +69,54 @@ The `.kachat` names live in the separate names stack and are not covered.
 - On add, admin calls the chat indexer's `POST /personal/purge-sender` (`x-internal-secret`).
   That call blocks the address at once and returns `{"chats": n, "groups": n}`.
 - Messages sent *to* a blocked address are not affected.
-- The existing `/api/kaposts/denylist` (keyed by pubkey) is unchanged.
+- The posts denylist (`/api/kaposts/denylist`, keyed by pubkey) is separate: see below.
 
-## The posts denylist: a mute is permanent too
+## The posts denylist: removing a block or mute undoes it
 
-`POST /api/kaposts/denylist/add {"pubkey", "kind": "block" | "mute"}` purges everything the author
-posted, with the same statement as the blocklist and remove-author, and tombstones each
-transaction. `kind` is only a label: a **mute purges for good, like a block**. Removing the
-author (`/api/kaposts/denylist/remove`) only lets new posts in; nothing purged comes back, and a
-reindex skips the tombstoned transactions. The tombstones are not tied to the denylist entry (the
-processor adds more while the author is listed), so removal can't tell which to clear. Both
-answers carry a `note` saying so, and the add answers `"permanent": true`.
+```
+POST /api/kaposts/denylist/add    { "pubkey": "02…" | "03…" | x-only hex, "kind": "block" | "mute" }
+  -> { "pubkey": "…", "kind": "block" | "mute",
+       "purged": n,        rows deleted
+       "archived": n,      rows saved to the archive (the same rows)
+       "note": "…" }
+
+POST /api/kaposts/denylist/remove { "pubkey": "…" }
+  -> { "deleted": 0 | 1,   the entry removed
+       "restored": n,      rows put back
+       "restored_rows": { "k_contents": n, "k_polls": n, … },   per table, in restore order
+       "untombstoned": n,  tombstones lifted
+       "note": "…" }
+  or, when nothing could be restored:
+  -> { "deleted": 0 | 1, "restored": 0, "held": "why", "note": "…" }
+```
+
+`kind` is only a label: a block and a mute do the same.
+
+Adding an author purges everything they posted, under all three forms of the key, with the same
+statement as the blocklist and remove-author, and tombstones each transaction. In the same
+transaction, every row it deletes is first saved whole in `kachat_denylist_archive` (by x-only
+key, with its table and the transaction id it tombstones). The operator's own on-chain block in
+personal mode does the same.
+
+Removing the author (or the operator's on-chain unblock) undoes it, in one transaction:
+- every archived row is put back as it was: posts, polls, translations, votes and poll votes
+  (others' on the posts too), mentions, blocks, follows, tips, edits, deletes, hashtags, profile
+  broadcasts and queued posts. A queued post whose time passed meanwhile is relayed at the
+  scheduler's next tick. A row whose key was stored again since is left as it is;
+- the tombstones the add wrote for them are lifted;
+- the archive is emptied.
+
+Posts the author made while listed were never stored (and are not tombstoned). They come back
+only by the processor's restart catch-up, which covers the last hour, or by a reindex, which
+reaches as far back as the node still holds blocks. Tombstones written by builds before this one
+stay.
+
+Nothing is restored, and the archive is kept (`held` says why), while:
+- the author's address is on the blocklist or timed out: those purge for good;
+- another form of the key (`02x`, `03x`, bare `x`) is still listed.
+
+Removing the author again once that has ended restores it, even though the entry is already
+gone. Adds and removals take a lock on the archive, so one runs at a time. The archive table is
+created by the processor at start and by admin before its first change.
+
+The address blocklist, timeouts and remove-author keep no archive: what they purge is gone.

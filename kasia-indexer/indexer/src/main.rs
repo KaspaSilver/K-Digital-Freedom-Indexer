@@ -296,6 +296,10 @@ async fn main() -> anyhow::Result<()> {
     let watched_outpoint_partition = WatchedOutpointPartition::new(&tx_keyspace)?;
     let watched_outpoint_spend_partition = WatchedOutpointSpendPartition::new(&tx_keyspace)?;
     let gift_outpoint_partition = GiftOutpointPartition::new(&tx_keyspace)?;
+    // Gift pushes held before a restart still go out when their tx is accepted.
+    for (tx_id, _, _) in gift_outpoint_partition.held_events()? {
+        indexer_actors::note_gift_pending(tx_id);
+    }
     let handshake_by_sender_partition = HandshakeBySenderPartition::new(&tx_keyspace)?;
     let payment_by_sender_partition = PaymentBySenderPartition::new(&tx_keyspace)?;
     let block_gaps_partition = BlockGapsPartition::new(&tx_keyspace)?;

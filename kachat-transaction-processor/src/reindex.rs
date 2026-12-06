@@ -279,8 +279,10 @@ const RETRACTION_HEAD_BYTES: i32 = 1024;
 /// Once at start: the KaChat transactions of the last hour, queued again. The writes they lead
 /// to are idempotent, so nothing is doubled; anything already indexed is a quick no-op. A
 /// tombstoned transaction (`kachat_removed_txs`: removed by the operator, or dropped for a
-/// blocked, muted or timed-out sender) is skipped, so a block or timeout that ended before the
-/// restart brings none of it back; a retraction is still queued (see `already_indexed`).
+/// blocked or timed-out address) is skipped, so a block or timeout that ended before the
+/// restart brings none of it back; a retraction is still queued (see `already_indexed`). A
+/// denylisted author's dropped transactions are not tombstoned: queued again, they are dropped
+/// again while the author is listed, and stored once the author is removed.
 pub async fn startup_catch_up(pool: &DbPool, queue: mpsc::UnboundedSender<String>) {
     let since = now_ms() - 3_600_000;
     let rows = sqlx::query(

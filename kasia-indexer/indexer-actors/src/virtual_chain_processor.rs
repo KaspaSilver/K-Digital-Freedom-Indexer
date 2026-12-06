@@ -1,7 +1,10 @@
 pub mod message;
 
 use crate::data_source::{Command, Request};
-use crate::push::{FundsPushEvent, GiftPushEvent, PushEvent, PushEventKind, parse_self_stash_alias};
+use crate::push::{
+    FundsPushEvent, GIFT_OPENED_KIND, GIFT_REQUEST_KIND, GiftPushEvent, PushEvent, PushEventKind,
+    parse_self_stash_alias,
+};
 use crate::util::ToHex64;
 use crate::virtual_chain_syncer::{NotificationAck, VirtualChainSyncer};
 use fjall::{PartitionCreateOptions, TxKeyspace, WriteTransaction};
@@ -111,8 +114,8 @@ pub struct VirtualProcessor {
     gift_outpoint_partition: GiftOutpointPartition,
     /// "Gift opened" and "gift request" pushes, sent once the tx is accepted.
     push_gift_tx: Option<flume::Sender<GiftPushEvent>>,
-    /// Gift spends and requests taken from the held set by the write transaction being built,
-    /// kept until it commits, as for `taken_coinbase`.
+    /// Gift spends and requests taken from the store by the write transaction being built, sent
+    /// once it commits.
     #[builder(default)]
     taken_gift_spends: RefCell<HashMap<[u8; 32], Vec<GiftPushEvent>>>,
     /// The gift coins removed for spends each recent chain block accepted, newest last: a reorg
@@ -120,7 +123,18 @@ pub struct VirtualProcessor {
     /// only; reorgs are shallow.
     #[builder(default)]
     removed_gift_coins: RefCell<VecDeque<([u8; 32], Vec<(WatchedOutpointKey, GiftCoin)>)>>,
+    /// Personal mode: records waiting on a sender whose tx isn't accepted, with when a sweep
+    /// first saw them (`sweep_unaccepted`). In memory: after a restart they are seen afresh.
+    #[builder(default)]
+    unaccepted_seen: RefCell<HashMap<[u8; 32], Instant>>,
+    #[builder(default)]
+    last_unaccepted_sweep: std::cell::Cell<Option<Instant>>,
 }
+
+/// How often personal mode looks for records whose tx was never accepted.
+const UNACCEPTED_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// How long such a record waits for its acceptance before personal mode decides on it.
+const UNACCEPTED_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// How many chain blocks' removed gift coins are kept for a reorg.
 const REMOVED_GIFT_COINS_BLOCKS: usize = 1_000;
@@ -611,6 +625,9 @@ impl VirtualProcessor {
         };
         self.send_coinbase_pushes();
         self.send_gift_pushes();
+        if let Err(err) = self.sweep_unaccepted() {
+            warn!(%err, "Sweep of never-accepted records failed");
+        }
         Ok(resp)
     }
     fn handle_vc_resp(
@@ -645,6 +662,9 @@ impl VirtualProcessor {
         };
         self.send_coinbase_pushes();
         self.send_gift_pushes();
+        if let Err(err) = self.sweep_unaccepted() {
+            warn!(%err, "Sweep of never-accepted records failed");
+        }
         Ok(resp)
     }
 
@@ -725,7 +745,7 @@ impl VirtualProcessor {
                     );
                 }
             }
-            for held in self.held_gift_spend(&tx.as_bytes()) {
+            for held in self.held_gift_spend(wtx, &tx.as_bytes())? {
                 let GiftPushEvent::Opened(gift) = held else {
                     continue;
                 };
@@ -811,23 +831,35 @@ impl VirtualProcessor {
         }
     }
 
-    /// The gift spends and requests the block processor held for this accepted tx. Taken once; a
-    /// retried write transaction finds them in `taken_gift_spends`.
-    fn held_gift_spend(&self, tx_id: &[u8; 32]) -> Vec<GiftPushEvent> {
-        let mut taken = self.taken_gift_spends.borrow_mut();
-        if let Some(events) = taken.get(tx_id) {
-            return events.clone();
+    /// The gift spends and requests the block processor held for this accepted tx, taken from
+    /// the store by `wtx`. Kept in `taken_gift_spends` until it commits; a retry takes them again.
+    fn held_gift_spend(
+        &self,
+        wtx: &mut WriteTransaction,
+        tx_id: &[u8; 32],
+    ) -> anyhow::Result<Vec<GiftPushEvent>> {
+        if !crate::gift_pending(tx_id) {
+            return Ok(Vec::new());
         }
-        let events = crate::take_gift_spend(tx_id);
-        if !events.is_empty() {
-            taken.insert(*tx_id, events.clone());
-        }
-        events
+        let events: Vec<GiftPushEvent> = self
+            .gift_outpoint_partition
+            .take_events_wtx(wtx, tx_id, &[GIFT_OPENED_KIND, GIFT_REQUEST_KIND])?
+            .into_iter()
+            .filter_map(|(kind, bytes)| GiftPushEvent::decode(kind, &bytes))
+            .collect();
+        self.taken_gift_spends
+            .borrow_mut()
+            .insert(*tx_id, events.clone());
+        Ok(events)
     }
 
     /// The gift pushes of the spends and requests accepted by the transaction just committed.
     fn send_gift_pushes(&self) {
-        for event in self.taken_gift_spends.borrow_mut().drain().flat_map(|(_, events)| events) {
+        let taken: Vec<_> = self.taken_gift_spends.borrow_mut().drain().collect();
+        for (tx_id, _) in &taken {
+            crate::forget_gift_pending(tx_id);
+        }
+        for event in taken.into_iter().flat_map(|(_, events)| events) {
             if let Some(gift_tx) = &self.push_gift_tx
                 && gift_tx.try_send(event).is_err()
             {
@@ -980,6 +1012,75 @@ impl VirtualProcessor {
             }
         }
         Ok(address_allows || inbox_tag_allows)
+    }
+
+    /// Personal mode: a record waits on its sender until its tx is accepted. One whose tx is
+    /// never accepted (a double-spend loser) never gets a sender; once it has waited
+    /// `UNACCEPTED_GRACE`, it is kept only if it is mine without the sender (its receiver, inbox
+    /// tag or group). Runs at most once per `UNACCEPTED_SWEEP_INTERVAL`.
+    fn sweep_unaccepted(&self) -> anyhow::Result<()> {
+        if !crate::personal_filtering_active()
+            || self
+                .last_unaccepted_sweep
+                .get()
+                .is_some_and(|at| at.elapsed() < UNACCEPTED_SWEEP_INTERVAL)
+        {
+            return Ok(());
+        }
+        let now = Instant::now();
+        self.last_unaccepted_sweep.set(Some(now));
+        let keys = self
+            .tx_id_to_acceptance_partition
+            .unaccepted_keys_with_entries()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let seen = std::mem::take(&mut *self.unaccepted_seen.borrow_mut());
+        let mut waiting = HashMap::new();
+        let mut dropped = 0usize;
+        for key in keys {
+            let first = seen.get(&key.tx_id).copied().unwrap_or(now);
+            if now.duration_since(first) < UNACCEPTED_GRACE {
+                waiting.insert(key.tx_id, first);
+            } else if !self.personal_keeps_unsent(&key)? {
+                self.discard_sender_record(&key, key.tx_id, 0, false)?;
+                dropped += 1;
+            }
+        }
+        *self.unaccepted_seen.borrow_mut() = waiting;
+        if dropped > 0 {
+            info!(dropped, "Personal mode dropped records whose tx was never accepted");
+        }
+        Ok(())
+    }
+
+    /// Personal mode, with no sender to go by: whether the record is mine by its receiver (or the
+    /// receiver it would move to), its inbox tag or its group.
+    fn personal_keeps_unsent(&self, key: &AcceptanceKey) -> anyhow::Result<bool> {
+        let alt = self.tx_alt_receiver_partition.get(&key.tx_id)?;
+        if crate::personal_allows(None, &key.receiver)
+            || alt.is_some_and(|alt| crate::personal_allows(None, &alt.receiver))
+        {
+            return Ok(true);
+        }
+        for (partition_id, entry_key) in self.tx_id_to_acceptance_partition.entries(key, entry_key_len)? {
+            match partition_id {
+                PartitionId::GroupMessageByBlindedGroupId => {
+                    let entry_key = GroupMessageKeyByBlindedGroupId::try_ref_from_bytes(&entry_key)
+                        .map_err(|_| anyhow::anyhow!("Key conversion error"))?;
+                    if crate::personal_group_message_allows(None, &entry_key.blinded_group_id) {
+                        return Ok(true);
+                    }
+                }
+                PartitionId::ContextualMessageByInbox => {
+                    let entry_key = ContextualMessageByInboxKey::try_ref_from_bytes(&entry_key)
+                        .map_err(|_| anyhow::anyhow!("Key conversion error"))?;
+                    if crate::is_personal_inbox_tag(&entry_key.inbox_tag) {
+                        return Ok(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 
     /// Drop a record that waited on its sender: a blocked sender's (`blocked`), or one personal
@@ -1747,16 +1848,21 @@ mod resolution_tests {
                 amount: 500_000_000.into(),
             },
         );
+        // Held by the block processor, in the store: a restart (the pending set forgotten and
+        // loaded again) doesn't lose it.
+        let held = GiftPushEvent::Opened(crate::push::GiftOpenedEvent {
+            tx_id: [0xa2; 32],
+            taken: vec![(gift, 500_000_000)],
+            spent: vec![([0xa1; 32], 0)],
+            outputs: vec![],
+        });
+        p.gift_outpoint_partition
+            .hold_event_wtx(&mut wtx, &[0xa2; 32], held.kind(), 1, &held.encode());
         wtx.commit().unwrap().unwrap();
-        crate::hold_gift_spend(
-            [0xa2; 32],
-            GiftPushEvent::Opened(crate::push::GiftOpenedEvent {
-                tx_id: [0xa2; 32],
-                taken: vec![(gift, 500_000_000)],
-                spent: vec![([0xa1; 32], 0)],
-                outputs: vec![],
-            }),
-        );
+        crate::forget_gift_pending(&[0xa2; 32]);
+        for (tx_id, _, _) in p.gift_outpoint_partition.held_events().unwrap() {
+            crate::note_gift_pending(tx_id);
+        }
 
         let accepting = [0xa3; 32];
         let state = StateShared::new(
@@ -1782,6 +1888,7 @@ mod resolution_tests {
         };
         assert_eq!(event.tx_id, [0xa2; 32]);
         assert!(h.keys("gift_outpoints").is_empty(), "the spent coin is forgotten");
+        assert!(h.keys("gift_pending_events").is_empty(), "taken once");
         assert!(h.gifts.try_recv().is_err());
 
         // A reorg removes the accepting block: the coin is back for the spend that wins.

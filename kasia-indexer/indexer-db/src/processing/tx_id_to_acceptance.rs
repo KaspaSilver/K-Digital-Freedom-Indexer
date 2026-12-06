@@ -298,6 +298,27 @@ impl TxIDToAcceptancePartition {
         })
     }
 
+    /// Keys of the records that still have entries waiting on a sender and aren't accepted
+    /// (committed state).
+    pub fn unaccepted_keys_with_entries(
+        &self,
+    ) -> impl Iterator<Item = anyhow::Result<AcceptanceKey>> + '_ {
+        self.0.inner().iter().filter_map(|kv| match kv {
+            Err(e) => Some(Err(e.into())),
+            Ok((k, v))
+                if v.len() > size_of::<AcceptanceValueHeader>()
+                    && AcceptanceValueHeader::read_from_prefix(v.as_ref())
+                        .is_ok_and(|(header, _)| header.accepting_block_hash == [0u8; 32]) =>
+            {
+                Some(
+                    AcceptanceKey::read_from_bytes(k.as_ref())
+                        .map_err(|_| anyhow::anyhow!("db corrupted, failed to read acceptance key")),
+                )
+            }
+            Ok(_) => None,
+        })
+    }
+
     /// Move the record to another receiver, keeping its value. The receiver is part of the key.
     pub fn rekey_receiver_wtx(
         &self,
@@ -431,6 +452,16 @@ mod tests {
             .map(|k| k.expect("key").receiver)
             .collect();
         assert_eq!(waiting, vec![change]);
+        assert_eq!(acceptance.unaccepted_keys_with_entries().count(), 1);
+
+        // Accepted, still waiting on its sender: no longer unaccepted.
+        let mut wtx = keyspace.write_tx().expect("wtx");
+        acceptance
+            .update_acceptance_wtx(&mut wtx, &key, [5; 32], 77)
+            .expect("accept");
+        wtx.commit().expect("commit").expect("no conflict");
+        assert_eq!(acceptance.keys_with_entries().count(), 1);
+        assert_eq!(acceptance.unaccepted_keys_with_entries().count(), 0);
 
         // Accepted, then cut back to its header: still accepted, no entries.
         let mut wtx = keyspace.write_tx().expect("wtx");

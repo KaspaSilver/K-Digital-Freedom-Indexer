@@ -50,8 +50,10 @@ const GIFT_OUTPUTS_BUDGET: usize = 2_500;
 /// Request pots per device (GIFT_REQUEST_PUSH.md: K sends at most one).
 const MAX_GIFT_REQUEST_POTS: usize = 4;
 /// At most one gift request push per pot this often per device: the pot takes one request every
-/// ten minutes per coin, and K keeps it one coin.
-const GIFT_REQUEST_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// 6,000 DAA (ten minutes) per coin, and K keeps it one coin. A little under ten minutes, so the
+/// next request the chain allows (DAA can run a little fast, pushes go out a little late) still
+/// rings: a junk request then costs only the slot it took on chain too.
+const GIFT_REQUEST_INTERVAL: Duration = Duration::from_secs(9 * 60);
 /// Room bells and hidden senders: at most this many rooms each, this many hidden senders in all,
 /// and names this long (the indexed rooms are a short admin-set list; a sender is an address).
 const MAX_BROADCAST_CHANNELS: usize = 200;
@@ -7681,7 +7683,7 @@ mod claims_and_index_tests {
     }
 
     #[test]
-    fn a_pot_rings_a_device_once_every_ten_minutes() {
+    fn a_pot_rings_a_device_once_per_request_slot() {
         use super::{AddressPayload, GIFT_REQUEST_INTERVAL, allow_gift_request};
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
@@ -7690,7 +7692,9 @@ mod claims_and_index_tests {
         let start = Instant::now();
         assert!(allow_gift_request(&mut sent, "a", pot, start));
         assert!(allow_gift_request(&mut sent, "b", pot, start), "each device has its own");
-        assert!(!allow_gift_request(&mut sent, "a", pot, start + Duration::from_secs(599)));
+        assert!(!allow_gift_request(&mut sent, "a", pot, start + Duration::from_secs(539)));
         assert!(allow_gift_request(&mut sent, "a", pot, start + GIFT_REQUEST_INTERVAL));
+        // The next request the pot's covenant allows, a little under ten minutes later, rings.
+        assert!(allow_gift_request(&mut sent, "a", pot, start + GIFT_REQUEST_INTERVAL + Duration::from_secs(580)));
     }
 }

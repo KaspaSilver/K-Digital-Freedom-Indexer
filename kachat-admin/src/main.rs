@@ -28,6 +28,10 @@ use sqlx::{Row, postgres::PgPoolOptions, PgPool};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 
+/// The processor's author purge and the denylist's archive and restore, shared so both purge and
+/// restore the same rows.
+#[path = "../../kachat-transaction-processor/src/author_purge.rs"]
+mod author_purge;
 mod blocklist;
 mod scheduled;
 mod timeouts;
@@ -213,6 +217,11 @@ async fn main() -> anyhow::Result<()> {
     // Moderation tombstones: every post and room message deleted here, by transaction id, so
     // the processor never stores it again (a reindex, a late copy of the tx).
     let _ = sqlx::query(CREATE_REMOVED_TXS).execute(&pool).await;
+    // The denylist's archive (the processor creates it too). Again before each denylist change
+    // if this fails.
+    if let Err(e) = author_purge::ensure_archive(&pool).await {
+        tracing::warn!("could not create kachat_denylist_archive yet: {e}");
+    }
 
     // The word filter's list (the processor creates and seeds it).
     let _ = sqlx::query(words::CREATE_TABLE).execute(&pool).await;
@@ -1409,7 +1418,7 @@ async fn get_chat_metrics(State(state): State<AppState>) -> Json<ChatMetricsResp
 }
 
 // ---------------------------------------------------------------------------
-// /api/kaposts/denylist  (personal-mode block/mute: purge + never store an author)
+// /api/kaposts/denylist  (personal-mode block/mute: archive + purge + never store an author)
 // ---------------------------------------------------------------------------
 
 fn decode_pubkey(pubkey: &str) -> Result<(String, Vec<u8>), ApiError> {
@@ -1452,15 +1461,25 @@ async fn get_denylist(State(state): State<AppState>) -> Result<Json<Vec<Denylist
 #[derive(Deserialize)]
 struct DenylistAdd {
     pubkey: String,
-    /// "block" or "mute" (informational; both stop storage and purge for good). Defaults to
-    /// "block".
+    /// "block" or "mute" (informational; both stop storage, and purge into the archive until the
+    /// author is removed). Defaults to "block".
     kind: Option<String>,
 }
 
-/// Said with every denylist add and remove: a mute is not a soft hide.
-const DENYLIST_PURGE_NOTE: &str = "Adding to the denylist (block or mute) deletes everything the author has posted and \
-     tombstones each transaction, so a reindex never stores it again. Removing the author later only lets new posts \
-     in: what was purged does not come back.";
+/// Said with every denylist add and remove: what a block or mute takes away, and what removing
+/// it brings back.
+const DENYLIST_PURGE_NOTE: &str = "Adding to the denylist (block or mute) deletes everything the author has posted, \
+     keeps a copy of each row in an archive and tombstones each transaction. Removing the author puts every archived \
+     row back and lifts those tombstones. Posts the author made while listed are not stored; they come back only \
+     through the processor's restart catch-up (the last hour) or a reindex, as far back as the node still holds \
+     blocks. Nothing is restored while the author's address is blocked or timed out, or another form of the key is \
+     still listed: the archive is kept, and removing the author again later restores it.";
+
+/// One denylist add's or removal's transaction, archive first created if missing.
+async fn begin_denylist_change(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ApiError> {
+    author_purge::ensure_archive(pool).await.map_err(ApiError::db)?;
+    author_purge::begin_change(pool).await.map_err(ApiError::db)
+}
 
 async fn post_denylist_add(
     State(state): State<AppState>,
@@ -1471,6 +1490,10 @@ async fn post_denylist_add(
         Some("mute") => "mute",
         _ => "block",
     };
+    // The entry, the archive of everything this author has already published (under any form
+    // of the key) and its purge with tombstones, all or nothing. Removing the entry restores the
+    // archive (docs/ADDRESS_BLOCKLIST.md).
+    let mut tx = begin_denylist_change(&state.pool).await?;
     sqlx::query(
         "INSERT INTO kachat_kaposts_denylist (pubkey, kind, added_at) VALUES ($1, $2, $3) \
          ON CONFLICT (pubkey) DO UPDATE SET kind = EXCLUDED.kind",
@@ -1478,27 +1501,18 @@ async fn post_denylist_add(
     .bind(&bytes)
     .bind(kind)
     .bind(now_ms())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(ApiError::db)?;
-
-    // Purge everything this author has already published, under any form of the key, and
-    // tombstone it (the same statement as moderation remove). For good, for a mute too: the
-    // tombstones aren't tied to the denylist entry (the processor writes more while it is listed),
-    // so removing the entry can't tell which to clear (docs/ADDRESS_BLOCKLIST.md).
-    let row = sqlx::query(&blocklist::author_purge_sql())
-        .bind(&bytes[bytes.len() - 32..])
-        .bind(now_ms())
-        .fetch_one(&state.pool)
-        .await
-        .map_err(ApiError::db)?;
-    let purged = row.get::<i64, _>("total");
-    info!("kachat-admin {} author {} and purged {} existing rows for good (tombstoned; removing the {} restores nothing)", kind, pk, purged, kind);
+    let (archived, purged) =
+        author_purge::archive_and_purge(&mut tx, &bytes[bytes.len() - 32..], now_ms()).await.map_err(ApiError::db)?;
+    tx.commit().await.map_err(ApiError::db)?;
+    info!("kachat-admin {kind} author {pk}: purged {purged} existing rows, {archived} archived until it is removed");
     Ok(Json(serde_json::json!({
         "pubkey": pk,
         "kind": kind,
         "purged": purged,
-        "permanent": true,
+        "archived": archived,
         "note": DENYLIST_PURGE_NOTE,
     })))
 }
@@ -1508,22 +1522,65 @@ struct DenylistRemove {
     pubkey: String,
 }
 
-/// Stops refusing the author's new posts. What the add purged stays purged (DENYLIST_PURGE_NOTE).
+/// Addresses nothing is stored from right now: the blocklist and running timeouts (the
+/// processor's `BLOCKED_ADDRESSES_SQL`).
+const HELD_ADDRESSES_SQL: &str = "SELECT address FROM kachat_address_blocklist UNION \
+     SELECT address FROM kachat_address_timeouts WHERE expires_at > $1";
+
+/// Whether x-only key `xonly` is a blocked or timed-out address's: its archive is not restored
+/// then, the address blocklist and timeouts purge for good.
+async fn address_held(conn: &mut sqlx::PgConnection, xonly: &[u8]) -> Result<bool, sqlx::Error> {
+    let addresses: Vec<String> = sqlx::query_scalar(HELD_ADDRESSES_SQL).bind(now_ms()).fetch_all(conn).await?;
+    Ok(addresses.iter().any(|a| {
+        kaspa_addresses::Address::try_from(a.trim().to_ascii_lowercase())
+            .ok()
+            .and_then(|addr| blocklist::xonly_key(&addr))
+            .is_some_and(|k| k == xonly)
+    }))
+}
+
+/// Stops refusing the author's new posts, and puts back what the add purged: every archived row,
+/// with its tombstone lifted. Restores even when the entry is already gone, so an archive kept
+/// while the address was blocked comes back by removing the author again.
 async fn post_denylist_remove(
     State(state): State<AppState>,
     Json(req): Json<DenylistRemove>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (pk, bytes) = decode_pubkey(&req.pubkey)?;
+    let xonly = &bytes[bytes.len() - 32..];
+    let mut tx = begin_denylist_change(&state.pool).await?;
     let deleted = sqlx::query("DELETE FROM kachat_kaposts_denylist WHERE pubkey = $1")
         .bind(&bytes)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(ApiError::db)?
         .rows_affected();
-    if deleted > 0 {
-        info!("kachat-admin removed author {pk} from the denylist; its purged posts stay purged");
+    let restored = if address_held(&mut tx, xonly).await.map_err(ApiError::db)? {
+        Err("the author's address is blocked or timed out")
+    } else {
+        author_purge::restore(&mut tx, xonly)
+            .await
+            .map_err(ApiError::db)?
+            .ok_or("another form of the author's key is still listed")
+    };
+    tx.commit().await.map_err(ApiError::db)?;
+    let mut answer = serde_json::json!({ "deleted": deleted, "note": DENYLIST_PURGE_NOTE });
+    match restored {
+        Ok(r) => {
+            info!("kachat-admin removed author {pk} from the denylist: restored {} rows, lifted {} tombstones", r.total(), r.untombstoned);
+            let tables: serde_json::Map<String, serde_json::Value> =
+                r.rows.iter().map(|(table, n)| (table.to_string(), serde_json::json!(n))).collect();
+            answer["restored"] = serde_json::json!(r.total());
+            answer["restored_rows"] = serde_json::Value::Object(tables);
+            answer["untombstoned"] = serde_json::json!(r.untombstoned);
+        }
+        Err(held) => {
+            info!("kachat-admin removed author {pk} from the denylist; its archive is kept: {held}");
+            answer["restored"] = serde_json::json!(0);
+            answer["held"] = serde_json::json!(held);
+        }
     }
-    Ok(Json(serde_json::json!({ "deleted": deleted, "note": DENYLIST_PURGE_NOTE })))
+    Ok(Json(answer))
 }
 
 // ---------------------------------------------------------------------------

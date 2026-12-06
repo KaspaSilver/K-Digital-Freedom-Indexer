@@ -300,37 +300,29 @@ pub fn gift_request_pot_contains(addr: &AddressPayload) -> bool {
         .unwrap_or(false)
 }
 
-/// Gift spends and gift requests seen in a block, held until the tx is accepted
-/// (GIFT_OPENED_PUSH.md, GIFT_REQUEST_PUSH.md: no push for a copy that is never accepted). Ones
-/// never accepted age out.
-static PENDING_GIFT_SPENDS: LazyLock<std::sync::Mutex<PendingGiftSpends>> =
-    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-type PendingGiftSpends =
-    std::collections::HashMap<[u8; 32], (std::time::Instant, Vec<crate::push::GiftPushEvent>)>;
+/// Txs with a gift spend or gift request held in `gift_pending_events` (GIFT_OPENED_PUSH.md,
+/// GIFT_REQUEST_PUSH.md), so the virtual chain processor reads the store only for those. Loaded
+/// from the store at start; the store is what counts.
+static PENDING_GIFT_TXS: LazyLock<std::sync::Mutex<HashSet<[u8; 32]>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-/// How long a gift spend waits for its acceptance.
-const PENDING_GIFT_SPEND_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// How long a held gift event waits for its tx's acceptance.
+pub const PENDING_GIFT_EVENT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-pub fn hold_gift_spend(tx_id: [u8; 32], event: crate::push::GiftPushEvent) {
-    if let Ok(mut pending) = PENDING_GIFT_SPENDS.lock() {
-        let now = std::time::Instant::now();
-        pending.retain(|_, (at, _)| now.duration_since(*at) < PENDING_GIFT_SPEND_TTL);
-        // A retried block, or another block carrying the same tx, holds the same event again:
-        // the later copy replaces the earlier one.
-        let held = &mut pending.entry(tx_id).or_insert_with(|| (now, Vec::new())).1;
-        held.retain(|e| std::mem::discriminant(e) != std::mem::discriminant(&event));
-        held.push(event);
+pub fn note_gift_pending(tx_id: [u8; 32]) {
+    if let Ok(mut pending) = PENDING_GIFT_TXS.lock() {
+        pending.insert(tx_id);
     }
 }
 
-/// The gift spends and requests held for this tx, now that it is accepted.
-pub fn take_gift_spend(tx_id: &[u8; 32]) -> Vec<crate::push::GiftPushEvent> {
-    PENDING_GIFT_SPENDS
-        .lock()
-        .ok()
-        .and_then(|mut pending| pending.remove(tx_id))
-        .map(|(_, events)| events)
-        .unwrap_or_default()
+pub fn gift_pending(tx_id: &[u8; 32]) -> bool {
+    PENDING_GIFT_TXS.lock().map(|p| p.contains(tx_id)).unwrap_or(true)
+}
+
+pub fn forget_gift_pending(tx_id: &[u8; 32]) {
+    if let Ok(mut pending) = PENDING_GIFT_TXS.lock() {
+        pending.remove(tx_id);
+    }
 }
 
 /// Replace the personal-mode address allowlist. An empty vec turns personal mode OFF.

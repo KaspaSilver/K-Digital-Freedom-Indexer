@@ -1,3 +1,4 @@
+mod author_purge;
 mod bcast_pending;
 mod bcast_sender;
 mod config;

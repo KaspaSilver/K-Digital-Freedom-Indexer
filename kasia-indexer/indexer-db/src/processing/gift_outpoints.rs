@@ -6,6 +6,9 @@
 //!   Written when an output paying a registered gift address is seen, or when the push API finds
 //!   the coin in the node's UTXO index (it was paid before the address was registered). Removed
 //!   when the spend is accepted, or once no device lists the address any more.
+//! - `gift_pending_events`: (tx id, kind) -> (when it was seen, unix ms; the event, encoded by
+//!   `indexer_actors::push`). A gift spend or gift request seen in a block, kept until the tx is
+//!   accepted, so a restart in between doesn't lose its push. Ones never accepted age out.
 
 use crate::AddressPayload;
 use crate::processing::watched_outpoints::WatchedOutpointKey;
@@ -23,14 +26,79 @@ pub struct GiftCoin {
 }
 
 #[derive(Clone)]
-pub struct GiftOutpointPartition(fjall::TxPartition);
+pub struct GiftOutpointPartition(fjall::TxPartition, fjall::TxPartition);
+
+/// Key of a held gift event: the tx id and its kind.
+fn event_key(tx_id: &[u8; 32], kind: u8) -> [u8; 33] {
+    let mut key = [0u8; 33];
+    key[..32].copy_from_slice(tx_id);
+    key[32] = kind;
+    key
+}
 
 impl GiftOutpointPartition {
     pub fn new(keyspace: &fjall::TxKeyspace) -> anyhow::Result<Self> {
-        Ok(Self(keyspace.open_partition(
-            "gift_outpoints",
-            PartitionCreateOptions::default(),
-        )?))
+        Ok(Self(
+            keyspace.open_partition("gift_outpoints", PartitionCreateOptions::default())?,
+            keyspace.open_partition("gift_pending_events", PartitionCreateOptions::default())?,
+        ))
+    }
+
+    /// Holds a gift event of `kind` for `tx_id` (replacing one held before), seen at `seen_ms`.
+    pub fn hold_event_wtx(
+        &self,
+        wtx: &mut WriteTransaction,
+        tx_id: &[u8; 32],
+        kind: u8,
+        seen_ms: u64,
+        event: &[u8],
+    ) {
+        let mut value = Vec::with_capacity(8 + event.len());
+        value.extend_from_slice(&seen_ms.to_be_bytes());
+        value.extend_from_slice(event);
+        wtx.insert(&self.1, event_key(tx_id, kind), value)
+    }
+
+    /// The events held for `tx_id` of the given kinds, removed. Read through the write
+    /// transaction, so a retry finds them again.
+    pub fn take_events_wtx(
+        &self,
+        wtx: &mut WriteTransaction,
+        tx_id: &[u8; 32],
+        kinds: &[u8],
+    ) -> anyhow::Result<Vec<(u8, Vec<u8>)>> {
+        let mut events = Vec::new();
+        for kind in kinds {
+            let key = event_key(tx_id, *kind);
+            if let Some(value) = wtx.get(&self.1, key)? {
+                if let Some(event) = value.get(8..) {
+                    events.push((*kind, event.to_vec()));
+                }
+                wtx.remove(&self.1, key);
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn remove_event_wtx(&self, wtx: &mut WriteTransaction, tx_id: &[u8; 32], kind: u8) {
+        wtx.remove(&self.1, event_key(tx_id, kind))
+    }
+
+    /// Every held event as (tx id, kind, seen ms), from the committed state.
+    pub fn held_events(&self) -> anyhow::Result<Vec<([u8; 32], u8, u64)>> {
+        let mut out = Vec::new();
+        for item in self.1.inner().iter() {
+            let (key, value) = item?;
+            let (Ok(tx_id), Some(kind), Some(seen)) = (
+                <[u8; 32]>::try_from(&key[..key.len().min(32)]),
+                key.get(32),
+                value.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()),
+            ) else {
+                continue;
+            };
+            out.push((tx_id, *kind, u64::from_be_bytes(seen)));
+        }
+        Ok(out)
     }
 
     pub fn insert_wtx(&self, wtx: &mut WriteTransaction, key: &WatchedOutpointKey, coin: &GiftCoin) {
@@ -119,5 +187,23 @@ mod tests {
         coins.remove_wtx(&mut wtx, &key(1));
         wtx.commit().unwrap().unwrap();
         assert_eq!(coins.scan_after(None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn held_events_are_listed_and_taken_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keyspace = fjall::Config::new(dir.path()).open_transactional().expect("keyspace");
+        let coins = GiftOutpointPartition::new(&keyspace).expect("coins");
+        let mut wtx = keyspace.write_tx().expect("wtx");
+        coins.hold_event_wtx(&mut wtx, &[1; 32], 0, 1_000, b"old");
+        coins.hold_event_wtx(&mut wtx, &[1; 32], 0, 2_000, b"opened");
+        coins.hold_event_wtx(&mut wtx, &[1; 32], 1, 2_000, b"asked");
+        wtx.commit().unwrap().unwrap();
+        assert_eq!(coins.held_events().unwrap(), vec![([1; 32], 0, 2_000), ([1; 32], 1, 2_000)]);
+        let mut wtx = keyspace.write_tx().expect("wtx");
+        let events = coins.take_events_wtx(&mut wtx, &[1; 32], &[0, 1]).unwrap();
+        assert_eq!(events, vec![(0, b"opened".to_vec()), (1, b"asked".to_vec())]);
+        wtx.commit().unwrap().unwrap();
+        assert!(coins.held_events().unwrap().is_empty());
     }
 }

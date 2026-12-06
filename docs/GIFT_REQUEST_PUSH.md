@@ -76,6 +76,9 @@ beyond the device wanting to hear of it. Don't log or expose the list, and don't
   `gift_opened`). Each device that registered the pot gets one `gift_request` push: `type`, `tx_id`, `address`,
   `payload` (hex), the alert above, `thread-id` "gift-requests", `mutable-content` 1, sound unless `notify_sound` is
   off, `apns-collapse-id` the tx id. Android gets the same fields as data only.
-- Once per tx, and at most one push per (device, pot) every ten minutes: the extras are dropped. K devices only, like
+- Once per tx, and at most one push per (device, pot) every nine minutes (since 2026-12-06; ten before): the extras are
+  dropped. The pot's covenant itself takes one request per coin every 6,000 DAA, about ten minutes, but DAA can run a
+  little fast and a push can go out a little late, so a ten-minute window could drop the next request the chain allows.
+  Held requests survive a restart, like `gift_opened` (GIFT_OPENED_PUSH.md). K devices only, like
   `gift_opened`.
 - Not tried on a phone yet; live once the KaChat image is rebuilt.

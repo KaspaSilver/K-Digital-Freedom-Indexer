@@ -752,6 +752,8 @@ impl KDbClient {
     /// KaPosts personal-mode denylist: authors (compressed pubkeys) the operator has blocked or
     /// muted. The processor skips storing any content from these pubkeys, and the admin dashboard
     /// purges their existing rows when they are added. Empty table = index everyone (default).
+    /// With it, `kachat_denylist_archive`: what an add purged, put back when the author is
+    /// removed (author_purge.rs).
     async fn create_denylist_schema(&self) -> Result<()> {
         sqlx::query(
             r#"
@@ -764,6 +766,7 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
+        crate::author_purge::ensure_archive(&self.pool).await?;
         Ok(())
     }
 

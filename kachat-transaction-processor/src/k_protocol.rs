@@ -1413,9 +1413,9 @@ impl KProtocolProcessor {
         match self.parse_k_protocol_payload(&cleaned_payload) {
             Ok(action_type) => {
             // Personal-mode block/mute, the address blocklist and timeouts: drop what a denied
-            // author adds, and tombstone it so it stays out once the block or timeout ends. What
-            // only takes back the author's own things (a delete, an unquote, an unvote, an
-            // unfollow, an unblock) goes through, and is never tombstoned.
+            // author adds (`drop_denied`). What only takes back the author's own things (a
+            // delete, an unquote, an unvote, an unfollow, an unblock) goes through, and is never
+            // tombstoned.
             let retraction = retracts_only(&action_type);
             if let Some(pk) = action_sender_pubkey(&action_type) {
                 if !retraction && (is_kaposts_denied(pk) || is_pubkey_blocked(pk)) {
@@ -1423,7 +1423,7 @@ impl KProtocolProcessor {
                         "Skipping post content from blocked/muted author {} (tx {})",
                         pk, transaction_id
                     );
-                    self.tombstone(transaction_id).await;
+                    self.drop_denied(transaction, pk).await;
                     return Ok(());
                 }
             }
@@ -3799,7 +3799,7 @@ impl KProtocolProcessor {
             || is_pubkey_blocked(&k_tip.sender_pubkey)
         {
             if FEATURE_KAPOSTS.load(std::sync::atomic::Ordering::Relaxed) {
-                self.tombstone(transaction_id).await;
+                self.drop_denied(transaction, &k_tip.sender_pubkey).await;
             }
             return Ok(BcastOutcome::Done);
         }
@@ -3995,30 +3995,75 @@ impl KProtocolProcessor {
     }
 
     /// Process K block action (block/unblock) in database
-    /// Personal-mode helper: record a denylist entry for `pubkey_bytes` and purge all of that
-    /// author's already-indexed content. Invoked when the operator blocks someone on-chain.
+    /// Personal-mode helper: record a denylist entry for `pubkey_bytes`, and archive, purge and
+    /// tombstone all of that author's already-indexed content, as the panel's denylist add does
+    /// (author_purge.rs), in one transaction. Invoked when the operator blocks someone on-chain;
+    /// their on-chain unblock restores the archive (`operator_unblock_target`). Tried three times:
+    /// a concurrent write to one of the author's rows fails a REPEATABLE READ transaction.
     async fn operator_block_target(&self, pubkey_bytes: &[u8], added_at: i64) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO kachat_kaposts_denylist (pubkey, kind, added_at) VALUES ($1, 'block', $2) \
-             ON CONFLICT (pubkey) DO UPDATE SET kind = 'block'",
-        )
-        .bind(pubkey_bytes)
-        .bind(added_at)
-        .execute(&self.db_pool)
-        .await?;
-        sqlx::query(
-            r#"
-            WITH d1 AS (DELETE FROM k_mentions WHERE sender_pubkey = $1 RETURNING id),
-                 d2 AS (DELETE FROM k_contents WHERE sender_pubkey = $1 RETURNING id),
-                 d3 AS (DELETE FROM k_votes    WHERE sender_pubkey = $1 RETURNING id),
-                 d4 AS (DELETE FROM k_blocks   WHERE sender_pubkey = $1 RETURNING id),
-                 d5 AS (DELETE FROM k_follows  WHERE sender_pubkey = $1 RETURNING id)
-            SELECT 1
-            "#,
-        )
-        .bind(pubkey_bytes)
-        .execute(&self.db_pool)
-        .await?;
+        crate::author_purge::ensure_archive(&self.db_pool).await?;
+        let xonly = xonly_of(pubkey_bytes);
+        let mut tries = 0;
+        loop {
+            let done = async {
+                let mut tx = crate::author_purge::begin_change(&self.db_pool).await?;
+                sqlx::query(
+                    "INSERT INTO kachat_kaposts_denylist (pubkey, kind, added_at) VALUES ($1, 'block', $2) \
+                     ON CONFLICT (pubkey) DO UPDATE SET kind = 'block'",
+                )
+                .bind(pubkey_bytes)
+                .bind(added_at)
+                .execute(&mut *tx)
+                .await?;
+                let counts =
+                    crate::author_purge::archive_and_purge(&mut tx, xonly, crate::bcast_pending::now_ms()).await?;
+                tx.commit().await?;
+                Ok::<_, sqlx::Error>(counts)
+            }
+            .await;
+            match done {
+                Ok((archived, purged)) => {
+                    info!("Operator on-chain block: purged {} rows, {} archived until the unblock", purged, archived);
+                    return Ok(());
+                }
+                Err(e) if tries < 2 => {
+                    tries += 1;
+                    warn!("Operator on-chain block of {}: {}, trying again", hex::encode(pubkey_bytes), e);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Personal-mode helper: the operator's on-chain unblock. Removes the denylist entry and puts
+    /// back what the block archived, tombstones lifted, as the panel's denylist remove does. The
+    /// archive is kept while the author's address is blocked or timed out, or another form of the
+    /// key is listed.
+    async fn operator_unblock_target(&self, pubkey_bytes: &[u8], pubkey_hex: &str) -> Result<()> {
+        crate::author_purge::ensure_archive(&self.db_pool).await?;
+        let mut tx = crate::author_purge::begin_change(&self.db_pool).await?;
+        sqlx::query("DELETE FROM kachat_kaposts_denylist WHERE pubkey = $1")
+            .bind(pubkey_bytes)
+            .execute(&mut *tx)
+            .await?;
+        let restored = if is_pubkey_blocked(pubkey_hex) {
+            None
+        } else {
+            crate::author_purge::restore(&mut tx, xonly_of(pubkey_bytes)).await?
+        };
+        tx.commit().await?;
+        match restored {
+            Some(r) => info!(
+                "Operator on-chain unblock: restored {} archived rows of {}, {} tombstones lifted",
+                r.total(),
+                pubkey_hex,
+                r.untombstoned
+            ),
+            None => info!(
+                "Operator on-chain unblock: archive of {} kept (address blocked or timed out, or another key form listed)",
+                pubkey_hex
+            ),
+        }
         Ok(())
     }
 
@@ -4156,9 +4201,7 @@ impl KProtocolProcessor {
                 // Personal mode: operator's on-chain unblock removes the target from the denylist
                 // (their future content is indexed again; re-indexing backfills what was skipped).
                 if is_kaposts_operator(&k_block.sender_pubkey) {
-                    sqlx::query("DELETE FROM kachat_kaposts_denylist WHERE pubkey = $1")
-                        .bind(&blocked_user_pubkey_bytes)
-                        .execute(&self.db_pool)
+                    self.operator_unblock_target(&blocked_user_pubkey_bytes, &k_block.blocked_user_pubkey)
                         .await?;
                     remove_kaposts_denied(&k_block.blocked_user_pubkey);
                     info!(
@@ -4491,7 +4534,29 @@ impl KProtocolProcessor {
         Ok(r.rows_affected() > 0)
     }
 
-    /// Mark a transaction dropped for its blocked, muted or timed-out sender as removed
+    /// A transaction dropped for its denied sender. A blocked or timed-out address's is
+    /// tombstoned (`tombstone`): the address blocklist and timeouts are for good. A denylisted
+    /// (blocked or muted) author's is not, so removing the author lets the restart catch-up or a
+    /// reindex store it; until then each delivery is dropped again here. Nor is it remembered as
+    /// a reindex's consumed row, which a later reindex would count as done.
+    async fn drop_denied(&self, transaction: &Transaction, pubkey_hex: &str) {
+        if is_pubkey_blocked(pubkey_hex) {
+            self.tombstone(&transaction.transaction_id).await;
+        } else if transaction.recovered {
+            let Ok(tx_id) = hex::decode(&transaction.transaction_id) else {
+                return;
+            };
+            if let Err(e) = sqlx::query("DELETE FROM kachat_recovered_transactions WHERE transaction_id = $1")
+                .bind(tx_id)
+                .execute(&self.db_pool)
+                .await
+            {
+                warn!("Cannot forget recovered {}: {}", transaction.transaction_id, e);
+            }
+        }
+    }
+
+    /// Mark a transaction dropped for its blocked or timed-out sender as removed
     /// (`kachat_removed_txs`), so it stays out once the block or timeout ends: a reindex or the
     /// restart catch-up would store it otherwise. A failure is only logged.
     async fn tombstone(&self, transaction_id: &str) {

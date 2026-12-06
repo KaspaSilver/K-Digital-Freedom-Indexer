@@ -525,6 +525,15 @@ impl BlockProcessor {
         if unlisted > 0 {
             debug!(count = unlisted, "Removed gift coins of addresses no longer registered");
         }
+
+        // Gift pushes whose tx was never accepted.
+        let cutoff_ms = unix_ms().saturating_sub(crate::PENDING_GIFT_EVENT_TTL.as_millis() as u64);
+        for (tx_id, kind, seen_ms) in self.gift_outpoint_partition.held_events()? {
+            if seen_ms < cutoff_ms {
+                self.gift_outpoint_partition.remove_event_wtx(wtx, &tx_id, kind);
+                crate::forget_gift_pending(&tx_id);
+            }
+        }
         Ok(())
     }
 
@@ -623,8 +632,8 @@ impl BlockProcessor {
                         .map(|address| (address, output.value))
                 })
                 .collect();
-            crate::hold_gift_spend(
-                tx_id_bytes,
+            self.hold_gift_event(
+                wtx,
                 GiftPushEvent::Opened(GiftOpenedEvent {
                     tx_id: tx_id_bytes,
                     taken,
@@ -636,12 +645,29 @@ impl BlockProcessor {
         Ok(())
     }
 
+    /// Holds a gift push in the store until its tx is accepted (virtual_chain_processor
+    /// `handle_vcc_addition` sends it). Another block carrying the same tx replaces it.
+    fn hold_gift_event(&self, wtx: &mut WriteTransaction, event: GiftPushEvent) {
+        let tx_id = match &event {
+            GiftPushEvent::Opened(event) => event.tx_id,
+            GiftPushEvent::Request(event) => event.tx_id,
+        };
+        self.gift_outpoint_partition
+            .hold_event_wtx(wtx, &tx_id, event.kind(), unix_ms(), &event.encode());
+        crate::note_gift_pending(tx_id);
+    }
+
     /// Gift Requests (GIFT_REQUEST_PUSH.md): holds a [`GiftRequestEvent`] for a tx asking a
     /// registered request pot for a gift, until the tx is accepted. A request spends one pot coin
     /// straight back to the pot through the covenant's `ask` entry, with a `kchat:1:giftask:`
     /// payload. The input's redeem script hashing to the pot's script proves the coin is the pot's.
     /// No-op while no device registered a pot.
-    fn note_gift_request(&self, tx: &RpcTransaction, tx_id: RpcTransactionId) {
+    fn note_gift_request(
+        &self,
+        wtx: &mut WriteTransaction,
+        tx: &RpcTransaction,
+        tx_id: RpcTransactionId,
+    ) {
         if crate::gift_request_pots_empty()
             || tx.inputs.len() != 1
             || tx.outputs.len() != 1
@@ -665,8 +691,8 @@ impl BlockProcessor {
             return;
         }
         let tx_id_bytes = tx_id.as_bytes();
-        crate::hold_gift_spend(
-            tx_id_bytes,
+        self.hold_gift_event(
+            wtx,
             GiftPushEvent::Request(GiftRequestEvent {
                 tx_id: tx_id_bytes,
                 pot,
@@ -798,7 +824,7 @@ impl BlockProcessor {
         // chain could yield a rare false "received" push.
         self.emit_funds_received(wtx, tx, tx_id, block_header)?;
         self.note_gift_coins(wtx, tx, tx_id)?;
-        self.note_gift_request(tx, tx_id);
+        self.note_gift_request(wtx, tx, tx_id);
 
         // todo handle the case when tx has many operations
         let Some(op) = parse_sealed_operation(&tx.payload).inspect(|op| {
@@ -2038,6 +2064,21 @@ mod reindex_tests {
         assert!(!acceptance_has_entries(&h, [0x72; 32]));
     }
 
+    /// The gift pushes held in the store for `tx_id`, taken.
+    fn take_held(h: &Harness, tx_id: &[u8; 32]) -> Vec<GiftPushEvent> {
+        let mut wtx = h.ks.write_tx().unwrap();
+        let events = h
+            .processor
+            .gift_outpoint_partition
+            .take_events_wtx(&mut wtx, tx_id, &[0, 1])
+            .unwrap();
+        wtx.commit().unwrap().unwrap();
+        events
+            .into_iter()
+            .filter_map(|(kind, bytes)| GiftPushEvent::decode(kind, &bytes))
+            .collect()
+    }
+
     #[test]
     fn a_gift_spend_is_held_with_what_it_took_from_the_link() {
         let mut h = Harness::new();
@@ -2070,8 +2111,8 @@ mod reindex_tests {
         let other = tx(0x84, (0x81, 1), &[(0x95, 4)], b"");
         h.index(&block(2, vec![open, other]));
 
-        assert!(crate::take_gift_spend(&[0x84; 32]).is_empty());
-        let held = crate::take_gift_spend(&[0x83; 32]);
+        assert!(take_held(&h, &[0x84; 32]).is_empty());
+        let held = take_held(&h, &[0x83; 32]);
         let [GiftPushEvent::Opened(held)] = held.as_slice() else {
             panic!("held until accepted");
         };
@@ -2109,14 +2150,14 @@ mod reindex_tests {
         let no_note = spend(0xb4, &ask, &covenant, b"kchat:1:other");
         h.index(&block(1, vec![request, owner, forged, no_note]));
 
-        let held = crate::take_gift_spend(&[0xb1; 32]);
+        let held = take_held(&h, &[0xb1; 32]);
         let [GiftPushEvent::Request(held)] = held.as_slice() else {
             panic!("held until accepted");
         };
         assert_eq!(held.pot, pot);
         assert_eq!(held.payload, b"kchat:1:giftask:sealed");
         for id in [0xb2, 0xb3, 0xb4] {
-            assert!(crate::take_gift_spend(&[id; 32]).is_empty(), "{id:x} is no request");
+            assert!(take_held(&h, &[id; 32]).is_empty(), "{id:x} is no request");
         }
         crate::set_gift_request_pots(std::collections::HashSet::new());
     }
