@@ -100,8 +100,10 @@ pub fn clean_entry(raw: &str) -> Option<String> {
 }
 
 /// The text a person reads in a public-chat message. Replies and edits are JSON envelopes whose
-/// text is in `text` (and `replyToPreview`, the quoted message); reactions and media carry no
-/// text to check. Anything else is the text itself.
+/// text is in `text` (and `replyToPreview`, the quoted message); reactions carry no text to
+/// check. A media file's `content` (a `data:<type>/<subtype>;base64,` URL) is left out; any other
+/// value is read, so text that merely starts with `data:` is still checked. Anything else is the
+/// text itself.
 pub fn room_texts(content: &str) -> Vec<String> {
     let trimmed = content.trim();
     let Ok(serde_json::Value::Object(v)) = serde_json::from_str::<serde_json::Value>(trimmed) else {
@@ -109,10 +111,31 @@ pub fn room_texts(content: &str) -> Vec<String> {
     };
     ["text", "content", "replyToPreview", "caption", "fileName"]
         .iter()
-        .filter_map(|key| v.get(*key).and_then(|s| s.as_str()))
-        .filter(|s| !s.starts_with("data:"))
-        .map(str::to_string)
+        .filter_map(|key| v.get(*key).and_then(|s| s.as_str()).map(|s| (*key, s)))
+        .filter(|(key, s)| !(*key == "content" && is_media_data_url(s)))
+        .map(|(_, s)| s.to_string())
         .collect()
+}
+
+/// A media data URL: `data:`, a MIME type (`image/…`, `audio/…`, `video/…`, `application/…`),
+/// optional parameters, `;base64,` and nothing but base64 after it.
+fn is_media_data_url(value: &str) -> bool {
+    let Some(rest) = value.get(..5).filter(|head| head.eq_ignore_ascii_case("data:")).map(|_| &value[5..]) else {
+        return false;
+    };
+    let Some((header, data)) = rest.split_once(',') else {
+        return false;
+    };
+    let mut params = header.split(';');
+    let mime = params.next().unwrap_or_default().to_ascii_lowercase();
+    let Some((kind, subtype)) = mime.split_once('/') else {
+        return false;
+    };
+    let token = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
+    matches!(kind, "image" | "audio" | "video" | "application")
+        && token(subtype)
+        && params.last().is_some_and(|p| p.eq_ignore_ascii_case("base64"))
+        && data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n'))
 }
 
 /// The normalized words of `text`, skipping ids, addresses and encoded data.
@@ -243,6 +266,28 @@ mod tests {
         assert!(room_texts(photo).is_empty());
         assert!(room_texts(r#"{"emoji":"👍","type":"reaction","targetTxId":"ab","action":"add"}"#).is_empty());
         assert_eq!(room_texts("plain {not json"), vec!["plain {not json".to_string()]);
+    }
+
+    #[test]
+    fn text_starting_with_data_is_still_read() {
+        let f = WordFilter::new(["fuck*"]);
+        for rude in [
+            r#"{"type":"reply","text":"data: fuck off","replyToId":"00"}"#,
+            r#"{"type":"reply","text":"data:image/png;base64,AAAA","replyToPreview":"data:fuck","replyToId":"00"}"#,
+            r#"{"type":"file","mimeType":"audio/webm","content":"data:audio/webm;base64,AAAA fuck you"}"#,
+            r#"{"type":"file","mimeType":"audio/webm","content":"data:fuck/off;base64,AAAA"}"#,
+            r#"{"type":"file","content":"data:text/plain,fuck"}"#,
+            r#"{"type":"file","content":"data:, fuck"}"#,
+        ] {
+            assert_eq!(f.first_match(&room_texts(rude)), Some("fuck*"), "{rude}");
+        }
+        // Real media is still left out, even when its base64 spells a word.
+        for media in [
+            r#"{"type":"file","mimeType":"audio/webm","content":"data:audio/webm;codecs=opus;base64,fuckAAAA+/=="}"#,
+            r#"{"type":"file","mimeType":"video/mp4","content":"DATA:video/mp4;base64,fuck\r\nAAAA"}"#,
+        ] {
+            assert!(!f.blocks(&room_texts(media)), "{media}");
+        }
     }
 
     #[test]

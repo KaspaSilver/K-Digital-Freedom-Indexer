@@ -159,7 +159,9 @@ pub async fn post_blocklist_add(
         return Err(ApiError::server(&format!("could not write {}: {e}", state.blocklist_file)));
     }
 
-    let mut purged = purge_postgres(&state.pool, &address, xonly_key(&addr)).await.map_err(ApiError::db)?;
+    // None only if the address was removed again in this instant: nothing to purge then.
+    let mut purged =
+        purge_postgres(&state.pool, &address, xonly_key(&addr)).await.map_err(ApiError::db)?.unwrap_or_default();
     let warning = match purge_chats(&state, &address).await {
         Ok((chats, groups)) => {
             purged.chats = chats;
@@ -181,14 +183,16 @@ pub async fn post_blocklist_add(
     info!("kachat-admin blocked {address} and purged {total} stored rows");
 
     // The processes reread the list about every 15 s: what they stored in between goes in a
-    // second pass, as for timeouts.
+    // second pass, as for timeouts. Not if the address was removed in the meantime: an unblock
+    // means what it posts since is kept.
     let pool = state.pool.clone();
     let late = address.clone();
     let xonly = xonly_key(&addr);
     tokio::spawn(async move {
         tokio::time::sleep(SECOND_PASS).await;
         match purge_postgres(&pool, &late, xonly).await {
-            Ok(more) if more.total() > 0 => {
+            Ok(None) => info!("kachat-admin block of {late}: removed before the second pass, skipped"),
+            Ok(Some(more)) if more.total() > 0 => {
                 info!("kachat-admin block of {late}: second pass purged {} rows", more.total());
                 if let Err(e) = sqlx::query("UPDATE kachat_address_blocklist SET purged = purged + $2 WHERE address = $1")
                     .bind(&late)
@@ -232,48 +236,102 @@ const AUTHOR_TABLES: [(&str, &str, Option<&str>); 11] = [
 /// What an author purge deletes, as CTEs of one statement. `$1` is the author's x-only key; its
 /// three forms (`02x`, `03x`, bare `x`) are one author to the processor, so all are matched.
 pub struct AuthorPurge {
-    /// `contents` (the posts), their `polls` and `translations`, and `d0`… for AUTHOR_TABLES.
+    /// `contents` (the posts), their `polls` and `translations`, others' votes and poll votes on
+    /// them (`on_posts0`, `on_posts1`) with those votes' notifications (`vote_mentions`), and
+    /// `d0`… for AUTHOR_TABLES.
     pub ctes: Vec<String>,
-    /// The CTE behind each table's count: `contents`, `polls`, `translations`, `d0`….
+    /// The CTE behind each table's count: every CTE above.
     pub counted: Vec<String>,
     /// Queries of the transaction ids removed, to tombstone (`kachat_removed_txs`).
     pub tx_ids: Vec<String>,
 }
 
-pub fn author_purge() -> AuthorPurge {
+/// One CTE of the author purge: `name AS (DELETE FROM table WHERE filter RETURNING returning)`,
+/// or, for a preview, the same rows selected.
+struct AuthorCte {
+    name: String,
+    table: &'static str,
+    filter: String,
+    returning: String,
+}
+
+impl AuthorCte {
+    fn sql(&self, delete: bool) -> String {
+        let AuthorCte { name, table, filter, returning } = self;
+        if delete {
+            format!("{name} AS (DELETE FROM {table} WHERE {filter} RETURNING {returning})")
+        } else {
+            format!("{name} AS (SELECT {returning} FROM {table} WHERE {filter})")
+        }
+    }
+}
+
+/// The author purge's CTEs, in order, and the queries of the transaction ids it removes. The
+/// row sets are disjoint (a row deleted by two CTEs is deleted by one, unpredictably, and would be
+/// counted twice by a preview).
+fn author_ctes() -> (Vec<AuthorCte>, Vec<String>) {
     // `kx(col)`: the key in any of its three valid forms, as an `IN` list so each table's sender
     // index can be used.
     let kx = |col: &str| format!("{col} IN ('\\x02'::bytea || $1, '\\x03'::bytea || $1, $1)");
+    let cte = |name: &str, table: &'static str, filter: String, returning: &str| AuthorCte {
+        name: name.to_string(),
+        table,
+        filter,
+        returning: returning.to_string(),
+    };
     let mut ctes = vec![
-        format!("contents AS (DELETE FROM k_contents WHERE {} RETURNING transaction_id)", kx("sender_pubkey")),
+        cte("contents", "k_contents", kx("sender_pubkey"), "transaction_id"),
         // The posts' polls and cached translations are keyed by the posts' transaction ids, so
         // they go with them.
-        "polls AS (DELETE FROM k_polls WHERE post_id IN (SELECT transaction_id FROM contents) RETURNING 1)".to_string(),
-        "translations AS (DELETE FROM post_translations WHERE post_id IN (SELECT transaction_id FROM contents) RETURNING 1)"
-            .to_string(),
+        cte("polls", "k_polls", "post_id IN (SELECT transaction_id FROM contents)".to_string(), "1"),
+        cte("translations", "post_translations", "post_id IN (SELECT transaction_id FROM contents)".to_string(), "1"),
     ];
-    // Others' votes on the posts go with them, uncounted, as in timeouts::POST_DEPENDENTS. The
-    // author's own are d-tables below (a row deleted by two CTEs is deleted by one, unpredictably).
+    // Others' votes on the posts go with them, as in timeouts::POST_DEPENDENTS. The author's own
+    // are d-tables below.
     for (i, (table, col, author)) in [("k_votes", "post_id", "sender_pubkey"), ("k_poll_votes", "poll_id", "voter_pubkey")]
-        .iter()
+        .into_iter()
         .enumerate()
     {
-        ctes.push(format!(
-            "on_posts{i} AS (DELETE FROM {table} WHERE {col} IN (SELECT transaction_id FROM contents) AND NOT ({}))",
-            kx(author)
+        ctes.push(cte(
+            &format!("on_posts{i}"),
+            table,
+            format!("{col} IN (SELECT transaction_id FROM contents) AND NOT ({})", kx(author)),
+            "transaction_id",
         ));
     }
-    let mut counted = vec!["contents".to_string(), "polls".to_string(), "translations".to_string()];
+    // The notifications those votes gave the author (`content_id` is the vote). Their sender is
+    // the voter, never the author, so `d0` doesn't take them.
+    ctes.push(cte(
+        "vote_mentions",
+        "k_mentions",
+        "content_type = 'vote' AND content_id IN (SELECT transaction_id FROM on_posts0)".to_string(),
+        "1",
+    ));
     let mut tx_ids = vec!["SELECT transaction_id FROM contents".to_string()];
     for (i, (table, col, tx_col)) in AUTHOR_TABLES.iter().enumerate() {
         let returning = tx_col.map_or("1 AS id".to_string(), |c| format!("{c} AS id"));
-        ctes.push(format!("d{i} AS (DELETE FROM {table} WHERE {} RETURNING {returning})", kx(col)));
-        counted.push(format!("d{i}"));
+        ctes.push(cte(&format!("d{i}"), table, kx(col), &returning));
         if tx_col.is_some() {
             tx_ids.push(format!("SELECT id FROM d{i}"));
         }
     }
-    AuthorPurge { ctes, counted, tx_ids }
+    (ctes, tx_ids)
+}
+
+pub fn author_purge() -> AuthorPurge {
+    let (ctes, tx_ids) = author_ctes();
+    AuthorPurge {
+        counted: ctes.iter().map(|c| c.name.clone()).collect(),
+        ctes: ctes.iter().map(|c| c.sql(true)).collect(),
+        tx_ids,
+    }
+}
+
+/// `SELECT` of each CTE's count under its name and their `total`.
+fn author_counts(counted: &[String]) -> String {
+    let counts: Vec<String> = counted.iter().map(|cte| format!("(SELECT COUNT(*) FROM {cte}) AS {cte}")).collect();
+    let total: Vec<String> = counted.iter().map(|cte| format!("(SELECT COUNT(*) FROM {cte})")).collect();
+    format!("SELECT {}, {} AS total", counts.join(", "), total.join(" + "))
 }
 
 /// One statement purging everything key `$1` (x-only) sent on posts, tombstoned with removed_at
@@ -282,18 +340,24 @@ pub fn author_purge() -> AuthorPurge {
 /// broadcasts.
 pub fn author_purge_sql() -> String {
     let author = author_purge();
-    let counts: Vec<String> = author.counted.iter().map(|cte| format!("(SELECT COUNT(*) FROM {cte}) AS {cte}")).collect();
-    let total: Vec<String> = author.counted.iter().map(|cte| format!("(SELECT COUNT(*) FROM {cte})")).collect();
     format!(
         "WITH {}, \
          tombstones AS (INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
              SELECT id, $2 FROM ({}) removed(id) ON CONFLICT (transaction_id) DO NOTHING) \
-         SELECT {}, {} AS total",
+         {}",
         author.ctes.join(", "),
         author.tx_ids.join(" UNION "),
-        counts.join(", "),
-        total.join(" + "),
+        author_counts(&author.counted),
     )
+}
+
+/// What `author_purge_sql` would remove, counted the same way under the same names, without
+/// deleting or locking anything: a plain read for the remove-author preview. Only `$1`.
+pub fn author_preview_sql() -> String {
+    let (ctes, _) = author_ctes();
+    let counted: Vec<String> = ctes.iter().map(|c| c.name.clone()).collect();
+    let ctes: Vec<String> = ctes.iter().map(|c| c.sql(false)).collect();
+    format!("WITH {} {}", ctes.join(", "), author_counts(&counted))
 }
 
 /// The purge statement: $1 = x-only key, $2 = address, $3 = the game channels, $4 = now (ms).
@@ -322,24 +386,39 @@ fn purge_sql() -> String {
 
 /// Everything in Postgres sent from the address, in one statement (all or nothing): KaPosts by
 /// its key (with its posts' polls and translations), room messages and game stamps by address,
-/// its profile.
-async fn purge_postgres(pool: &PgPool, address: &str, xonly: Option<Vec<u8>>) -> Result<Purged, sqlx::Error> {
+/// its profile. Only while the address is still listed: None, and nothing purged, once it has
+/// been removed (the second pass runs 20 s after the add). The entry is held (`FOR SHARE`) until
+/// the purge commits, so a removal waits for it rather than racing it.
+async fn purge_postgres(pool: &PgPool, address: &str, xonly: Option<Vec<u8>>) -> Result<Option<Purged>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let listed = sqlx::query_scalar::<_, i32>(STILL_LISTED_SQL)
+        .bind(address)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+    if !listed {
+        return Ok(None);
+    }
     // An address with no x-only key (a script address) has no KaPosts: match nothing.
     let row = sqlx::query(&purge_sql())
         .bind(xonly.unwrap_or_default())
         .bind(address)
         .bind(GAME_CHANNELS.iter().map(|c| c.to_string()).collect::<Vec<_>>())
         .bind(now_ms())
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
-    Ok(Purged {
+    tx.commit().await?;
+    Ok(Some(Purged {
         kaposts: row.get::<i64, _>("kaposts"),
         public_chats: row.get::<i64, _>("public_chats"),
         games: row.get::<i64, _>("games"),
         profiles: row.get::<i64, _>("profiles"),
         ..Purged::default()
-    })
+    }))
 }
+
+/// Locks the address's blocklist entry for the purge's transaction; no row once it is removed.
+const STILL_LISTED_SQL: &str = "SELECT 1 FROM kachat_address_blocklist WHERE address = $1 FOR SHARE";
 
 #[derive(Deserialize)]
 struct ChatPurgeCounts {
@@ -435,5 +514,40 @@ mod tests {
         assert!(!sql.contains("SELECT id FROM d0 ") && !sql.contains("SELECT id FROM d0)"), "mentions have no tx");
         assert!(!sql.contains("d11 AS"));
         assert_eq!(sql.matches("DELETE FROM k_contents").count(), 1);
+    }
+
+    #[test]
+    fn others_votes_on_the_posts_and_their_notifications_are_purged_and_counted() {
+        let sql = author_purge_sql();
+        assert!(sql.contains("on_posts0 AS (DELETE FROM k_votes WHERE post_id IN (SELECT transaction_id FROM contents) AND NOT ("));
+        assert!(sql.contains("on_posts1 AS (DELETE FROM k_poll_votes WHERE poll_id IN (SELECT transaction_id FROM contents)"));
+        assert!(sql.contains(
+            "vote_mentions AS (DELETE FROM k_mentions WHERE content_type = 'vote' AND content_id IN (SELECT transaction_id FROM on_posts0)"
+        ));
+        let total = &sql[sql.rfind(", (SELECT COUNT(*) FROM contents) +").unwrap()..];
+        for cte in ["contents", "on_posts0", "on_posts1", "vote_mentions", "d0", "d10"] {
+            assert!(total.contains(&format!("(SELECT COUNT(*) FROM {cte})")), "{cte} is in the total");
+        }
+        // Others' votes go with the post, not tombstoned.
+        assert!(!sql.contains("FROM on_posts0 UNION") && !sql.contains("SELECT id FROM on_posts"));
+    }
+
+    #[test]
+    fn the_preview_counts_the_same_rows_without_writing() {
+        let preview = author_preview_sql();
+        let purge = author_purge_sql();
+        assert!(!preview.contains("DELETE") && !preview.contains("INSERT") && !preview.contains("UPDATE"));
+        assert!(!preview.contains("$2"), "only the key is bound");
+        assert!(preview.starts_with("WITH contents AS (SELECT transaction_id FROM k_contents WHERE "));
+        assert!(preview.contains("on_posts0 AS (SELECT transaction_id FROM k_votes WHERE post_id IN (SELECT transaction_id FROM contents)"));
+        assert!(preview.contains("d1 AS (SELECT transaction_id AS id FROM k_votes WHERE sender_pubkey IN ("));
+        // The same counts under the same names, total included.
+        let counts = |sql: &str| sql[sql.rfind(" SELECT (SELECT COUNT(*) FROM contents) AS contents").unwrap()..].to_string();
+        assert_eq!(counts(&preview), counts(&purge));
+        // Every delete has its select twin with the same filter.
+        let (ctes, _) = author_ctes();
+        for c in &ctes {
+            assert!(purge.contains(&c.sql(true)) && preview.contains(&c.sql(false)), "{}", c.name);
+        }
     }
 }

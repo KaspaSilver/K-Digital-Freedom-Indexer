@@ -35,18 +35,21 @@ POST /api/blocklist/remove { "address": "kaspa:q…" }
   - a reindex or a restart's catch-up skips tombstoned transactions, so neither brings them
     back after the unblock.
 - KaPosts purged by key match all three forms of the key (`02x`, `03x`, bare `x`). Others'
-  votes on the purged posts go with them.
+  votes on the purged posts go with them, with the vote notifications they gave the author.
 - A second pass runs 20 seconds after an add, for what the processes stored before they reread
-  the list (as for timeouts).
+  the list (as for timeouts). It is skipped if the address was removed in between.
 
 ## What is blocked, and where
 
 | Kind | Stored by | Matched on | Blocked at |
 |---|---|---|---|
-| KaPosts: posts, replies, quotes, votes, follows, blocks, tips, polls, edits, deletes, broadcasts | transaction processor | the author's x-only key, taken from the address | the same gate as the KaPosts denylist |
+| Posts: posts, replies, quotes, votes, follows, blocks, tips, polls, poll votes, edits, broadcasts | transaction processor | the author's x-only key, taken from the address | the same gate as the KaPosts denylist |
 | Public chats, chess (`#chess-arena`, `#chess-bots`), arcade (`#kplay-arcade`) | transaction processor | the verified sender address | before the `kachat_broadcasts` insert, so there is no push either |
 | Profiles | profiles follower | the address the profile is stamped to | before the `profile_saves` and `names_profiles` writes |
 | Direct chats (comm/dm), handshakes, payments, self-stash, group messages and controls | chat indexer | the sender address | see below |
+
+What a blocked address takes back still goes through: deletes, unquotes, unvotes, unfollows,
+unblocks, and room message deletes. These are never tombstoned, so a reindex applies them too.
 
 How the chat indexer blocks:
 - At the store gate, when the sender is known. A group message is matched by the sender key it
@@ -67,3 +70,13 @@ The `.kachat` names live in the separate names stack and are not covered.
   That call blocks the address at once and returns `{"chats": n, "groups": n}`.
 - Messages sent *to* a blocked address are not affected.
 - The existing `/api/kaposts/denylist` (keyed by pubkey) is unchanged.
+
+## The posts denylist: a mute is permanent too
+
+`POST /api/kaposts/denylist/add {"pubkey", "kind": "block" | "mute"}` purges everything the author
+posted, with the same statement as the blocklist and remove-author, and tombstones each
+transaction. `kind` is only a label: a **mute purges for good, like a block**. Removing the
+author (`/api/kaposts/denylist/remove`) only lets new posts in; nothing purged comes back, and a
+reindex skips the tombstoned transactions. The tombstones are not tied to the denylist entry (the
+processor adds more while the author is listed), so removal can't tell which to clear. Both
+answers carry a `note` saying so, and the add answers `"permanent": true`.

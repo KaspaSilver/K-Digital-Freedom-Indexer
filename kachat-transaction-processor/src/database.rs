@@ -290,9 +290,7 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query("ALTER TABLE kachat_recovered_transactions ADD COLUMN IF NOT EXISTS consumed_at BIGINT")
-            .execute(&self.pool)
-            .await?;
+        add_column_if_missing(&self.pool, "kachat_recovered_transactions", "consumed_at", "BIGINT").await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS kachat_delete_tombstones (
@@ -451,9 +449,7 @@ impl KDbClient {
         .await?;
         // A reaction's or edit's target (ROOM_MESSAGE_DELETES.md), so a delete finds what hangs
         // off its message by index: it scanned the whole room, and rooms are kept for good.
-        sqlx::query("ALTER TABLE kachat_broadcasts ADD COLUMN IF NOT EXISTS target_tx BYTEA")
-            .execute(&self.pool)
-            .await?;
+        add_column_if_missing(&self.pool, "kachat_broadcasts", "target_tx", "BYTEA").await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_bcast_target ON kachat_broadcasts(target_tx) WHERE target_tx IS NOT NULL",
         )
@@ -547,9 +543,7 @@ impl KDbClient {
         .await?;
         // The hash of the text a translation was made from, so an edited post is translated
         // again (KAPOSTS_AUDIT_SERVER_SIDE.md §4). Rows from before it are NULL.
-        sqlx::query("ALTER TABLE post_translations ADD COLUMN IF NOT EXISTS source_hash BYTEA")
-            .execute(&self.pool)
-            .await?;
+        add_column_if_missing(&self.pool, "post_translations", "source_hash", "BYTEA").await?;
         Ok(())
     }
 
@@ -561,9 +555,7 @@ impl KDbClient {
     /// keeps an audit row per accepted edit and dedupes re-processing via a UNIQUE signature.
     /// Index name is intentionally NOT `idx_k_%` so the schema verifier's K-index count is unaffected.
     async fn create_edits_schema(&self) -> Result<()> {
-        sqlx::query("ALTER TABLE k_contents ADD COLUMN IF NOT EXISTS edited_at BIGINT")
-            .execute(&self.pool)
-            .await?;
+        add_column_if_missing(&self.pool, "k_contents", "edited_at", "BIGINT").await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS k_edits (
@@ -621,16 +613,8 @@ impl KDbClient {
     /// K-index count is unaffected.
     async fn create_polls_schema(&self) -> Result<()> {
         // A poll is stored in k_contents with content_type 'poll', but the table's CHECK constraint
-        // predates polls and rejects it. Widen it (drop + re-add so it is idempotent on restart).
-        sqlx::query("ALTER TABLE k_contents DROP CONSTRAINT IF EXISTS k_contents_content_type_check")
-            .execute(&self.pool)
-            .await?;
-        sqlx::query(
-            "ALTER TABLE k_contents ADD CONSTRAINT k_contents_content_type_check \
-             CHECK (content_type IN ('post', 'reply', 'repost', 'quote', 'poll'))",
-        )
-        .execute(&self.pool)
-        .await?;
+        // predates polls and rejects it. Widen it, only when it doesn't take polls yet.
+        widen_content_type_check(&self.pool).await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS k_polls (
@@ -898,9 +882,9 @@ impl KDbClient {
     /// partial indexes keep the webserver's NULL fallback (rows not filled yet) cheap.
     /// Index names must not match the verifier's `idx_k_%` pattern.
     async fn create_search_text_columns(&self) -> Result<()> {
+        add_column_if_missing(&self.pool, "k_contents", "message_text", "TEXT").await?;
+        add_column_if_missing(&self.pool, "k_broadcasts", "nickname_text", "TEXT").await?;
         for ddl in [
-            "ALTER TABLE k_contents ADD COLUMN IF NOT EXISTS message_text TEXT",
-            "ALTER TABLE k_broadcasts ADD COLUMN IF NOT EXISTS nickname_text TEXT",
             "CREATE INDEX IF NOT EXISTS kcontents_message_text_null ON k_contents (id) WHERE message_text IS NULL",
             "CREATE INDEX IF NOT EXISTS kbroadcasts_nickname_text_null ON k_broadcasts (id) WHERE nickname_text IS NULL",
         ] {
@@ -1140,6 +1124,76 @@ async fn get_schema_version(pool: &DbPool) -> Result<Option<i32>> {
     }
 }
 
+/// `ALTER TABLE {table} ADD COLUMN {column} {sql_type}`, only when the column is missing.
+/// `ALTER TABLE` takes an ACCESS EXCLUSIVE lock before `IF NOT EXISTS` finds the column, so on
+/// every start it waited behind any long read of the table and blocked every read and write
+/// queued behind it. `table`, `column` and `sql_type` are constants.
+async fn add_column_if_missing(pool: &DbPool, table: &str, column: &str, sql_type: &str) -> Result<()> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2)",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(pool)
+    .await?;
+    if !exists {
+        sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {sql_type}"))
+            .execute(pool)
+            .await?;
+        info!("Added column {table}.{column}");
+    }
+    Ok(())
+}
+
+/// The content types `k_contents_content_type_check` must allow.
+const CONTENT_TYPES: [&str; 5] = ["post", "reply", "repost", "quote", "poll"];
+
+/// Whether a `k_contents_content_type_check` definition (`pg_get_constraintdef`) allows every
+/// content type the processor writes.
+fn content_type_check_is_current(definition: &str) -> bool {
+    CONTENT_TYPES.iter().all(|kind| definition.contains(&format!("'{kind}'")))
+}
+
+/// Widen `k_contents_content_type_check` to take polls, only when it doesn't yet (it was
+/// dropped and added again on every start, each under an ACCESS EXCLUSIVE lock, the add
+/// scanning the whole table). When it must change, the drop and the new constraint are one
+/// transaction and the constraint is added `NOT VALID` (no scan under that lock), then
+/// validated, which only takes a lock that lets reads and writes go on.
+async fn widen_content_type_check(pool: &DbPool) -> Result<()> {
+    let current: Option<(String, bool)> = sqlx::query_as(
+        "SELECT pg_get_constraintdef(oid), convalidated FROM pg_constraint \
+         WHERE conrelid = 'k_contents'::regclass AND conname = 'k_contents_content_type_check'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let validated = match &current {
+        Some((definition, validated)) if content_type_check_is_current(definition) => *validated,
+        _ => {
+            let list = CONTENT_TYPES.iter().map(|kind| format!("'{kind}'")).collect::<Vec<_>>().join(", ");
+            let mut tx = pool.begin().await?;
+            sqlx::query("ALTER TABLE k_contents DROP CONSTRAINT IF EXISTS k_contents_content_type_check")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(&format!(
+                "ALTER TABLE k_contents ADD CONSTRAINT k_contents_content_type_check \
+                 CHECK (content_type IN ({list})) NOT VALID"
+            ))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            info!("k_contents content type check widened to {list}");
+            false
+        }
+    };
+    if !validated {
+        sqlx::query("ALTER TABLE k_contents VALIDATE CONSTRAINT k_contents_content_type_check")
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn execute_ddl(ddl: &str, pool: &DbPool) -> Result<()> {
     // Split DDL into individual statements and execute each one
     // This matches the Simply Kaspa Indexer implementation pattern
@@ -1329,4 +1383,77 @@ async fn verify_schema_setup(pool: &DbPool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod ddl_tests {
+    use super::*;
+
+    #[test]
+    fn the_content_type_check_is_rewritten_only_without_polls() {
+        let with_polls = "CHECK (((content_type)::text = ANY ((ARRAY['post'::character varying, 'reply'::character varying, \
+                          'repost'::character varying, 'quote'::character varying, 'poll'::character varying])::text[])))";
+        assert!(content_type_check_is_current(with_polls));
+        assert!(!content_type_check_is_current(&with_polls.replace(", 'poll'::character varying", "")));
+        assert!(!content_type_check_is_current(""));
+    }
+}
+
+/// The start-up DDL against a real Postgres: `KACHAT_TEST_DB=postgres://… cargo test
+/// startup_ddl -- --ignored`. Uses its own table in a fresh schema.
+#[cfg(test)]
+mod startup_ddl_tests {
+    use super::*;
+    use sqlx::ConnectOptions;
+    use std::str::FromStr;
+
+    #[tokio::test]
+    #[ignore]
+    async fn startup_ddl_takes_no_lock_when_nothing_changes() {
+        let url = std::env::var("KACHAT_TEST_DB").expect("KACHAT_TEST_DB");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO startup_ddl_test").execute(&mut *conn).await?;
+                    sqlx::query("SET lock_timeout = '500ms'").execute(conn).await.map(|_| ())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        for sql in [
+            "DROP SCHEMA IF EXISTS startup_ddl_test CASCADE",
+            "CREATE SCHEMA startup_ddl_test",
+            "CREATE TABLE k_contents (id BIGSERIAL PRIMARY KEY, \
+             content_type VARCHAR(10) NOT NULL CHECK (content_type IN ('post', 'reply', 'repost', 'quote')))",
+            "INSERT INTO k_contents (content_type) VALUES ('post'), ('quote')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        // The old check refuses a poll; the widened one takes it and is validated.
+        assert!(sqlx::query("INSERT INTO k_contents (content_type) VALUES ('poll')").execute(&pool).await.is_err());
+        widen_content_type_check(&pool).await.unwrap();
+        sqlx::query("INSERT INTO k_contents (content_type) VALUES ('poll')").execute(&pool).await.unwrap();
+        assert!(sqlx::query("INSERT INTO k_contents (content_type) VALUES ('nope')").execute(&pool).await.is_err());
+        let validated: bool = sqlx::query_scalar(
+            "SELECT convalidated FROM pg_constraint WHERE conname = 'k_contents_content_type_check' \
+             AND conrelid = 'k_contents'::regclass",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(validated);
+        add_column_if_missing(&pool, "k_contents", "edited_at", "BIGINT").await.unwrap();
+
+        // A long read holds the table: a start that changes nothing doesn't wait for it...
+        let mut reader = sqlx::postgres::PgConnectOptions::from_str(&url).unwrap().connect().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+        sqlx::query("LOCK TABLE startup_ddl_test.k_contents IN ACCESS SHARE MODE").execute(&mut reader).await.unwrap();
+        widen_content_type_check(&pool).await.unwrap();
+        add_column_if_missing(&pool, "k_contents", "edited_at", "BIGINT").await.unwrap();
+        // ...while an ALTER TABLE, even one with nothing to do, waits for it (here: times out).
+        assert!(sqlx::query("ALTER TABLE k_contents ADD COLUMN IF NOT EXISTS edited_at BIGINT").execute(&pool).await.is_err());
+        sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+    }
 }

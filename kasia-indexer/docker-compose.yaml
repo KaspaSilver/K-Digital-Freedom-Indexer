@@ -12,8 +12,9 @@ services:
       KASIA_INDEXER_DB_ROOT: /app/data
       NETWORK_TYPE: ${NETWORK_TYPE}
       RUST_BACKTRACE: 1
+    # Loopback only: put a reverse proxy (nginx/push-security.conf) in front for the public.
     ports:
-      - 8080:8080
+      - 127.0.0.1:8080:8080
     volumes:
       - indexer-data:/app/data
 

@@ -1171,8 +1171,8 @@ impl DatabaseInterface for PostgresDbManager {
         if let Some(_) = searched_user_nickname.as_ref() {
             bind_count += 1;
             query.push_str(&format!(
-                " AND (b.nickname_text ILIKE ${0} \
-                 OR (b.nickname_text IS NULL AND kachat_b64_utf8(b.base64_encoded_nickname) ILIKE ${0}))",
+                " AND (b.nickname_text ILIKE ${0} ESCAPE '\\' \
+                 OR (b.nickname_text IS NULL AND kachat_b64_utf8(b.base64_encoded_nickname) ILIKE ${0} ESCAPE '\\'))",
                 bind_count
             ));
         }
@@ -1218,9 +1218,9 @@ impl DatabaseInterface for PostgresDbManager {
             query_builder = query_builder.bind(hex_pattern);
         }
 
-        // Bind nickname search pattern if provided
+        // Bind nickname search pattern if provided ("50%" or "a_b" match literally)
         if let Some(ref nickname) = searched_user_nickname {
-            let search_pattern = format!("%{}%", nickname);
+            let search_pattern = format!("%{}%", Self::escape_like_pattern(nickname));
             query_builder = query_builder.bind(search_pattern);
         }
 
@@ -2809,11 +2809,52 @@ impl DatabaseInterface for PostgresDbManager {
         channel: &str,
         limit: u32,
         before: Option<i64>,
+        before_tx_id: Option<&str>,
     ) -> DatabaseResult<(Vec<BroadcastMessage>, bool)> {
         let lim = limit as i64;
         let fetch = lim + 1;
         let base = "SELECT id, encode(transaction_id, 'hex') AS tx, channel, sender_address, \
                     content, block_time FROM kachat_broadcasts WHERE channel = $1";
+        let to_message = |row: &sqlx::postgres::PgRow| BroadcastMessage {
+            tx_id: row.get("tx"),
+            channel: row.get("channel"),
+            sender_address: row.get("sender_address"),
+            content: row.get("content"),
+            block_time: row.get("block_time"),
+        };
+
+        // `before` + `beforeTxId` (the page's last message): a (block_time, id) cursor, so a page
+        // may end inside a block time and the next one carries on after that exact message. An
+        // unknown txId (deleted since) falls back to `before` alone.
+        let cursor_id = match (before, before_tx_id.and_then(|t| hex::decode(t.trim()).ok())) {
+            (Some(b), Some(tx)) => sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM kachat_broadcasts WHERE channel = $1 AND transaction_id = $2 AND block_time = $3",
+            )
+            .bind(channel)
+            .bind(tx)
+            .bind(b)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| DatabaseError::QueryError(format!("Failed to fetch broadcasts: {}", e)))?,
+            _ => None,
+        };
+        if let (Some(b), Some(id)) = (before, cursor_id) {
+            let rows = sqlx::query(&format!(
+                "{base} AND (block_time < $2 OR (block_time = $2 AND id < $3)) \
+                 ORDER BY block_time DESC, id DESC LIMIT $4"
+            ))
+            .bind(channel)
+            .bind(b)
+            .bind(id)
+            .bind(fetch)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| DatabaseError::QueryError(format!("Failed to fetch broadcasts: {}", e)))?;
+            let mut messages: Vec<BroadcastMessage> = rows.iter().map(to_message).collect();
+            let has_more = messages.len() > lim as usize;
+            messages.truncate(lim as usize);
+            return Ok((messages, has_more));
+        }
 
         let rows = if let Some(b) = before {
             sqlx::query(&format!(
@@ -2835,22 +2876,16 @@ impl DatabaseInterface for PostgresDbManager {
         }
         .map_err(|e| DatabaseError::QueryError(format!("Failed to fetch broadcasts: {}", e)))?;
 
-        let to_message = |row: &sqlx::postgres::PgRow| BroadcastMessage {
-            tx_id: row.get("tx"),
-            channel: row.get("channel"),
-            sender_address: row.get("sender_address"),
-            content: row.get("content"),
-            block_time: row.get("block_time"),
-        };
         let mut messages: Vec<BroadcastMessage> = rows.iter().map(to_message).collect();
 
         let mut has_more = messages.len() > lim as usize;
         if has_more {
             messages.pop();
         }
-        // The next page asks for `block_time < ` the last one here, so a page must not end
-        // inside a block time: the rest of the messages sharing it come on this page, or the
-        // next page skipped them.
+        // A caller paging by `before` alone asks next for `block_time < ` the last one here, so
+        // a page must not end inside a block time: the rest of the messages sharing it come on
+        // this page (up to BROADCAST_TIE_MAX), or that next page skips them. A caller that also
+        // sends `beforeTxId` pages through any number of them (the cursor branch above).
         if has_more
             && lim > 0
             && rows[lim as usize].get::<i64, _>("block_time") == rows[lim as usize - 1].get::<i64, _>("block_time")

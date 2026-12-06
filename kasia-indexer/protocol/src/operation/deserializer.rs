@@ -20,6 +20,8 @@ const FOREIGN_KACHAT_OPS: &[&str] = &[
     "name", "offer", "prices",
     // `tip` is parsed above as a payment; a malformed (or legacy-prefixed) one lands here.
     "tip",
+    // Gift requests through a request pot (GIFT_REQUEST_PUSH.md), matched by the block processor.
+    "giftask",
 ];
 
 pub fn parse_sealed_operation(payload_bytes: &[u8]) -> Option<SealedOperation<'_>> {

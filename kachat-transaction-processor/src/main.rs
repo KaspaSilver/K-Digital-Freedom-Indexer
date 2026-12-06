@@ -214,6 +214,80 @@ async fn refresh_flags(flags_pool: &database::DbPool) {
     }
 }
 
+/// A later cleanup pass reads again this many ids below where the last one stopped: a row whose
+/// id was taken just before that pass may have been committed just after it.
+const CLEANUP_ID_MARGIN: i64 = 1_000;
+
+/// The highest `id` in `table` (a constant name), or None when it can't be read.
+async fn max_id(pool: &database::DbPool, table: &str) -> Option<i64> {
+    sqlx::query_scalar::<_, i64>(&format!("SELECT COALESCE(MAX(id), 0) FROM {table}"))
+        .fetch_one(pool)
+        .await
+        .ok()
+}
+
+/// Room messages with `id > after` that carry a picture or a kasanova link, deleted. Postgres
+/// only picks candidates with cheap tests on the text as stored; the room gates' own tests
+/// (`carries_image`, `has_kasanova_link` on `gate_texts`), which read a JSON message's strings
+/// decoded, decide, so the cleanup removes what the gates refuse and a JSON escape doesn't hide
+/// a link from it. KaPlay's rooms are left alone. Returns (pictures, links) removed.
+async fn clean_rooms(pool: &database::DbPool, after: i64) -> Result<(u64, u64), sqlx::Error> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, content FROM kachat_broadcasts \
+         WHERE id > $1 AND channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
+           AND (content ILIKE '%image%' OR content ILIKE '%kasanova%' OR strpos(content, $2) > 0 \
+                OR replace(content, '\\/', '/') ~ $3)",
+    )
+    .bind(after)
+    .bind("\\u")
+    .bind(k_protocol::IMAGE_MARKER_PATTERN)
+    .fetch_all(pool)
+    .await?;
+    let (mut pictures, mut links) = (Vec::new(), Vec::new());
+    for (id, content) in rows {
+        if k_protocol::carries_image(&content) {
+            pictures.push(id);
+        } else if k_protocol::gate_texts(&content).iter().any(|text| k_protocol::has_kasanova_link(text)) {
+            links.push(id);
+        }
+    }
+    let mut removed = (0, 0);
+    for (ids, count) in [(&pictures, &mut removed.0), (&links, &mut removed.1)] {
+        if !ids.is_empty() {
+            *count = sqlx::query("DELETE FROM kachat_broadcasts WHERE id = ANY($1)")
+                .bind(ids)
+                .execute(pool)
+                .await?
+                .rows_affected();
+        }
+    }
+    Ok(removed)
+}
+
+/// Posts with `id > after` whose text links to kasanova, deleted and tombstoned so a reindex
+/// never stores them again. What hangs off them goes with them: polls, poll votes, votes and the
+/// votes' "liked your post" rows, mentions, translations and edits. Returns the posts removed.
+async fn clean_kasanova_posts(pool: &database::DbPool, after: i64, now_ms: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "WITH gone AS (DELETE FROM k_contents WHERE id > $3 AND message_text ~* $1 RETURNING transaction_id), \
+         tombstones AS (INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
+           SELECT transaction_id, $2 FROM gone ON CONFLICT (transaction_id) DO NOTHING), \
+         polls AS (DELETE FROM k_polls WHERE post_id IN (SELECT transaction_id FROM gone)), \
+         poll_votes AS (DELETE FROM k_poll_votes WHERE poll_id IN (SELECT transaction_id FROM gone)), \
+         translations AS (DELETE FROM post_translations WHERE post_id IN (SELECT transaction_id FROM gone)), \
+         votes AS (DELETE FROM k_votes WHERE post_id IN (SELECT transaction_id FROM gone) RETURNING transaction_id), \
+         mentions AS (DELETE FROM k_mentions WHERE content_id IN (SELECT transaction_id FROM gone) \
+           OR (content_type = 'vote' AND content_id IN (SELECT transaction_id FROM votes))), \
+         edits AS (DELETE FROM k_edits WHERE post_id IN (SELECT transaction_id FROM gone)) \
+         SELECT COUNT(*) FROM gone",
+    )
+    .bind(k_protocol::KASANOVA_LINK_PATTERN)
+    .bind(now_ms)
+    .bind(after)
+    .fetch_one(pool)
+    .await
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Initialize tracing with default INFO level
@@ -353,6 +427,9 @@ async fn main() -> Result<()> {
     let retention_days = args.broadcast_retention_days;
     let _prune_handle = tokio::spawn(async move {
         let retention_ms: i64 = (retention_days as i64) * 86_400_000;
+        // The picture and kasanova cleanups' progress: rows up to these ids were read.
+        let mut rooms_after: i64 = 0;
+        let mut posts_after: i64 = 0;
         loop {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -394,58 +471,35 @@ async fn main() -> Result<()> {
                     Err(e) => error!("Broadcast retention prune failed: {}", e),
                 }
             }
-            // Pictures stored before the room gate refused them (docs/ROOM_IMAGES.md).
-            match sqlx::query(
-                "DELETE FROM kachat_broadcasts WHERE channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
-                 AND (replace(content, '\\/', '/') ILIKE '%data:image/%' OR replace(content, '\\/', '/') ~ $1)",
-            )
-            .bind(k_protocol::IMAGE_BASE64_PATTERN)
-            .execute(&prune_pool)
-            .await
-            {
-                Ok(r) if r.rows_affected() > 0 => {
-                    info!("Room pictures: removed {} stored message(s)", r.rows_affected())
+            // Pictures and kasanova links stored before the gates refused them
+            // (docs/ROOM_IMAGES.md, docs/KASANOVA_LINKS.md). The gates refuse new ones, so the
+            // first pass reads every stored row and later ones only the rows added since.
+            let room_top = max_id(&prune_pool, "kachat_broadcasts").await;
+            match clean_rooms(&prune_pool, rooms_after).await {
+                Ok((pictures, links)) => {
+                    if pictures > 0 {
+                        info!("Room pictures: removed {} stored message(s)", pictures);
+                    }
+                    if links > 0 {
+                        info!("Kasanova links: removed {} stored room message(s)", links);
+                    }
+                    if let Some(top) = room_top {
+                        rooms_after = (top - CLEANUP_ID_MARGIN).max(rooms_after);
+                    }
                 }
-                Ok(_) => {}
-                Err(e) => error!("Room picture cleanup failed: {}", e),
+                Err(e) => error!("Room picture and kasanova link cleanup failed: {}", e),
             }
-            // Posts and room messages with a kasanova link stored before the gates refused them
-            // (docs/KASANOVA_LINKS.md). Posts are tombstoned so a reindex never stores them again;
-            // what hangs off them (polls, votes, mentions, translations, edits) goes with them.
-            match sqlx::query_scalar::<_, i64>(
-                "WITH gone AS (DELETE FROM k_contents WHERE message_text ~* $1 RETURNING transaction_id), \
-                 tombstones AS (INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
-                   SELECT transaction_id, $2 FROM gone ON CONFLICT (transaction_id) DO NOTHING), \
-                 polls AS (DELETE FROM k_polls WHERE post_id IN (SELECT transaction_id FROM gone)), \
-                 poll_votes AS (DELETE FROM k_poll_votes WHERE poll_id IN (SELECT transaction_id FROM gone)), \
-                 translations AS (DELETE FROM post_translations WHERE post_id IN (SELECT transaction_id FROM gone)), \
-                 mentions AS (DELETE FROM k_mentions WHERE content_id IN (SELECT transaction_id FROM gone)), \
-                 votes AS (DELETE FROM k_votes WHERE post_id IN (SELECT transaction_id FROM gone)), \
-                 edits AS (DELETE FROM k_edits WHERE post_id IN (SELECT transaction_id FROM gone)) \
-                 SELECT COUNT(*) FROM gone",
-            )
-            .bind(k_protocol::KASANOVA_LINK_PATTERN)
-            .bind(now_ms)
-            .fetch_one(&prune_pool)
-            .await
-            {
-                Ok(n) if n > 0 => info!("Kasanova links: removed {} stored post(s)", n),
-                Ok(_) => {}
+            let post_top = max_id(&prune_pool, "k_contents").await;
+            match clean_kasanova_posts(&prune_pool, posts_after, now_ms).await {
+                Ok(n) => {
+                    if n > 0 {
+                        info!("Kasanova links: removed {} stored post(s)", n);
+                    }
+                    if let Some(top) = post_top {
+                        posts_after = (top - CLEANUP_ID_MARGIN).max(posts_after);
+                    }
+                }
                 Err(e) => error!("Kasanova link cleanup failed: {}", e),
-            }
-            match sqlx::query(
-                "DELETE FROM kachat_broadcasts WHERE channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
-                 AND content ~* $1",
-            )
-            .bind(k_protocol::KASANOVA_LINK_PATTERN)
-            .execute(&prune_pool)
-            .await
-            {
-                Ok(r) if r.rows_affected() > 0 => {
-                    info!("Kasanova links: removed {} stored room message(s)", r.rows_affected())
-                }
-                Ok(_) => {}
-                Err(e) => error!("Kasanova link room cleanup failed: {}", e),
             }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
@@ -500,5 +554,106 @@ mod blocked_address_tests {
         let x = super::blocked_address_xonly("kaspa:qq77ha90czy6yxxjay5jj2htwgtkftgmxvl3e2m0mj4em585900cycedvprs9");
         assert_eq!(x.map(|k| k.len()), Some(64));
         assert_eq!(super::blocked_address_xonly("kaspa:nope"), None);
+    }
+}
+
+/// The room and post cleanups against a real Postgres: `KACHAT_TEST_DB=postgres://… cargo test
+/// cleanups -- --ignored`. Uses its own tables in a fresh schema.
+#[cfg(test)]
+mod cleanup_tests {
+    use super::database;
+
+    async fn pool() -> database::DbPool {
+        let url = std::env::var("KACHAT_TEST_DB").expect("KACHAT_TEST_DB");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move { sqlx::query("SET search_path TO cleanup_test").execute(conn).await.map(|_| ()) })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        for sql in [
+            "DROP SCHEMA IF EXISTS cleanup_test CASCADE",
+            "CREATE SCHEMA cleanup_test",
+            "CREATE TABLE kachat_broadcasts (id BIGSERIAL PRIMARY KEY, channel TEXT NOT NULL, content TEXT NOT NULL)",
+            "CREATE TABLE k_contents (id BIGSERIAL PRIMARY KEY, transaction_id BYTEA UNIQUE NOT NULL, message_text TEXT)",
+            "CREATE TABLE kachat_removed_txs (transaction_id BYTEA PRIMARY KEY, removed_at BIGINT NOT NULL)",
+            "CREATE TABLE k_polls (post_id BYTEA PRIMARY KEY)",
+            "CREATE TABLE k_poll_votes (transaction_id BYTEA PRIMARY KEY, poll_id BYTEA NOT NULL)",
+            "CREATE TABLE post_translations (post_id BYTEA NOT NULL)",
+            "CREATE TABLE k_votes (transaction_id BYTEA PRIMARY KEY, post_id BYTEA NOT NULL)",
+            "CREATE TABLE k_mentions (id BIGSERIAL, content_id BYTEA NOT NULL, content_type TEXT NOT NULL)",
+            "CREATE TABLE k_edits (transaction_id BYTEA PRIMARY KEY, post_id BYTEA NOT NULL)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    async fn room(pool: &database::DbPool, channel: &str, content: &str) -> i64 {
+        sqlx::query_scalar("INSERT INTO kachat_broadcasts (channel, content) VALUES ($1, $2) RETURNING id")
+            .bind(channel)
+            .bind(content)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn rooms_left(pool: &database::DbPool) -> Vec<i64> {
+        sqlx::query_scalar("SELECT id FROM kachat_broadcasts ORDER BY id").fetch_all(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn cleanups() {
+        let pool = pool().await;
+        let jpeg = format!("x/9j/4AAQSkZJRgABAQAAAQABAAD{}", "A".repeat(120));
+        let voice = format!(
+            r#"{{"type":"file","mimeType":"audio/webm","content":"data:audio/webm;base64,GkXf{}/9j/{}"}}"#,
+            "Q".repeat(40),
+            "Z".repeat(150)
+        );
+        let hello = room(&pool, "kaspa", "hello, nice image").await;
+        room(&pool, "kaspa", r#"{"type":"reply","text":"go to kasanova.app"}"#).await;
+        room(&pool, "kaspa", &jpeg).await;
+        let voice = room(&pool, "kaspa", &voice).await;
+        let game = room(&pool, "kplay-arcade", "kasanova.app").await;
+        let last = room(&pool, "kaspa", "see KASANOVA.IO").await;
+        assert_eq!(super::clean_rooms(&pool, 0).await.unwrap(), (1, 2));
+        assert_eq!(rooms_left(&pool).await, vec![hello, voice, game]);
+        // A later pass reads only the rows after where the last one stopped.
+        let new = room(&pool, "kaspa", "kasanova.app").await;
+        // An old id (below where the last pass stopped) is not read again.
+        sqlx::query("INSERT INTO kachat_broadcasts (id, channel, content) VALUES (2, 'kaspa', 'kasanova.app')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(super::clean_rooms(&pool, last).await.unwrap(), (0, 1));
+        assert!(!rooms_left(&pool).await.contains(&new));
+        assert!(rooms_left(&pool).await.contains(&2));
+
+        for sql in [
+            "INSERT INTO k_contents (transaction_id, message_text) VALUES ('\\x01', 'see kasanova.io'), ('\\x02', 'fine')",
+            "INSERT INTO k_votes VALUES ('\\x11', '\\x01'), ('\\x12', '\\x02')",
+            "INSERT INTO k_mentions (content_id, content_type) VALUES ('\\x01', 'post'), ('\\x11', 'vote'), ('\\x12', 'vote')",
+            "INSERT INTO k_polls VALUES ('\\x01')",
+            "INSERT INTO k_poll_votes VALUES ('\\x21', '\\x01')",
+            "INSERT INTO post_translations VALUES ('\\x01')",
+            "INSERT INTO k_edits VALUES ('\\x31', '\\x01')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        assert_eq!(super::clean_kasanova_posts(&pool, 0, 5).await.unwrap(), 1);
+        let mentions: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT content_id FROM k_mentions ORDER BY id").fetch_all(&pool).await.unwrap();
+        assert_eq!(mentions, vec![vec![0x12u8]]);
+        for table in ["k_polls", "k_poll_votes", "post_translations", "k_edits"] {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(&pool).await.unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        let tombstones: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT transaction_id FROM kachat_removed_txs").fetch_all(&pool).await.unwrap();
+        assert_eq!(tombstones, vec![vec![1u8]]);
     }
 }

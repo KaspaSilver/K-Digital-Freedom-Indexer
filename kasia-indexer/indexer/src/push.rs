@@ -44,6 +44,9 @@ const MAX_GIFT_ADDRESSES: usize = 100;
 /// A gift push needs at least this much taken from the link: 0.1 KAS. Specks sent to a link after
 /// it was opened are below it.
 const GIFT_OPENED_MIN_SOMPI: u64 = 10_000_000;
+/// Bytes the `outputs` of a `gift_opened` push may take: the whole push must fit in 4 KB (APNs
+/// and FCM).
+const GIFT_OUTPUTS_BUDGET: usize = 2_500;
 /// Request pots per device (GIFT_REQUEST_PUSH.md: K sends at most one).
 const MAX_GIFT_REQUEST_POTS: usize = 4;
 /// At most one gift request push per pot this often per device: the pot takes one request every
@@ -132,6 +135,9 @@ pub struct PushRegistry {
     gift_index: GiftIndex,
     /// Gift Requests (GIFT_REQUEST_PUSH.md): each registered request pot to its devices.
     gift_request_index: GiftIndex,
+    /// Room, KaPost, name, call and inbox pushes: each key to its devices. Kept like
+    /// `watch_only_index`, so those pushes read only the matching devices' registrations.
+    routing_index: RoutingIndex,
 }
 
 impl PushRegistry {
@@ -158,6 +164,7 @@ impl PushRegistry {
             watch_only_index: WatchOnlyIndex::default(),
             gift_index: GiftIndex::gifts(),
             gift_request_index: GiftIndex::request_pots(),
+            routing_index: RoutingIndex::default(),
         };
         // The same mode the API authenticates with (main.rs reads it from the same config).
         let legacy = crate::config::get_indexer_config()
@@ -224,6 +231,7 @@ impl PushRegistry {
             }
             for (reg, _) in &fixed {
                 self.clear_primary_address(&reg.device_token);
+                self.refresh_watch_only(&reg.device_token, Some(reg));
             }
         }
         info!(
@@ -1116,7 +1124,7 @@ impl PushRegistry {
 
     /// KaChat fork: devices to push a broadcast to — those watching `channel` with the bell on,
     /// minus the sender's own device(s) and any device that hid this sender in that channel.
-    /// Iterates all registrations (broadcasts are infrequent vs chat, so no reverse index).
+    /// Reads only the registrations of the devices watching the channel.
     pub fn tokens_for_broadcast(
         &self,
         channel: &str,
@@ -1125,14 +1133,10 @@ impl PushRegistry {
         let channel = channel.trim().to_lowercase();
         let rtx = self.tx_keyspace.read_tx();
         let mut tokens = Vec::new();
-        for entry in self.device_partition.iter_values_rtx(&rtx) {
-            let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<RoomPushView>(value.as_ref()) else {
+        for token in RoutingIndex::sorted(self.routing_index.by_channel.get(&channel)) {
+            let Some(reg) = self.room_view(&rtx, &token)? else {
                 continue;
             };
-            if !reg.watched_broadcast_channels.iter().any(|c| c == &channel) {
-                continue;
-            }
             // Skip the sender's own device (matched by its authenticated primary address).
             if reg.primary_address.as_deref() == Some(sender_address) {
                 continue;
@@ -1158,22 +1162,19 @@ impl PushRegistry {
         addresses: &[String],
         sender_address: &str,
     ) -> anyhow::Result<Vec<String>> {
-        if addresses.is_empty() {
-            return Ok(Vec::new());
-        }
         let rtx = self.tx_keyspace.read_tx();
+        let mut candidates: Vec<String> = addresses
+            .iter()
+            .filter(|address| address.as_str() != sender_address)
+            .flat_map(|address| RoutingIndex::sorted(self.routing_index.by_primary.get(address)))
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
         let mut tokens = Vec::new();
-        for entry in self.device_partition.iter_values_rtx(&rtx) {
-            let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<RoomPushView>(value.as_ref()) else {
+        for token in candidates {
+            let Some(reg) = self.room_view(&rtx, &token)? else {
                 continue;
             };
-            let Some(primary) = reg.primary_address.as_deref() else {
-                continue;
-            };
-            if primary == sender_address || !addresses.iter().any(|a| a == primary) {
-                continue;
-            }
             if reg
                 .hidden_broadcast_senders
                 .values()
@@ -1184,6 +1185,30 @@ impl PushRegistry {
             tokens.push(reg.device_token);
         }
         Ok(tokens)
+    }
+
+    /// The fields of one stored registration a room push reads.
+    fn room_view(
+        &self,
+        rtx: &fjall::ReadTransaction,
+        token: &str,
+    ) -> anyhow::Result<Option<RoomPushView>> {
+        Ok(self
+            .device_partition
+            .get_rtx(rtx, token.as_bytes())?
+            .and_then(|value| serde_json::from_slice::<RoomPushView>(value.as_ref()).ok()))
+    }
+
+    /// One stored registration, read in `rtx`. None when missing or unreadable.
+    fn registration_rtx(
+        &self,
+        rtx: &fjall::ReadTransaction,
+        token: &str,
+    ) -> anyhow::Result<Option<DeviceRegistration>> {
+        Ok(self
+            .device_partition
+            .get_rtx(rtx, token.as_bytes())?
+            .and_then(|value| serde_json::from_slice::<DeviceRegistration>(value.as_ref()).ok()))
     }
 
     /// KaChat fork: devices to push a KaPosts action to — those registered with `target_pubkey`,
@@ -1197,19 +1222,17 @@ impl PushRegistry {
         // an @mention) while the device registered its real `03+x` key — same person.
         let target = kaposts_xonly(target_pubkey);
         let actor = kaposts_xonly(actor_pubkey);
+        if target == actor {
+            return Ok(Vec::new());
+        }
         let rtx = self.tx_keyspace.read_tx();
         let mut tokens = Vec::new();
-        for entry in self.device_partition.iter_values_rtx(&rtx) {
-            let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
+        for token in RoutingIndex::sorted(self.routing_index.by_kaposts.get(&target)) {
+            let Some(reg) = self.registration_rtx(&rtx, &token)? else {
                 continue;
             };
-            let Some(pk) = reg.kaposts_pubkey.as_deref() else {
-                continue;
-            };
-            let pk = kaposts_xonly(pk);
             // No push from someone this device's owner blocked (KAPOSTS_AUDIT_SERVER_SIDE.md §3).
-            if pk == target && pk != actor && !reg.kaposts_blocked_pubkeys.contains(&actor) {
+            if !reg.kaposts_blocked_pubkeys.contains(&actor) {
                 tokens.push(reg.device_token);
             }
         }
@@ -1226,20 +1249,14 @@ impl PushRegistry {
         }
         let rtx = self.tx_keyspace.read_tx();
         let mut tokens = Vec::new();
-        for entry in self.device_partition.iter_values_rtx(&rtx) {
-            let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
+        for token in RoutingIndex::sorted(self.routing_index.by_watch_author.get(&author)) {
+            let Some(reg) = self.registration_rtx(&rtx, &token)? else {
                 continue;
             };
-            if reg.kaposts_watch_authors.is_empty() {
-                continue;
-            }
             if reg.kaposts_pubkey.as_deref().map(kaposts_xonly).as_deref() == Some(author.as_str()) {
                 continue;
             }
-            if reg.kaposts_watch_authors.iter().any(|a| kaposts_xonly(a) == author)
-                && !reg.kaposts_blocked_pubkeys.contains(&author)
-            {
+            if !reg.kaposts_blocked_pubkeys.contains(&author) {
                 tokens.push(reg.device_token);
             }
         }
@@ -1252,6 +1269,7 @@ impl PushRegistry {
         let mut index = WatchOnlyIndex::default();
         let mut gifts = GiftIndex::gifts();
         let mut pots = GiftIndex::request_pots();
+        let mut routing = RoutingIndex::default();
         let rtx = self.tx_keyspace.read_tx();
         for entry in self.device_partition.iter_values_rtx(&rtx) {
             let Ok(value) = entry else { continue };
@@ -1261,6 +1279,7 @@ impl PushRegistry {
             index.set(&reg.device_token, Some(&reg));
             gifts.set(&reg.device_token, Some(&reg));
             pots.set(&reg.device_token, Some(&reg));
+            routing.set(&reg.device_token, Some(&reg));
         }
         index.publish();
         gifts.publish();
@@ -1268,6 +1287,7 @@ impl PushRegistry {
         self.watch_only_index = index;
         self.gift_index = gifts;
         self.gift_request_index = pots;
+        self.routing_index = routing;
     }
 
     /// Address Activity: hand the block processor's global gate the union of every device's
@@ -1286,12 +1306,11 @@ impl PushRegistry {
         if self.watch_only_index.set(token, registration) {
             self.watch_only_index.publish();
         }
-        if self.gift_index.set(token, registration) {
-            self.gift_index.publish();
-        }
-        if self.gift_request_index.set(token, registration) {
-            self.gift_request_index.publish();
-        }
+        let gifts = self.gift_index.set(token, registration);
+        self.gift_index.apply(gifts);
+        let pots = self.gift_request_index.set(token, registration);
+        self.gift_request_index.apply(pots);
+        self.routing_index.set(token, registration);
     }
 
     /// Gift Requests (GIFT_REQUEST_PUSH.md): the devices that registered this request pot.
@@ -1317,9 +1336,22 @@ impl PushRegistry {
             .unwrap_or_default();
         let mut taken = Vec::new();
         for token in tokens {
-            let Some(mut registration) = self.get_registration(&token)? else {
-                self.refresh_watch_only(&token, None);
-                continue;
+            // One device's failure leaves it out (no push, its list unchanged), not the others.
+            match self.take_gift_address(&token, address) {
+                Ok(true) => taken.push(token),
+                Ok(false) => {}
+                Err(err) => warn!("[PushRegistry] gift address not dropped for one device: {err:#}"),
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Drops `address` from one device's gift list. False when the device is gone.
+    fn take_gift_address(&mut self, token: &str, address: &AddressPayload) -> anyhow::Result<bool> {
+        for _ in 0..3 {
+            let Some(mut registration) = self.get_registration(token)? else {
+                self.refresh_watch_only(token, None);
+                return Ok(false);
             };
             registration
                 .gift_addresses
@@ -1328,14 +1360,13 @@ impl PushRegistry {
             let mut wtx = self.tx_keyspace.write_tx()?;
             self.device_partition
                 .insert_wtx(&mut wtx, token.as_bytes(), &bytes);
-            if wtx.commit()?.is_err() {
-                self.metrics.increment_db_commit_conflicts_total();
-                warn!("[PushRegistry] gift address not dropped for one device: commit conflict");
+            if wtx.commit()?.is_ok() {
+                self.refresh_watch_only(token, Some(&registration));
+                return Ok(true);
             }
-            self.refresh_watch_only(&token, Some(&registration));
-            taken.push(token);
+            self.metrics.increment_db_commit_conflicts_total();
         }
-        Ok(taken)
+        anyhow::bail!("commit conflict")
     }
 
     /// Address Activity: devices to notify that `address` was credited. Matches devices whose
@@ -1565,40 +1596,23 @@ impl PushRegistry {
         }
     }
 
-    /// Every device registered under primary `address` (canonical bech32). Iterates all
-    /// registrations like the VoIP lookup: `.kachat` name events are rare.
+    /// Every device registered under primary `address` (canonical bech32).
     fn tokens_for_primary_address_str(&self, address: &str) -> anyhow::Result<Vec<String>> {
-        let rtx = self.tx_keyspace.read_tx();
-        let mut out = Vec::new();
-        for entry in self.device_partition.iter_values_rtx(&rtx) {
-            let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
-                continue;
-            };
-            if reg.primary_address.as_deref() == Some(address) {
-                out.push(reg.device_token);
-            }
-        }
-        Ok(out)
+        Ok(RoutingIndex::sorted(self.routing_index.by_primary.get(address)))
     }
 
     /// VoIP: every device registered under primary `address` that carries a VoIP token, as
-    /// `(device_token, voip_token, apns_environment)`. Iterates all registrations (calls are
-    /// infrequent vs chat, so no reverse index). `address` must be canonical bech32.
+    /// `(device_token, voip_token, apns_environment)`. `address` must be canonical bech32.
     fn voip_tokens_for_primary_address(
         &self,
         address: &str,
     ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
         let rtx = self.tx_keyspace.read_tx();
         let mut out = Vec::new();
-        for entry in self.device_partition.iter_values_rtx(&rtx) {
-            let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
+        for token in RoutingIndex::sorted(self.routing_index.by_primary.get(address)) {
+            let Some(reg) = self.registration_rtx(&rtx, &token)? else {
                 continue;
             };
-            if reg.primary_address.as_deref() != Some(address) {
-                continue;
-            }
             let Some(voip_token) = reg.voip_token.clone() else {
                 continue;
             };
@@ -1638,24 +1652,9 @@ impl PushRegistry {
     }
 
     /// No-handshake messaging (KaChat 5.2): every device whose primary (own) address hashes to
-    /// `inbox_tag` — the recipient of a `dm` carrying that tag. Iterates all registrations (no
-    /// reverse index; dm-discovery pushes are rare relative to chat, mirroring the VoIP lookup).
+    /// `inbox_tag` — the recipient of a `dm` carrying that tag.
     fn tokens_for_inbox(&self, inbox_tag: &[u8; INBOX_TAG_LEN]) -> anyhow::Result<Vec<String>> {
-        let rtx = self.tx_keyspace.read_tx();
-        let mut out = Vec::new();
-        for entry in self.device_partition.iter_values_rtx(&rtx) {
-            let value = entry?;
-            let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
-                continue;
-            };
-            let Some(primary) = reg.primary_address.as_deref() else {
-                continue;
-            };
-            if &crate::compute_inbox_tag(primary) == inbox_tag {
-                out.push(reg.device_token);
-            }
-        }
-        Ok(out)
+        Ok(RoutingIndex::sorted(self.routing_index.by_inbox.get(inbox_tag)))
     }
 
     fn token_allows_alias(&mut self, token: &str, alias: &str) -> bool {
@@ -1896,6 +1895,8 @@ struct GiftIndex {
     list: fn(&DeviceRegistration) -> &Vec<String>,
     /// Hands the block processor the keys.
     publish_to: fn(HashSet<AddressPayload>),
+    /// Tells the block processor which keys came and went.
+    change: fn(&[AddressPayload], &[AddressPayload]),
     devices: HashMap<String, HashSet<AddressPayload>>,
     by_address: HashMap<AddressPayload, HashSet<String>>,
 }
@@ -1905,6 +1906,7 @@ impl GiftIndex {
         Self {
             list: |reg| &reg.gift_addresses,
             publish_to: indexer_actors::set_gift_addresses,
+            change: indexer_actors::change_gift_addresses,
             devices: HashMap::new(),
             by_address: HashMap::new(),
         }
@@ -1914,13 +1916,18 @@ impl GiftIndex {
         Self {
             list: |reg| &reg.gift_request_pots,
             publish_to: indexer_actors::set_gift_request_pots,
+            change: indexer_actors::change_gift_request_pots,
             devices: HashMap::new(),
             by_address: HashMap::new(),
         }
     }
 
-    /// Replaces one device's entry. Returns true when the global set gained or lost an address.
-    fn set(&mut self, token: &str, registration: Option<&DeviceRegistration>) -> bool {
+    /// Replaces one device's entry. Returns the addresses the global set gained and lost.
+    fn set(
+        &mut self,
+        token: &str,
+        registration: Option<&DeviceRegistration>,
+    ) -> (Vec<AddressPayload>, Vec<AddressPayload>) {
         let after: HashSet<AddressPayload> = registration
             .map(|reg| {
                 (self.list)(reg)
@@ -1930,29 +1937,137 @@ impl GiftIndex {
             })
             .unwrap_or_default();
         let before = self.devices.remove(token).unwrap_or_default();
-        let mut changed = false;
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
         for address in before.difference(&after) {
             if let Some(tokens) = self.by_address.get_mut(address) {
                 tokens.remove(token);
                 if tokens.is_empty() {
                     self.by_address.remove(address);
-                    changed = true;
+                    removed.push(*address);
                 }
             }
         }
         for address in after.difference(&before) {
             let tokens = self.by_address.entry(*address).or_default();
-            changed |= tokens.is_empty();
+            if tokens.is_empty() {
+                added.push(*address);
+            }
             tokens.insert(token.to_string());
         }
         if !after.is_empty() {
             self.devices.insert(token.to_string(), after);
         }
-        changed
+        (added, removed)
+    }
+
+    /// Hands the block processor what one `set` changed.
+    fn apply(&self, (added, removed): (Vec<AddressPayload>, Vec<AddressPayload>)) {
+        if !added.is_empty() || !removed.is_empty() {
+            (self.change)(&added, &removed);
+        }
     }
 
     fn publish(&self) {
         (self.publish_to)(self.by_address.keys().copied().collect());
+    }
+}
+
+/// Room, KaPost, name, call and inbox routing in memory: each key a registration carries to the
+/// devices that carry it. Those pushes read only the matching devices' registrations, not every
+/// stored one.
+#[derive(Default)]
+struct RoutingIndex {
+    /// Each device's keys, to take them out when it changes.
+    devices: HashMap<String, RoutingKeys>,
+    /// Room (broadcast channel) with the bell on.
+    by_channel: HashMap<String, HashSet<String>>,
+    /// Primary (own) address, canonical bech32.
+    by_primary: HashMap<String, HashSet<String>>,
+    /// Inbox tag of the primary address.
+    by_inbox: HashMap<[u8; INBOX_TAG_LEN], HashSet<String>>,
+    /// KaPost key, x-only.
+    by_kaposts: HashMap<String, HashSet<String>>,
+    /// Watched KaPost author, x-only.
+    by_watch_author: HashMap<String, HashSet<String>>,
+}
+
+#[derive(Default)]
+struct RoutingKeys {
+    channels: Vec<String>,
+    primary: Option<String>,
+    kaposts: Option<String>,
+    watch_authors: Vec<String>,
+}
+
+impl RoutingIndex {
+    /// Replaces one device's entry.
+    fn set(&mut self, token: &str, registration: Option<&DeviceRegistration>) {
+        if let Some(old) = self.devices.remove(token) {
+            for channel in &old.channels {
+                Self::unlink(&mut self.by_channel, channel, token);
+            }
+            if let Some(primary) = &old.primary {
+                Self::unlink(&mut self.by_inbox, &crate::compute_inbox_tag(primary), token);
+                Self::unlink(&mut self.by_primary, primary, token);
+            }
+            if let Some(key) = &old.kaposts {
+                Self::unlink(&mut self.by_kaposts, key, token);
+            }
+            for author in &old.watch_authors {
+                Self::unlink(&mut self.by_watch_author, author, token);
+            }
+        }
+        let Some(reg) = registration else {
+            return;
+        };
+        let mut watch_authors: Vec<String> =
+            reg.kaposts_watch_authors.iter().map(|a| kaposts_xonly(a)).collect();
+        watch_authors.sort_unstable();
+        watch_authors.dedup();
+        let keys = RoutingKeys {
+            channels: reg.watched_broadcast_channels.clone(),
+            primary: reg.primary_address.clone(),
+            kaposts: reg.kaposts_pubkey.as_deref().map(kaposts_xonly),
+            watch_authors,
+        };
+        for channel in &keys.channels {
+            Self::link(&mut self.by_channel, channel.clone(), token);
+        }
+        if let Some(primary) = &keys.primary {
+            Self::link(&mut self.by_inbox, crate::compute_inbox_tag(primary), token);
+            Self::link(&mut self.by_primary, primary.clone(), token);
+        }
+        if let Some(key) = &keys.kaposts {
+            Self::link(&mut self.by_kaposts, key.clone(), token);
+        }
+        for author in &keys.watch_authors {
+            Self::link(&mut self.by_watch_author, author.clone(), token);
+        }
+        self.devices.insert(token.to_string(), keys);
+    }
+
+    fn link<K: std::hash::Hash + Eq>(map: &mut HashMap<K, HashSet<String>>, key: K, token: &str) {
+        map.entry(key).or_default().insert(token.to_string());
+    }
+
+    fn unlink<K: std::hash::Hash + Eq + ?Sized, Q: std::hash::Hash + Eq + std::borrow::Borrow<K>>(
+        map: &mut HashMap<Q, HashSet<String>>,
+        key: &K,
+        token: &str,
+    ) {
+        if let Some(tokens) = map.get_mut(key) {
+            tokens.remove(token);
+            if tokens.is_empty() {
+                map.remove(key);
+            }
+        }
+    }
+
+    /// The devices of one key, in token order (as the store keeps them).
+    fn sorted(tokens: Option<&HashSet<String>>) -> Vec<String> {
+        let mut tokens: Vec<String> = tokens.into_iter().flatten().cloned().collect();
+        tokens.sort_unstable();
+        tokens
     }
 }
 
@@ -2996,15 +3111,13 @@ fn cut_fanout(tokens: &mut Vec<String>, tx_id: &str) {
     tokens.truncate(MAX_PUSH_FANOUT);
 }
 
-/// The fields a room push reads. Room pushes scan every device, and reading only these skips
+/// The fields a room push reads from a matching device's registration. Reading only these skips
 /// building every other list a registration holds.
 #[derive(Deserialize)]
 struct RoomPushView {
     device_token: String,
     #[serde(default)]
     primary_address: Option<String>,
-    #[serde(default)]
-    watched_broadcast_channels: Vec<String>,
     #[serde(default)]
     hidden_broadcast_senders: std::collections::HashMap<String, Vec<String>>,
 }
@@ -3648,16 +3761,15 @@ impl PushDispatcher {
                 .flatten()
                 .map(|a| a.to_string())
         };
-        let outputs: Vec<serde_json::Value> = event
-            .outputs
+        let (outputs, outputs_cut) = gift_outputs(&event.outputs, address_string);
+        // Two links of one device opened by one tx would share the tx id as collapse id, and only
+        // the last would show: then none is set (the sent cache dedups retries).
+        let opened = event
+            .taken
             .iter()
-            .filter_map(|(address, amount)| {
-                Some(serde_json::json!({
-                    "address": address_string(address)?,
-                    "amount": amount.to_string(),
-                }))
-            })
-            .collect();
+            .filter(|(_, taken)| *taken >= GIFT_OPENED_MIN_SOMPI)
+            .count();
+        let collapse_id = (opened == 1).then_some(tx_hex.as_str());
         for (address, taken) in &event.taken {
             if *taken < GIFT_OPENED_MIN_SOMPI {
                 continue;
@@ -3690,18 +3802,25 @@ impl PushDispatcher {
                 "taken": taken.to_string(),
                 "outputs": outputs,
             });
+            let mut payload = payload;
+            if outputs_cut {
+                payload["outputs_cut"] = serde_json::Value::Bool(true);
+            }
             let mut data = BTreeMap::new();
             data.insert("type".to_string(), "gift_opened".to_string());
             data.insert("tx_id".to_string(), tx_hex.clone());
             data.insert("address".to_string(), address_str.clone());
             data.insert("taken".to_string(), taken.to_string());
             data.insert("outputs".to_string(), serde_json::Value::from(outputs.clone()).to_string());
+            if outputs_cut {
+                data.insert("outputs_cut".to_string(), "true".to_string());
+            }
             data.insert("title".to_string(), title.to_string());
             data.insert("body".to_string(), body.to_string());
             data.insert("thread_id".to_string(), thread_id.to_string());
             // The address is a device's gift link: not logged (GIFT_OPENED_PUSH.md, Privacy).
             info!("[Push] gift_opened tx {tx_hex} devices={}", tokens.len());
-            self.deliver(tokens, &payload, &data, Some(&tx_hex), false).await;
+            self.deliver(tokens, &payload, &data, collapse_id, false).await;
         }
         Ok(())
     }
@@ -5399,21 +5518,29 @@ fn normalize_broadcast_channels(channels: Vec<String>) -> Vec<String> {
 fn normalize_hidden_broadcast_senders(
     map: std::collections::HashMap<String, Vec<String>>,
 ) -> std::collections::HashMap<String, Vec<String>> {
-    let mut channels: Vec<(String, Vec<String>)> = map
-        .into_iter()
-        .map(|(channel, senders)| {
-            let mut s: Vec<String> = senders
+    // Rooms whose names differ only in case or spaces (`Room`, `room `) are one room: their
+    // lists are merged.
+    let mut merged: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (channel, senders) in map {
+        let channel = channel.trim().to_lowercase();
+        if channel.is_empty() || channel.len() > MAX_BROADCAST_CHANNEL_LEN_BYTES {
+            continue;
+        }
+        merged.entry(channel).or_default().extend(
+            senders
                 .into_iter()
                 .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty() && a.len() <= MAX_ADDRESS_LEN_BYTES)
-                .collect();
-            s.sort_unstable();
-            s.dedup();
-            (channel.trim().to_lowercase(), s)
+                .filter(|a| !a.is_empty() && a.len() <= MAX_ADDRESS_LEN_BYTES),
+        );
+    }
+    let mut channels: Vec<(String, Vec<String>)> = merged
+        .into_iter()
+        .map(|(channel, mut senders)| {
+            senders.sort_unstable();
+            senders.dedup();
+            (channel, senders)
         })
-        .filter(|(channel, senders)| {
-            !channel.is_empty() && channel.len() <= MAX_BROADCAST_CHANNEL_LEN_BYTES && !senders.is_empty()
-        })
+        .filter(|(_, senders)| !senders.is_empty())
         .collect();
     // Sorted so the cut is the same on every call.
     channels.sort_unstable();
@@ -5480,6 +5607,40 @@ pub(crate) fn kaposts_key_matches_wallet(kaposts_pubkey: &str, wallet_pubkey: &s
 }
 
 /// x-only form of a KaPosts pubkey hex: drops the `02`/`03` parity byte of a compressed key.
+/// The outputs a `gift_opened` push carries, as JSON, and whether some were left out. A push
+/// holds at most 4 KB, so past `GIFT_OUTPUTS_BUDGET` bytes only the largest outputs that fit are
+/// kept (in the tx's order otherwise).
+fn gift_outputs(
+    outputs: &[(AddressPayload, u64)],
+    address_string: impl Fn(&AddressPayload) -> Option<String>,
+) -> (Vec<serde_json::Value>, bool) {
+    let all: Vec<(String, u64)> = outputs
+        .iter()
+        .filter_map(|(address, amount)| Some((address_string(address)?, *amount)))
+        .collect();
+    // `{"address":"…","amount":"…"},`, in `[…]`.
+    let size = |(address, amount): &(String, u64)| address.len() + amount.to_string().len() + 27;
+    let mut kept: Vec<usize> = (0..all.len()).collect();
+    let cut = all.iter().map(size).sum::<usize>() + 2 > GIFT_OUTPUTS_BUDGET;
+    if cut {
+        kept.sort_by_key(|&i| std::cmp::Reverse(all[i].1));
+        let mut left = GIFT_OUTPUTS_BUDGET - 2;
+        kept.retain(|&i| {
+            let fits = size(&all[i]) <= left;
+            if fits {
+                left -= size(&all[i]);
+            }
+            fits
+        });
+        kept.sort_unstable();
+    }
+    let json = kept
+        .into_iter()
+        .map(|i| serde_json::json!({ "address": all[i].0, "amount": all[i].1.to_string() }))
+        .collect();
+    (json, cut)
+}
+
 fn kaposts_xonly(pubkey: &str) -> String {
     let pk = pubkey.trim().to_lowercase();
     // `get`, not `[2..]`: a 66-byte non-ASCII string would panic the registry thread.
@@ -5617,12 +5778,13 @@ fn normalize_kaposts_blocked(
         return existing.map(|reg| reg.kaposts_blocked_pubkeys.clone()).unwrap_or_default();
     };
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for key in requested {
         let key = key.trim().to_ascii_lowercase();
         let valid = key.bytes().all(|b| b.is_ascii_hexdigit())
             && (key.len() == 64 || (key.len() == 66 && (key.starts_with("02") || key.starts_with("03"))));
         let xonly = kaposts_xonly(&key);
-        if valid && !out.contains(&xonly) {
+        if valid && seen.insert(xonly.clone()) {
             out.push(xonly);
         }
         if out.len() == MAX_KAPOSTS_BLOCKED {
@@ -5943,6 +6105,40 @@ mod tests {
         let mut short = vec!["a".to_string()];
         cap_registration_lists(&mut short, &mut Vec::new(), &mut Vec::new());
         assert_eq!(short, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn hidden_lists_of_one_room_spelled_two_ways_are_merged() {
+        let hidden = std::collections::HashMap::from([
+            ("Room".to_string(), vec!["kaspa:b".to_string()]),
+            ("room ".to_string(), vec!["kaspa:a".to_string(), "kaspa:b".to_string()]),
+        ]);
+        let hidden = normalize_hidden_broadcast_senders(hidden);
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden["room"], vec!["kaspa:a".to_string(), "kaspa:b".to_string()]);
+    }
+
+    #[test]
+    fn a_gift_push_keeps_its_largest_outputs_within_the_budget() {
+        use super::{AddressPayload, GIFT_OUTPUTS_BUDGET, gift_outputs};
+        let name = |address: &AddressPayload| Some(format!("kaspa:{}{:02}", "q".repeat(61), address.payload[0]));
+        let few: Vec<(AddressPayload, u64)> = (0..3u8)
+            .map(|i| (AddressPayload { payload: [i; 33], ..Default::default() }, 100 + i as u64))
+            .collect();
+        let (json, cut) = gift_outputs(&few, name);
+        assert!(!cut);
+        assert_eq!(json.len(), 3);
+        assert_eq!(json[0]["amount"], "100", "the tx's order");
+
+        let many: Vec<(AddressPayload, u64)> = (0..60u8)
+            .map(|i| (AddressPayload { payload: [i; 33], ..Default::default() }, 1_000 + i as u64))
+            .collect();
+        let (json, cut) = gift_outputs(&many, name);
+        assert!(cut);
+        assert!(serde_json::to_string(&json).unwrap().len() <= GIFT_OUTPUTS_BUDGET);
+        assert!(json.len() > 10);
+        assert!(json.iter().any(|o| o["amount"] == "1059"), "the largest is kept");
+        assert!(!json.iter().any(|o| o["amount"] == "1000"), "the smallest is left out");
     }
 
     #[test]

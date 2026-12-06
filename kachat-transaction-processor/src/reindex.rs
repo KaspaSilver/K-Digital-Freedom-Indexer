@@ -177,12 +177,15 @@ pub async fn run(pool: DbPool, queue: mpsc::UnboundedSender<String>) {
 /// Already in one of the processor's tables under this transaction id: indexed, nothing to do.
 /// A recovered row counts only once a worker consumed it - an unconsumed one is queued again
 /// (IDX-038). A delete counts once its tombstone exists (IDX-039). A transaction whose content
-/// the operator removed (`kachat_removed_txs`) is done too: a reindex never brings it back.
-async fn already_indexed(pool: &DbPool, tx_id: &[u8]) -> Result<bool> {
+/// the operator removed (`kachat_removed_txs`) is done too: a reindex never brings it back. Not
+/// a `retraction` (`payload_retracts_only`: a delete, unquote, unvote, unfollow, unblock or room
+/// delete), which is never tombstoned now: one an earlier build tombstoned is applied again.
+async fn already_indexed(pool: &DbPool, tx_id: &[u8], retraction: bool) -> Result<bool> {
     let hit: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM k_contents WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_broadcasts WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_votes WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_follows WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_blocks WHERE transaction_id = $1          UNION ALL SELECT 1 FROM kachat_broadcasts WHERE transaction_id = $1          UNION ALL SELECT 1 FROM kachat_recovered_transactions WHERE transaction_id = $1 AND consumed_at IS NOT NULL          UNION ALL SELECT 1 FROM kachat_delete_tombstones WHERE transaction_id = $1          UNION ALL SELECT 1 FROM kachat_removed_txs WHERE transaction_id = $1          LIMIT 1",
+        "SELECT 1 FROM k_contents WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_broadcasts WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_votes WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_follows WHERE transaction_id = $1          UNION ALL SELECT 1 FROM k_blocks WHERE transaction_id = $1          UNION ALL SELECT 1 FROM kachat_broadcasts WHERE transaction_id = $1          UNION ALL SELECT 1 FROM kachat_recovered_transactions WHERE transaction_id = $1 AND consumed_at IS NOT NULL          UNION ALL SELECT 1 FROM kachat_delete_tombstones WHERE transaction_id = $1          UNION ALL SELECT 1 FROM kachat_removed_txs WHERE transaction_id = $1 AND NOT $2          LIMIT 1",
     )
     .bind(tx_id)
+    .bind(retraction)
     .fetch_optional(pool)
     .await?;
     Ok(hit.is_some())
@@ -221,7 +224,7 @@ async fn walk(pool: &DbPool, queue: &mpsc::UnboundedSender<String>, from_ms: Opt
                 let id = v.transaction_id.as_bytes().to_vec();
                 // Edits, tips, polls and unfollows leave rows the check does not look at (or none
                 // at all): those are queued again, which the guards make harmless.
-                if already_indexed(pool, &id).await? {
+                if already_indexed(pool, &id, crate::k_protocol::payload_retracts_only(&tx.payload)).await? {
                     continue;
                 }
                 // A row stored by an earlier walk but never consumed (a restart mid-drain) is
@@ -260,8 +263,6 @@ async fn walk(pool: &DbPool, queue: &mpsc::UnboundedSender<String>, from_ms: Opt
     Ok(())
 }
 
-/// Once at start: the KaChat transactions of the last hour, queued again. The writes they lead
-/// to are idempotent, so nothing is doubled; anything already indexed is a quick no-op.
 /// Transaction ids the startup catch-up re-queued and a worker has not taken yet.
 static CATCH_UP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
@@ -271,22 +272,40 @@ pub fn take_catch_up(tx_id: &str) -> bool {
     CATCH_UP.lock().map(|mut set| set.remove(tx_id)).unwrap_or(false)
 }
 
+/// The start of a tombstoned payload the catch-up reads, enough to tell a retraction
+/// (`payload_retracts_only`).
+const RETRACTION_HEAD_BYTES: i32 = 1024;
+
+/// Once at start: the KaChat transactions of the last hour, queued again. The writes they lead
+/// to are idempotent, so nothing is doubled; anything already indexed is a quick no-op. A
+/// tombstoned transaction (`kachat_removed_txs`: removed by the operator, or dropped for a
+/// blocked, muted or timed-out sender) is skipped, so a block or timeout that ended before the
+/// restart brings none of it back; a retraction is still queued (see `already_indexed`).
 pub async fn startup_catch_up(pool: &DbPool, queue: mpsc::UnboundedSender<String>) {
     let since = now_ms() - 3_600_000;
     let rows = sqlx::query(
-        "SELECT transaction_id FROM transactions \
-         WHERE block_time > $1 AND payload IS NOT NULL \
-           AND (substr(encode(payload, 'hex'), 1, 16) = '6b636861743a313a' \
-                OR substr(encode(payload, 'hex'), 1, 34) = '636970685f6d73673a313a62636173743a') \
-         ORDER BY block_time",
+        "SELECT t.transaction_id, \
+                CASE WHEN EXISTS (SELECT 1 FROM kachat_removed_txs r WHERE r.transaction_id = t.transaction_id) \
+                     THEN substring(t.payload FROM 1 FOR $2) END AS removed_head \
+         FROM transactions t \
+         WHERE t.block_time > $1 AND t.payload IS NOT NULL \
+           AND (substr(encode(t.payload, 'hex'), 1, 16) = '6b636861743a313a' \
+                OR substr(encode(t.payload, 'hex'), 1, 34) = '636970685f6d73673a313a62636173743a') \
+         ORDER BY t.block_time",
     )
     .bind(since)
+    .bind(RETRACTION_HEAD_BYTES)
     .fetch_all(pool)
     .await;
     match rows {
         Ok(rows) => {
-            let n = rows.len();
+            let (mut queued, mut removed) = (0usize, 0usize);
             for r in rows {
+                let head: Option<Vec<u8>> = r.get("removed_head");
+                if head.is_some_and(|head| !crate::k_protocol::payload_retracts_only(&head)) {
+                    removed += 1;
+                    continue;
+                }
                 let id = hex::encode(r.get::<Vec<u8>, _>("transaction_id"));
                 if let Ok(mut set) = CATCH_UP.lock() {
                     set.insert(id.clone());
@@ -294,9 +313,73 @@ pub async fn startup_catch_up(pool: &DbPool, queue: mpsc::UnboundedSender<String
                 if queue.send(id).is_err() {
                     break;
                 }
+                queued += 1;
             }
-            info!("startup catch-up: {n} KaChat transaction(s) from the last hour queued again");
+            info!(
+                "startup catch-up: {queued} KaChat transaction(s) from the last hour queued again, {removed} tombstoned skipped"
+            );
         }
         Err(e) => warn!("startup catch-up: {e}"),
+    }
+}
+
+/// The restart catch-up against a real Postgres: `KACHAT_TEST_DB=postgres://… cargo test
+/// catch_up -- --ignored`. Uses its own tables in a fresh schema.
+#[cfg(test)]
+mod catch_up_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn catch_up_skips_tombstones_but_not_retractions() {
+        let url = std::env::var("KACHAT_TEST_DB").expect("KACHAT_TEST_DB");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move { sqlx::query("SET search_path TO catch_up_test").execute(conn).await.map(|_| ()) })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        for sql in [
+            "DROP SCHEMA IF EXISTS catch_up_test CASCADE",
+            "CREATE SCHEMA catch_up_test",
+            "CREATE TABLE transactions (transaction_id BYTEA PRIMARY KEY, payload BYTEA, block_time BIGINT)",
+            "CREATE TABLE kachat_removed_txs (transaction_id BYTEA PRIMARY KEY, removed_at BIGINT NOT NULL)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let pk = format!("02{}", "a".repeat(64));
+        let sig = "b".repeat(128);
+        let target = "c".repeat(64);
+        let rows: [(u8, String, bool); 6] = [
+            (1, format!("kchat:1:vote:{pk}:{sig}:{target}:upvote:{pk}"), true),
+            (2, format!("kchat:1:delete:{pk}:{sig}:{target}"), true),
+            (3, format!("kchat:1:vote:{pk}:{sig}:{target}:upvote:{pk}"), false),
+            (4, format!(r#"kchat:1:bcast:kaspa:{{"type":"delete","targetTxId":"{target}"}}"#), true),
+            (5, "kchat:1:bcast:kaspa:hello".to_string(), true),
+            (6, "something else".to_string(), false),
+        ];
+        let now = now_ms();
+        for (n, payload, removed) in &rows {
+            sqlx::query("INSERT INTO transactions VALUES ($1, $2, $3)")
+                .bind(vec![*n; 32])
+                .bind(payload.as_bytes())
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if *removed {
+                sqlx::query("INSERT INTO kachat_removed_txs VALUES ($1, 0)").bind(vec![*n; 32]).execute(&pool).await.unwrap();
+            }
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        startup_catch_up(&pool, tx).await;
+        let mut queued = Vec::new();
+        while let Ok(id) = rx.try_recv() {
+            queued.push(hex::decode(id).unwrap()[0]);
+        }
+        queued.sort();
+        assert_eq!(queued, vec![2, 3, 4]);
     }
 }

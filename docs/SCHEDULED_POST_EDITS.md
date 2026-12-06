@@ -54,6 +54,28 @@ Since 2026-12-05 (docs/AUDIT_2026-12-05.md):
 - **The 50-post quota and the one-row-per-coin rule** count all three forms of the key. They
   are checked and stored in one transaction under a lock on the key.
 
+Since 2026-12-06 (docs/AUDIT_2026-12-05b.md):
+- **A post whose relay answer was unclear stays `submitting`.** After a 5xx or a timeout once the
+  request was sent, the node may have the transaction. The post keeps `submitting`, so a cancel
+  can't succeed while it is published. The next tick checks whether it landed (the key's coins,
+  the indexer's tables, the node's mempool) before sending it again. A post goes back to
+  `scheduled` only when the relay never got it (no connection, 401, 404, 413 or 429). A restart no
+  longer resets `submitting` rows: they are checked the same way. So `submitting` can now last
+  minutes, not seconds.
+- **A post that landed is not failed.** Before calling a post failed because its coins were
+  spent, or on a 422, the same landed check runs. A post whose outcome was unclear gets 10 minutes
+  for the processor to store it.
+- **Retries back off:** 1 minute, doubling, at most 30 minutes. A post still unsent 24 hours
+  after it was due, after at least 5 tries since the webserver started, is marked `failed` with
+  `not sent after N tries since it was due: <last reason>`.
+- **A retry of a txId that is `submitting`** gets 200 with `status: "submitting"`, not 409.
+- **Cancel takes any form of the key** (`x`, `02‖x`, `03‖x`). Cancelling a `submitting` post still
+  answers 404 `NOT_FOUND`; the message says it is being sent. Each author gets one turn per round
+  of a tick, whatever form of the key their posts were scheduled under.
+- **The list proof may travel in headers:** `X-Scheduled-List-Ts` and
+  `X-Scheduled-List-Signature`, so proxies don't log it. `ts` and `signature` in the query still
+  work.
+
 ## How K reads the answers
 
 - Cancel `NOT_FOUND` for a post the indexer held: K checks whether the original's coins are
@@ -74,7 +96,8 @@ Since 2026-12-05 (docs/AUDIT_2026-12-05.md):
    - the relay can't be reached: back to `scheduled` for the next tick.
    - A cancel that lands first wins, and the row is skipped.
 3. A row left `submitting` by a restart mid-relay goes back to `scheduled` when the webserver
-   starts. If it had reached the node, the retry fails instead of sending it twice.
+   starts. If it had reached the node, the retry fails instead of sending it twice. (Changed
+   2026-12-06: such rows stay `submitting` and are checked, see above.)
 4. A `submitting` row counts toward the key's 50-post quota and still holds its coins.
    Clean-up never deletes or empties it.
 5. `GET /api/scheduled-posts` (admin) lists and counts `submitting` too.

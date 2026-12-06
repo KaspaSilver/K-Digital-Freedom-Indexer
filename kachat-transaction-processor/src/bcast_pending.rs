@@ -122,6 +122,7 @@ async fn sweep(pool: &DbPool) -> Result<u64> {
             AND t.payload IS NOT NULL AND t.block_hash IS NOT NULL \
             AND substring(t.payload FROM 1 FOR length($3)) = $3 \
             AND NOT EXISTS (SELECT 1 FROM k_tips k WHERE k.transaction_id = t.transaction_id) \
+            AND NOT EXISTS (SELECT 1 FROM kachat_removed_txs r WHERE r.transaction_id = t.transaction_id) \
          ON CONFLICT (transaction_id) DO NOTHING",
     )
     .bind(now)

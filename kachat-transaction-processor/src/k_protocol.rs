@@ -149,7 +149,9 @@ fn room_switched_on(channel: &str) -> bool {
 /// blocked or muted. Refreshed from `kachat_kaposts_denylist` by the flag task in main.rs.
 /// When an author is on this list the processor skips storing ALL of their content (posts,
 /// replies, quotes, votes, follows, blocks) — matching the KaChat app's "hidden = muted ||
-/// blocked" behavior. Empty = index everyone (public default).
+/// blocked" behavior. What only takes back their own things (deletes, unquotes, unvotes,
+/// unfollows, unblocks) still goes through (`retracts_only`). Empty = index everyone (public
+/// default).
 static KAPOSTS_DENYLIST: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
 
 /// Replace the KaPosts block/mute denylist (values must be lowercase hex pubkeys).
@@ -310,6 +312,36 @@ pub const MAX_BROADCAST_CONTENT_CHARS: usize = 25_000;
 /// on-chain transaction size is the real bound; this is just a generous safety ceiling.
 pub const MAX_BROADCAST_AUDIO_CHARS: usize = 1_000_000;
 
+/// Whether a room message is a voice note, the only kind that gets [`MAX_BROADCAST_AUDIO_CHARS`]:
+/// a JSON message whose `content` is an audio data URL (`data:audio/…`), carrying no more than a
+/// text message's worth of anything else. `data:audio` elsewhere (in a reply's text, in plain
+/// text) is text and gets the text cap.
+pub fn is_audio_message(content: &str) -> bool {
+    fn chars(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::String(s) => s.chars().count(),
+            serde_json::Value::Array(items) => items.iter().map(chars).sum(),
+            serde_json::Value::Object(map) => map.iter().map(|(k, v)| k.chars().count() + chars(v)).sum(),
+            _ => 0,
+        }
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(content.trim()) else {
+        return false;
+    };
+    let Some(serde_json::Value::String(data)) = map.get("content") else {
+        return false;
+    };
+    if !data.get(..11).is_some_and(|head| head.eq_ignore_ascii_case("data:audio/")) {
+        return false;
+    }
+    let other: usize = map
+        .iter()
+        .filter(|(key, _)| key.as_str() != "content")
+        .map(|(key, value)| key.chars().count() + chars(value))
+        .sum();
+    other <= MAX_BROADCAST_CONTENT_CHARS
+}
+
 /// Max characters allowed in a KaChat message body (after the marker). Matches X Premium's
 /// long-post ceiling. Media is blocked by the data-URI/base64 signature checks below (not by
 /// this length), so long-form text is fine while embedded blobs are still rejected.
@@ -325,11 +357,9 @@ pub const MAX_KACHAT_MESSAGE_CHARS: usize = 25_000;
 const MIN_ART_GLYPHS: usize = 30;
 const ART_GLYPH_PERCENT: usize = 30;
 
-/// Base64 picture data without a `data:` prefix: the start of a JPEG, PNG or GIF file, at the
-/// start of a base64 run, and enough of the rest that it can't be a word or a link. Inside a run
-/// the marker is only chance: `/9j/` turns up in about 1 in 200 voice-note parts. Postgres reads
-/// the same pattern (`~`) in the room-image cleanup, so both find the same messages.
-pub const IMAGE_BASE64_PATTERN: &str = "(^|[^A-Za-z0-9+/])(/9j/|iVBORw0KGgo|R0lGOD[dl]h)[A-Za-z0-9+/]{100}";
+/// The start of a JPEG, PNG or GIF file in base64. Postgres reads it (`~`) to pick the stored
+/// room messages the picture cleanup hands to [`carries_image`].
+pub const IMAGE_MARKER_PATTERN: &str = "(/9j/|iVBORw0KGgo|R0lGOD[dl]h)";
 
 /// What the room gates read: the content as sent and, for a JSON message, every string in it
 /// decoded, so a JSON escape (`\/`, `\u002e`) can't hide a picture or a link.
@@ -349,15 +379,54 @@ pub fn gate_texts(content: &str) -> Vec<String> {
     out
 }
 
-/// Whether a room message carries a picture: a `data:image/` URL anywhere (a file message, or one
-/// pasted into a reply's text) or bare base64 picture data. Rooms are text: apps don't show these
-/// pictures, only a wall of characters, so they are never stored.
+/// Whether a room message carries a picture. Rooms are text: apps don't show these pictures, only
+/// a wall of characters, so they are never stored (docs/ROOM_IMAGES.md). A picture is:
+/// - a `data:image/` URL anywhere (a file message, or one pasted into a reply's text);
+/// - a file message whose `mimeType` is `image/…`, whatever its `content` (a raw part);
+/// - bare base64 picture data ([`base64_picture`]).
 pub fn carries_image(content: &str) -> bool {
-    static BASE64: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let base64 = BASE64.get_or_init(|| regex::Regex::new(IMAGE_BASE64_PATTERN).expect("valid pattern"));
-    gate_texts(content)
-        .iter()
-        .any(|text| text.to_ascii_lowercase().contains("data:image/") || base64.is_match(text))
+    fn image_mime(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Array(items) => items.iter().any(image_mime),
+            serde_json::Value::Object(map) => map.iter().any(|(key, v)| {
+                (key == "mimeType"
+                    && v.as_str().is_some_and(|m| m.trim().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("image/"))))
+                    || image_mime(v)
+            }),
+            _ => false,
+        }
+    }
+    let json = serde_json::from_str::<serde_json::Value>(content.trim()).ok();
+    if json.as_ref().is_some_and(image_mime) {
+        return true;
+    }
+    let texts = gate_texts(content);
+    // A JSON message's base64 is read from its strings decoded, not from the text as sent,
+    // where escapes (`\/`, `\n`) cut a voice note's run into pieces that no longer start
+    // with its `;base64,`.
+    let decoded = if json.is_some() { &texts[1..] } else { &texts[..] };
+    texts.iter().any(|text| text.to_ascii_lowercase().contains("data:image/"))
+        || decoded.iter().any(|text| base64_picture(text))
+}
+
+/// Bare base64 picture data: the start of a JPEG, PNG or GIF file ([`IMAGE_MARKER_PATTERN`])
+/// followed by at least 100 more base64 characters, line breaks ignored (MIME wraps base64 at 76).
+/// Anywhere in a base64 run, so a character or two put before it doesn't hide it, except in the
+/// body of a `data:…;base64,` URL (a voice note): there only at the start, because inside a long
+/// run the marker turns up by chance (`/9j/` in about 1 in 200 voice-note parts).
+pub fn base64_picture(text: &str) -> bool {
+    static RUN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static MARKER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let run = RUN.get_or_init(|| regex::Regex::new("[A-Za-z0-9+/]{104,}").expect("valid pattern"));
+    let marker = MARKER.get_or_init(|| regex::Regex::new(IMAGE_MARKER_PATTERN).expect("valid pattern"));
+    let text: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    run.find_iter(&text).any(|m| {
+        let body = m.as_str();
+        let in_data_url = text.as_bytes()[m.start().saturating_sub(8)..m.start()].eq_ignore_ascii_case(b";base64,");
+        marker.find_iter(body).any(|hit| {
+            (hit.start() == 0 || !in_data_url) && body.len() - hit.end() >= 100
+        })
+    })
 }
 
 /// A link to a kasanova site (`cdn.kasanova.io/…`, `kasanova.app`, …), not the bare word. Read
@@ -552,6 +621,49 @@ fn action_sender_pubkey(action: &KActionType) -> Option<&str> {
     }
 }
 
+/// Whether a KaPosts action only takes back something its own sender did: a delete, an unquote,
+/// an unvote, an unfollow or an unblock. These go through for a muted, blocked or timed-out
+/// author ("blocks and deletes stay", ADDRESS_TIMEOUTS.md) and are never tombstoned: dropping
+/// one would keep the author's post, quote, vote, follow or block up for good. Everything else
+/// adds content or reaches someone else (posts, replies, quotes, polls, edits, votes, poll votes,
+/// follows, blocks, tips, profile broadcasts) and stays gated.
+fn retracts_only(action: &KActionType) -> bool {
+    match action {
+        KActionType::Delete(_) | KActionType::Unquote(_) => true,
+        KActionType::Vote(k) => k.vote == "unvote",
+        KActionType::Follow(k) => k.following_action == "unfollow",
+        KActionType::Block(k) => k.blocking_action == "unblock",
+        _ => false,
+    }
+}
+
+/// [`retracts_only`] read from a raw payload (or its first bytes): a KaPosts retraction, or a room
+/// sender delete (`{"type":"delete","targetTxId":…}`, ROOM_MESSAGE_DELETES.md). The restart
+/// catch-up and a reindex skip tombstoned transactions except these, so a retraction tombstoned
+/// by an earlier build is applied again.
+pub fn payload_retracts_only(payload: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(payload);
+    if let Some(rest) = text.strip_prefix("kchat:1:bcast:").or_else(|| text.strip_prefix("ciph_msg:1:bcast:")) {
+        return rest.split_once(':').is_some_and(|(_, content)| is_room_delete(content));
+    }
+    let Some(rest) = text.strip_prefix("kchat:1:") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    match parts[0] {
+        "delete" | "unquote" => true,
+        "vote" => parts.get(4) == Some(&"unvote"),
+        "follow" => parts.get(3) == Some(&"unfollow"),
+        "block" => parts.get(3) == Some(&"unblock"),
+        _ => false,
+    }
+}
+
+/// A room message that is its sender's delete of an earlier message.
+fn is_room_delete(content: &str) -> bool {
+    matches!(crate::push_notify::room_envelope_target(content), Some((kind, _)) if kind == "delete")
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct KBroadcast {
     pub sender_pubkey: String,
@@ -743,6 +855,34 @@ pub struct KFollowRecord {
     pub following_action: String,
     pub followed_user_pubkey: String,
 }
+
+/// `hard_delete_content`: $1 = the post id, $2 = its author. A vote's notification row is keyed
+/// by the vote's own transaction id, so it goes by the votes deleted here.
+const HARD_DELETE_CONTENT_SQL: &str = r#"
+    WITH del_content AS (
+        DELETE FROM k_contents
+        WHERE transaction_id = $1 AND sender_pubkey = $2
+        RETURNING transaction_id
+    ),
+    del_votes AS (
+        DELETE FROM k_votes WHERE post_id = $1 RETURNING transaction_id
+    ),
+    del_polls AS (
+        DELETE FROM k_polls WHERE post_id = $1
+    ),
+    del_poll_votes AS (
+        DELETE FROM k_poll_votes WHERE poll_id = $1
+    ),
+    del_translations AS (
+        DELETE FROM post_translations WHERE post_id = $1
+    ),
+    del_edits AS (
+        DELETE FROM k_edits WHERE post_id = $1
+    )
+    DELETE FROM k_mentions
+    WHERE content_id = $1
+       OR (content_type = 'vote' AND content_id IN (SELECT transaction_id FROM del_votes))
+"#;
 
 pub struct KProtocolProcessor {
     db_pool: DbPool,
@@ -1272,9 +1412,13 @@ impl KProtocolProcessor {
         // Parse K protocol payload
         match self.parse_k_protocol_payload(&cleaned_payload) {
             Ok(action_type) => {
-            // Personal-mode block/mute: drop everything authored by a denylisted pubkey.
+            // Personal-mode block/mute, the address blocklist and timeouts: drop what a denied
+            // author adds, and tombstone it so it stays out once the block or timeout ends. What
+            // only takes back the author's own things (a delete, an unquote, an unvote, an
+            // unfollow, an unblock) goes through, and is never tombstoned.
+            let retraction = retracts_only(&action_type);
             if let Some(pk) = action_sender_pubkey(&action_type) {
-                if is_kaposts_denied(pk) || is_pubkey_blocked(pk) {
+                if !retraction && (is_kaposts_denied(pk) || is_pubkey_blocked(pk)) {
                     tracing::debug!(
                         "Skipping post content from blocked/muted author {} (tx {})",
                         pk, transaction_id
@@ -1282,6 +1426,17 @@ impl KProtocolProcessor {
                     self.tombstone(transaction_id).await;
                     return Ok(());
                 }
+            }
+            // A tombstoned transaction (removed by the operator, or dropped for a denied author)
+            // is never stored, whatever delivers it again: a reindex, the restart catch-up, a
+            // timeout or block that has ended. One check for every kind that stores something.
+            // Other services' kinds (chats, payments, ...) store nothing here: no lookup for them.
+            if !retraction
+                && !matches!(action_type, KActionType::Unknown(_))
+                && self.is_removed(&hex::decode(transaction_id)?).await?
+            {
+                info!("KaPosts tx {} was removed (kachat_removed_txs), not stored again", transaction_id);
+                return Ok(());
             }
             if word_filtered(&action_texts(&action_type)) {
                 info!("KaPosts tx {} not stored: word filter", transaction_id);
@@ -1305,7 +1460,6 @@ impl KProtocolProcessor {
                         return Ok(());
                     }
                     self.save_k_post_to_database(transaction, k_post).await?;
-                    self.drop_if_deleted(transaction, &author).await?;
                 }
                 KActionType::Reply(k_reply) => {
                     let author = k_reply.sender_pubkey.clone();
@@ -1313,7 +1467,6 @@ impl KProtocolProcessor {
                         return Ok(());
                     }
                     self.save_k_reply_to_database(transaction, k_reply).await?;
-                    self.drop_if_deleted(transaction, &author).await?;
                 }
                 KActionType::Vote(k_vote) => {
                     self.save_k_vote_to_database(transaction, k_vote).await?;
@@ -1328,7 +1481,6 @@ impl KProtocolProcessor {
                         return Ok(());
                     }
                     self.save_k_quote_to_database(transaction, k_quote).await?;
-                    self.drop_if_deleted(transaction, &author).await?;
                 }
                 KActionType::Follow(k_follow) => {
                     self.process_k_follow_in_database(transaction, k_follow)
@@ -1353,7 +1505,6 @@ impl KProtocolProcessor {
                     }
                     self.process_k_poll_in_database(transaction, k_poll)
                         .await?;
-                    self.drop_if_deleted(transaction, &author).await?;
                 }
                 KActionType::PollVote(k_pollvote) => {
                     self.process_k_pollvote_in_database(transaction, k_pollvote)
@@ -1459,7 +1610,7 @@ impl KProtocolProcessor {
         }
 
         // Audio broadcasts (base64 voice envelopes) get a much larger cap than text/reply ones.
-        let is_audio = content.to_ascii_lowercase().contains("data:audio");
+        let is_audio = is_audio_message(content);
         let max_content = if is_audio {
             MAX_BROADCAST_AUDIO_CHARS
         } else {
@@ -1493,7 +1644,11 @@ impl KProtocolProcessor {
         }
 
         let transaction_id_bytes = hex::decode(transaction_id)?;
-        if self.is_removed(&transaction_id_bytes).await? {
+        // A sender's delete of their own message (ROOM_MESSAGE_DELETES.md) only takes back what
+        // they sent: it goes through for a blocked or timed-out sender and is never tombstoned,
+        // as a KaPosts delete is (`retracts_only`).
+        let own_delete = is_room_delete(content);
+        if !own_delete && self.is_removed(&transaction_id_bytes).await? {
             info!("Broadcast {} was removed by the operator, not stored again", transaction_id);
             return Ok(BcastOutcome::Done);
         }
@@ -1581,8 +1736,9 @@ impl KProtocolProcessor {
             },
         };
 
-        // Address blocklist: a blocked sender's room messages and game stamps are never stored.
-        if is_address_blocked(&sender_address) {
+        // Address blocklist and timeouts: a blocked sender's room messages and game stamps are
+        // never stored. Their deletes of their own messages are (see `own_delete`).
+        if is_address_blocked(&sender_address) && !own_delete {
             debug!("Broadcast {} from blocked address {} not stored", transaction_id, sender_address);
             self.tombstone(transaction_id).await;
             return Ok(BcastOutcome::Done);
@@ -1916,10 +2072,6 @@ impl KProtocolProcessor {
         // notifies the people who asked to hear about this author (PUSH_EXTENSIONS.md §3a).
         let inserted;
 
-        if self.is_removed(&transaction_id_bytes).await? {
-            info!("Post {} was removed by the operator, not stored again", transaction_id);
-            return Ok(());
-        }
         // Every check passed: claim the signature in the transaction the post is written in.
         let Some(mut db_tx) = self.begin_claimed(&k_post.sender_signature, transaction_id).await? else {
             return Ok(());
@@ -2102,6 +2254,11 @@ impl KProtocolProcessor {
             }
         }
         db_tx.commit().await?;
+        // Its author's delete may have come on another worker meanwhile: dropped, no pushes. A
+        // re-delivered post (nothing stored now) pushes nothing either.
+        if self.drop_if_deleted(transaction, &k_post.sender_pubkey).await? || !inserted {
+            return Ok(());
+        }
         Self::notify_mentions(
             &k_post.sender_pubkey,
             &k_post.mentioned_pubkeys,
@@ -2110,13 +2267,11 @@ impl KProtocolProcessor {
             transaction_id,
         );
         // §3a: a new top-level post notifies the devices watching this author (the bell).
-        if inserted {
-            crate::push_notify::notify_kaposts_new_post(
-                &k_post.sender_pubkey,
-                &k_post.base64_encoded_message,
-                transaction_id,
-            );
-        }
+        crate::push_notify::notify_kaposts_new_post(
+            &k_post.sender_pubkey,
+            &k_post.base64_encoded_message,
+            transaction_id,
+        );
         Ok(())
     }
 
@@ -2167,10 +2322,9 @@ impl KProtocolProcessor {
         // Extract hashtags from the message
         let hashtags = extract_hashtags_from_base64(&k_reply.base64_encoded_message);
 
-        if self.is_removed(&transaction_id_bytes).await? {
-            info!("Reply {} was removed by the operator, not stored again", transaction_id);
-            return Ok(());
-        }
+        // Whether this call stored the reply (false for a re-delivered tx): only a new one pushes.
+        let inserted;
+
         // Every check passed: claim the signature in the transaction the reply is written in.
         let Some(mut db_tx) = self.begin_claimed(&k_reply.sender_signature, transaction_id).await? else {
             return Ok(());
@@ -2199,6 +2353,7 @@ impl KProtocolProcessor {
                 .execute(&mut *db_tx)
                 .await?;
 
+                inserted = result.rows_affected() > 0;
                 if result.rows_affected() == 0 {
                     info!(
                         "Reply transaction {} already exists, skipping",
@@ -2234,6 +2389,7 @@ impl KProtocolProcessor {
                 .execute(&mut *db_tx)
                 .await?;
 
+                inserted = result.rows_affected() > 0;
                 if result.rows_affected() == 0 {
                     info!(
                         "Reply transaction {} already exists, skipping",
@@ -2296,6 +2452,7 @@ impl KProtocolProcessor {
                 .execute(&mut *db_tx)
                 .await?;
 
+                inserted = result.rows_affected() > 0;
                 if result.rows_affected() == 0 {
                     info!(
                         "Reply transaction {} already exists, skipping",
@@ -2338,6 +2495,7 @@ impl KProtocolProcessor {
                 .execute(&mut *db_tx)
                 .await?;
 
+                inserted = result.rows_affected() > 0;
                 if result.rows_affected() == 0 {
                     info!(
                         "Reply transaction {} already exists, skipping",
@@ -2355,6 +2513,11 @@ impl KProtocolProcessor {
             }
         }
         db_tx.commit().await?;
+        // Its author's delete may have come on another worker meanwhile: dropped, no pushes. A
+        // re-delivered reply (nothing stored now) pushes nothing either.
+        if self.drop_if_deleted(transaction, &k_reply.sender_pubkey).await? || !inserted {
+            return Ok(());
+        }
         // KaPosts push: notify the parent post's author of the reply.
         let parent_author = self.content_author_pubkey(&k_reply.post_id).await;
         Self::notify_mentions(
@@ -2434,10 +2597,9 @@ impl KProtocolProcessor {
         // Extract hashtags from the message
         let hashtags = extract_hashtags_from_base64(&k_quote.base64_encoded_message);
 
-        if self.is_removed(&transaction_id_bytes).await? {
-            info!("Quote {} was removed by the operator, not stored again", transaction_id);
-            return Ok(());
-        }
+        // Whether this call stored the quote (false for a re-delivered tx): only a new one pushes.
+        let inserted;
+
         // Every check passed: claim the signature in the transaction the quote is written in.
         let Some(mut db_tx) = self.begin_claimed(&k_quote.sender_signature, transaction_id).await? else {
             return Ok(());
@@ -2471,6 +2633,7 @@ impl KProtocolProcessor {
             .execute(&mut *db_tx)
             .await?;
 
+            inserted = result.rows_affected() > 0;
             if result.rows_affected() == 0 {
                 info!(
                     "Quote transaction {} already exists, skipping",
@@ -2516,6 +2679,7 @@ impl KProtocolProcessor {
             .execute(&mut *db_tx)
             .await?;
 
+            inserted = result.rows_affected() > 0;
             if result.rows_affected() == 0 {
                 info!(
                     "Quote transaction {} already exists, skipping",
@@ -2532,6 +2696,11 @@ impl KProtocolProcessor {
             }
         }
         db_tx.commit().await?;
+        // Its author's delete may have come on another worker meanwhile: dropped, no pushes. A
+        // re-delivered quote (nothing stored now) pushes nothing either.
+        if self.drop_if_deleted(transaction, &k_quote.sender_pubkey).await? || !inserted {
+            return Ok(());
+        }
         // KaPosts push: notify the quoted post's author of the quote/repost.
         if let Some(target) = self.content_author_pubkey(&k_quote.content_id).await {
             let snippet =
@@ -3252,29 +3421,19 @@ impl KProtocolProcessor {
         Ok(())
     }
 
-    /// Hard-delete the content row plus its votes and mentions in one statement. Replies TO the
-    /// post and quotes OF it are left in place (their authors own them); their counts recompute
-    /// live and a quote whose target is gone renders without the embed. k_hashtags cascade on
-    /// the k_contents delete. Data-modifying CTEs all execute regardless of reference. Returns the
-    /// mention rows removed.
+    /// Hard-delete the content row and everything that hangs off it in one statement: its votes
+    /// and their "liked your post" notification rows, its own mention rows, a poll's options and
+    /// votes, its cached translations and its edits. Replies TO the post and quotes OF it are left
+    /// in place (their authors own them); their counts recompute live and a quote whose target is
+    /// gone renders without the embed. k_hashtags cascade on the k_contents delete. Data-modifying
+    /// CTEs all execute regardless of reference. Callers have checked that `author` wrote the
+    /// post. Returns the mention rows removed.
     async fn hard_delete_content(&self, post_id: &[u8], author: &[u8]) -> Result<u64> {
-        let deleted = sqlx::query(
-            r#"
-            WITH del_content AS (
-                DELETE FROM k_contents
-                WHERE transaction_id = $1 AND sender_pubkey = $2
-                RETURNING transaction_id
-            ),
-            del_votes AS (
-                DELETE FROM k_votes WHERE post_id = $1 RETURNING id
-            )
-            DELETE FROM k_mentions WHERE content_id = $1
-            "#,
-        )
-        .bind(post_id)
-        .bind(author)
-        .execute(&self.db_pool)
-        .await?;
+        let deleted = sqlx::query(HARD_DELETE_CONTENT_SQL)
+            .bind(post_id)
+            .bind(author)
+            .execute(&self.db_pool)
+            .await?;
         Ok(deleted.rows_affected())
     }
 
@@ -3298,13 +3457,15 @@ impl KProtocolProcessor {
     /// Asked again AFTER saving: a delete processed at the same moment on another worker may
     /// have looked for the post before it was saved. One of the two always sees the other's
     /// write (each writes, then reads), so the post never survives its own author's delete.
-    async fn drop_if_deleted(&self, transaction: &Transaction, author_hex: &str) -> Result<()> {
+    /// True when the post was dropped: its pushes must not go out (they are sent after this).
+    async fn drop_if_deleted(&self, transaction: &Transaction, author_hex: &str) -> Result<bool> {
         if self.deleted_by_author(transaction, author_hex).await? {
             let post_id = hex::decode(&transaction.transaction_id)?;
             let author = hex::decode(author_hex)?;
             self.hard_delete_content(&post_id, &author).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Process a poll (§5.9). A poll IS a post: the question is stored in `k_contents` with
@@ -3393,10 +3554,6 @@ impl KProtocolProcessor {
         let sender_pubkey_bytes = hex::decode(&k_poll.sender_pubkey)?;
         let sender_signature_bytes = hex::decode(&k_poll.sender_signature)?;
 
-        if self.is_removed(&transaction_id_bytes).await? {
-            info!("Poll {} was removed by the operator, not stored again", transaction_id);
-            return Ok(());
-        }
         // Every check passed: claim the signature in the transaction the poll is written in.
         let Some(mut db_tx) = self.begin_claimed(&k_poll.sender_signature, transaction_id).await? else {
             return Ok(());
@@ -3422,6 +3579,7 @@ impl KProtocolProcessor {
         if inserted.rows_affected() == 0 {
             db_tx.commit().await?;
             info!("Poll {} already indexed, skipping", transaction_id);
+            self.drop_if_deleted(transaction, &k_poll.sender_pubkey).await?;
             return Ok(());
         }
 
@@ -3463,6 +3621,10 @@ impl KProtocolProcessor {
         db_tx.commit().await?;
 
         info!("Saved poll {} with {} options", transaction_id, decoded_options.len());
+        // Its author's delete may have come on another worker meanwhile: dropped, no push.
+        if self.drop_if_deleted(transaction, &k_poll.sender_pubkey).await? {
+            return Ok(());
+        }
         // §3a: a poll is a top-level post too; notify the devices watching this author. (A
         // duplicate delivery returned above, so this fires once per poll.)
         crate::push_notify::notify_kaposts_new_post(
@@ -3639,6 +3801,11 @@ impl KProtocolProcessor {
             if FEATURE_KAPOSTS.load(std::sync::atomic::Ordering::Relaxed) {
                 self.tombstone(transaction_id).await;
             }
+            return Ok(BcastOutcome::Done);
+        }
+        // So must a tombstoned one (live, process_k_transaction has checked it already).
+        if matches!(mode, BcastMode::Retry(_)) && self.is_removed(&hex::decode(transaction_id)?).await? {
+            info!("Tip {} was removed (kachat_removed_txs), not stored again", transaction_id);
             return Ok(BcastOutcome::Done);
         }
 
@@ -4508,6 +4675,24 @@ mod broadcast_channel_tests {
         // A picture hidden behind JSON escapes is still found.
         let escaped = format!(r#"{{"type":"reply","text":"\/9j\/4AAQSkZJRgABAQAAAQABAAD{}"}}"#, "A".repeat(120));
         assert!(carries_image(&escaped), "{escaped}");
+        // A base64 character or two before the marker, MIME line breaks, a raw image part.
+        let jpeg_body = format!("4AAQSkZJRgABAQAAAQABAAD{}", "A".repeat(120));
+        for content in [
+            format!("x/9j/{jpeg_body}"),
+            format!("look: Ab+/9j/{jpeg_body}"),
+            format!(r#"{{"type":"reply","text":"QQ/9j/{jpeg_body}"}}"#),
+            format!("/9j/4AAQSkZJRgABAQAAAQABAAD{}\r\n{}\r\n{}", "A".repeat(49), "B".repeat(76), "C".repeat(40)),
+            format!(r#"{{"type":"reply","text":"/9j/4AAQ{}\n{}\n{}"}}"#, "A".repeat(68), "B".repeat(76), "C".repeat(40)),
+            r#"{"type":"file","name":"photo-2of6.jpg","mimeType":"image/jpeg","mediaPart":{"id":"ab","index":2,"count":6},"content":"AAAA"}"#.to_string(),
+            r#"{"type":"file","mimeType":"IMAGE\/png","content":"AAAA"}"#.to_string(),
+            format!(r#"{{"type":"file","mimeType":"application/octet-stream","content":"data:application/octet-stream;base64,/9j/{jpeg_body}"}}"#),
+        ] {
+            assert!(carries_image(&content), "{content}");
+        }
+        // A voice note's own line breaks don't move the chance marker to a run start.
+        let wrapped = format!("data:audio/webm;base64,GkXf{}\\r\\n{}/9j/{}", "Q".repeat(72), "Q".repeat(20), "Z".repeat(150));
+        assert!(!carries_image(&format!(r#"{{"type":"file","mimeType":"audio/webm","content":"{wrapped}"}}"#)));
+        assert!(!carries_image("data: a text that says /9j/ and image is a word"));
         let dotted = r#"{"type":"reply","text":"go to kasanova\u002eapp"}"#;
         assert!(!has_kasanova_link(dotted));
         assert!(gate_texts(dotted).iter().any(|t| has_kasanova_link(t)));
@@ -4871,5 +5056,148 @@ mod room_delete_tests {
         assert_eq!(store(&p, 16, "kplay-arcade", "alice", stamp).await, Some(true));
         assert_eq!(store(&p, 17, "kplay-arcade", "alice", &del(16)).await, None);
         assert_eq!(stored(&p).await, [4, 5, 7, 10, 11, 12, 13, 14, 15, 16]);
+    }
+}
+
+#[cfg(test)]
+mod retraction_tests {
+    use super::*;
+
+    fn parsed(payload: &str) -> KActionType {
+        // The parser keeps no state; the pool is never connected.
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/none").unwrap();
+        KProtocolProcessor::new(pool).parse_k_protocol_payload(payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_retractions_pass_a_denied_author() {
+        let (pk, sig, id) = ("02".to_string() + &"a".repeat(64), "b".repeat(128), "c".repeat(64));
+        let cases = [
+            (format!("kchat:1:delete:{pk}:{sig}:{id}"), true),
+            (format!("kchat:1:unquote:{pk}:{sig}:{id}"), true),
+            (format!("kchat:1:vote:{pk}:{sig}:{id}:unvote:{pk}"), true),
+            (format!("kchat:1:follow:{pk}:{sig}:unfollow:{pk}"), true),
+            (format!("kchat:1:block:{pk}:{sig}:unblock:{pk}"), true),
+            (format!("kchat:1:vote:{pk}:{sig}:{id}:upvote:{pk}"), false),
+            (format!("kchat:1:vote:{pk}:{sig}:{id}:downvote:{pk}"), false),
+            (format!("kchat:1:follow:{pk}:{sig}:follow:{pk}"), false),
+            (format!("kchat:1:block:{pk}:{sig}:block:{pk}"), false),
+            (format!("kchat:1:post:{pk}:{sig}:aGk=:[]"), false),
+            (format!("kchat:1:reply:{pk}:{sig}:{id}:aGk=:[]"), false),
+            (format!("kchat:1:quote:{pk}:{sig}:{id}:aGk=:{pk}"), false),
+            (format!("kchat:1:edit:{pk}:{sig}:{id}:aGk=:[]"), false),
+            (format!("kchat:1:poll:{pk}:{sig}:aGk=:YQ==,Yg==:1:[]"), false),
+            (format!("kchat:1:pollvote:{pk}:{sig}:{id}:1"), false),
+            (format!("kchat:1:broadcast:{pk}:{sig}:aGk=::aGk="), false),
+        ];
+        for (payload, retraction) in &cases {
+            assert_eq!(retracts_only(&parsed(payload)), *retraction, "{payload}");
+            assert_eq!(payload_retracts_only(payload.as_bytes()), *retraction, "{payload}");
+        }
+        // The catch-up reads only the start of a tombstoned payload.
+        let long = format!("kchat:1:vote:{pk}:{sig}:{id}:unvote:{pk}");
+        assert!(payload_retracts_only(&long.as_bytes()[..long.len() - 10]));
+        // Room messages: a sender delete only.
+        let del = format!(r#"kchat:1:bcast:kaspa:{{"type":"delete","targetTxId":"{id}"}}"#);
+        assert!(payload_retracts_only(del.as_bytes()));
+        assert!(payload_retracts_only(del.replacen("kchat:1:", "ciph_msg:1:", 1).as_bytes()));
+        for other in [
+            format!(r#"kchat:1:bcast:kaspa:{{"type":"edit","targetTxId":"{id}","text":"x"}}"#),
+            format!(r#"kchat:1:bcast:kaspa:{{"type":"delete","targetTxId":"nope"}}"#),
+            "kchat:1:bcast:kaspa:hello".to_string(),
+            "kchat:1:comm:whatever".to_string(),
+            "k:1:delete:x".to_string(),
+        ] {
+            assert!(!payload_retracts_only(other.as_bytes()), "{other}");
+        }
+    }
+
+    #[test]
+    fn only_a_voice_note_gets_the_audio_cap() {
+        let voice = r#"{"type":"file","name":"voice.webm","mimeType":"audio/webm","content":"DATA:audio/webm;base64,GkXf"}"#;
+        assert!(is_audio_message(voice));
+        for text in [
+            "data:audio is what I typed".to_string(),
+            r#"{"type":"reply","text":"data:audio/webm;base64,AAAA"}"#.to_string(),
+            r#"{"type":"file","content":"see data:audio/webm"}"#.to_string(),
+            // A voice note carrying a long text besides its audio.
+            format!(r#"{{"type":"file","content":"data:audio/webm;base64,GkXf","text":"{}"}}"#, "a".repeat(MAX_BROADCAST_CONTENT_CHARS + 1)),
+        ] {
+            assert!(!is_audio_message(&text), "{text}");
+        }
+    }
+}
+
+/// What an author delete removes, against a real Postgres: `KACHAT_TEST_DB=postgres://… cargo
+/// test author_delete -- --ignored`. Uses its own tables in a fresh schema.
+#[cfg(test)]
+mod author_delete_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn author_delete_takes_what_hangs_off_the_post() {
+        let url = std::env::var("KACHAT_TEST_DB").expect("KACHAT_TEST_DB");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO author_delete_test").execute(conn).await.map(|_| ())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        for sql in [
+            "DROP SCHEMA IF EXISTS author_delete_test CASCADE",
+            "CREATE SCHEMA author_delete_test",
+            "CREATE TABLE k_contents (transaction_id BYTEA PRIMARY KEY, sender_pubkey BYTEA NOT NULL)",
+            "CREATE TABLE k_votes (id BIGSERIAL, transaction_id BYTEA PRIMARY KEY, post_id BYTEA NOT NULL)",
+            "CREATE TABLE k_polls (post_id BYTEA PRIMARY KEY)",
+            "CREATE TABLE k_poll_votes (transaction_id BYTEA PRIMARY KEY, poll_id BYTEA NOT NULL)",
+            "CREATE TABLE post_translations (post_id BYTEA NOT NULL, target_lang TEXT NOT NULL)",
+            "CREATE TABLE k_edits (transaction_id BYTEA PRIMARY KEY, post_id BYTEA NOT NULL)",
+            "CREATE TABLE k_mentions (id BIGSERIAL, content_id BYTEA NOT NULL, content_type TEXT NOT NULL)",
+            // Post 1 by author A (with everything), post 2 by A (untouched).
+            "INSERT INTO k_contents VALUES ('\\x01', '\\x0a'), ('\\x02', '\\x0a')",
+            "INSERT INTO k_votes (transaction_id, post_id) VALUES ('\\x11', '\\x01'), ('\\x12', '\\x02')",
+            "INSERT INTO k_polls VALUES ('\\x01'), ('\\x02')",
+            "INSERT INTO k_poll_votes VALUES ('\\x21', '\\x01'), ('\\x22', '\\x02')",
+            "INSERT INTO post_translations VALUES ('\\x01', 'de'), ('\\x02', 'de')",
+            "INSERT INTO k_edits VALUES ('\\x31', '\\x01'), ('\\x32', '\\x02')",
+            "INSERT INTO k_mentions (content_id, content_type) VALUES ('\\x01', 'post'), ('\\x11', 'vote'), \
+             ('\\x02', 'post'), ('\\x12', 'vote'), ('\\x41', 'follow')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let p = KProtocolProcessor::new(pool);
+        assert_eq!(p.hard_delete_content(&[1], &[0x0a]).await.unwrap(), 2);
+        for (table, left) in [
+            ("k_contents", vec![vec![2u8]]),
+            ("k_votes", vec![vec![0x12]]),
+            ("k_polls", vec![vec![2]]),
+            ("k_poll_votes", vec![vec![0x22]]),
+            ("k_edits", vec![vec![0x32]]),
+        ] {
+            let column = match table {
+                "k_polls" => "post_id",
+                _ => "transaction_id",
+            };
+            let rows: Vec<Vec<u8>> = sqlx::query_scalar(&format!("SELECT {column} FROM {table} ORDER BY 1"))
+                .fetch_all(&p.db_pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, left, "{table}");
+        }
+        let translations: Vec<Vec<u8>> = sqlx::query_scalar("SELECT post_id FROM post_translations")
+            .fetch_all(&p.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(translations, vec![vec![2u8]]);
+        let mentions: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_id FROM k_mentions ORDER BY id")
+            .fetch_all(&p.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(mentions, vec![vec![2u8], vec![0x12], vec![0x41]]);
     }
 }

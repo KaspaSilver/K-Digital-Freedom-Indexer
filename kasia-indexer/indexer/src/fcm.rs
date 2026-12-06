@@ -287,8 +287,10 @@ impl FcmClient {
         match code.as_deref() {
             // Token gone: app uninstalled or token rotated.
             Some("UNREGISTERED") | Some("NOT_FOUND") => Err(FcmError::Unregistered),
-            // Malformed token / wrong sender.
-            Some("INVALID_ARGUMENT") | Some("SENDER_ID_MISMATCH") => Err(FcmError::InvalidToken),
+            // Wrong sender, or a malformed token. INVALID_ARGUMENT also covers a bad message (one
+            // too large, say): only one naming the registration token is the token's fault.
+            Some("SENDER_ID_MISMATCH") => Err(FcmError::InvalidToken),
+            Some("INVALID_ARGUMENT") if names_token(parsed.as_ref()) => Err(FcmError::InvalidToken),
             // 401/403 → credential/permission issue.
             _ if status == 401 || status == 403 => Err(FcmError::Auth(format!(
                 "status={status} reason={status_str:?}"
@@ -362,6 +364,15 @@ fn android_config(
             channel_id: android_channel_id.map(|c| c.to_string()),
         }),
     }
+}
+
+/// Whether an FCM error blames the registration token (its message names it).
+fn names_token(error: Option<&serde_json::Value>) -> bool {
+    error
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .is_some_and(|m| m.to_ascii_lowercase().contains("registration token"))
 }
 
 #[cfg(test)]

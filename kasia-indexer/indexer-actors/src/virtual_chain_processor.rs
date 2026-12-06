@@ -38,7 +38,7 @@ use indexer_db::processing::pending_senders::{
 use indexer_db::processing::tx_id_to_acceptance::{
     AcceptanceKey, Action, LookupOutput, TxIDToAcceptancePartition,
 };
-use indexer_db::processing::gift_outpoints::GiftOutpointPartition;
+use indexer_db::processing::gift_outpoints::{GiftCoin, GiftOutpointPartition};
 use indexer_db::processing::watched_outpoints::{WatchedOutpointKey, WatchedOutpointPartition};
 use indexer_db::{AddressPayload, IntoBytes, PartitionId, TryFromBytes};
 use kaspa_consensus_core::BlueWorkType;
@@ -115,7 +115,15 @@ pub struct VirtualProcessor {
     /// kept until it commits, as for `taken_coinbase`.
     #[builder(default)]
     taken_gift_spends: RefCell<HashMap<[u8; 32], Vec<GiftPushEvent>>>,
+    /// The gift coins removed for spends each recent chain block accepted, newest last: a reorg
+    /// that removes the block puts them back, so the spend that wins finds its coin. In memory
+    /// only; reorgs are shallow.
+    #[builder(default)]
+    removed_gift_coins: RefCell<VecDeque<([u8; 32], Vec<(WatchedOutpointKey, GiftCoin)>)>>,
 }
+
+/// How many chain blocks' removed gift coins are kept for a reorg.
+const REMOVED_GIFT_COINS_BLOCKS: usize = 1_000;
 
 struct State {
     shared_state: StateShared,
@@ -658,6 +666,18 @@ impl VirtualProcessor {
             return Ok(());
         };
         let daa = state_shared.processed_blocks.get(&block).unwrap().0;
+        // Kept in the list: a retried write transaction puts them back again.
+        if let Some((_, coins)) = self
+            .removed_gift_coins
+            .borrow()
+            .iter()
+            .find(|(hash, _)| *hash == block)
+        {
+            for (key, coin) in coins {
+                self.gift_outpoint_partition.insert_wtx(wtx, key, coin);
+            }
+            debug!(count = coins.len(), "Put back the gift coins of a removed chain block");
+        }
 
         for tx_id in tracked_tx_ids.as_ref() {
             let key = self
@@ -689,6 +709,7 @@ impl VirtualProcessor {
         state: &StateShared,
     ) -> anyhow::Result<()> {
         let mut tracked_tx_ids = Vec::new();
+        let mut removed_gift_coins = Vec::new();
         let block_hash = block.accepting_block_hash.as_bytes();
         let daa = state.processed_blocks.get(&block_hash).unwrap().0;
         for tx in &block.accepted_transaction_ids {
@@ -709,13 +730,14 @@ impl VirtualProcessor {
                     continue;
                 };
                 for (tx_id, index) in &gift.spent {
-                    self.gift_outpoint_partition.remove_wtx(
-                        wtx,
-                        &WatchedOutpointKey {
-                            tx_id: *tx_id,
-                            index: (*index).into(),
-                        },
-                    );
+                    let key = WatchedOutpointKey {
+                        tx_id: *tx_id,
+                        index: (*index).into(),
+                    };
+                    if let Some(coin) = self.gift_outpoint_partition.get_wtx(wtx, &key)? {
+                        removed_gift_coins.push((key, coin));
+                    }
+                    self.gift_outpoint_partition.remove_wtx(wtx, &key);
                 }
             }
             let Some(key) = self
@@ -752,6 +774,15 @@ impl VirtualProcessor {
         }
         self.accepting_block_to_tx_id_partition
             .insert_wtx(wtx, &block_hash, &tracked_tx_ids);
+        if !removed_gift_coins.is_empty() {
+            // A retried write transaction replaces the block's entry.
+            let mut removed = self.removed_gift_coins.borrow_mut();
+            removed.retain(|(hash, _)| *hash != block_hash);
+            if removed.len() >= REMOVED_GIFT_COINS_BLOCKS {
+                removed.pop_front();
+            }
+            removed.push_back((block_hash, removed_gift_coins));
+        }
 
         Ok(())
     }
@@ -922,9 +953,10 @@ impl VirtualProcessor {
         let alt = self.tx_alt_receiver_partition.get(tx_id)?;
         let receiver = match alt {
             Some(alt) if key.receiver == *sender && alt.receiver != *sender => alt.receiver,
-            // On the sender's change with no alt noted (a later copy of a resolved tx): the real
-            // receiver is unknown here, so the record is kept.
-            None if key.receiver == *sender => return Ok(true),
+            // On the sender's change with no alt noted: a later copy of a resolved tx (a tx with
+            // no other output notes its own receiver). The real receiver is unknown here, so the
+            // first copy's decision stands: dropped copies are remembered, kept ones stay kept.
+            None if key.receiver == *sender => return Ok(!crate::is_blocked_tx(tx_id)),
             _ => key.receiver,
         };
         let address_allows = crate::personal_allows(Some(sender), &receiver);
@@ -995,9 +1027,9 @@ impl VirtualProcessor {
             }
             self.tx_alt_receiver_partition.remove_wtx(&mut wtx, &tx_id);
             if wtx.commit()?.is_ok() {
+                // Another block can carry the same tx, with its sender unknown then.
+                crate::remember_blocked_tx(tx_id);
                 if blocked {
-                    // Another block can carry the same tx, with its sender unknown then.
-                    crate::remember_blocked_tx(tx_id);
                     debug!(tx_id = %tx_id.to_hex_64(), "Dropped a blocked sender's record");
                 } else {
                     debug!(tx_id = %tx_id.to_hex_64(), "Dropped a record personal mode doesn't keep");
@@ -1751,6 +1783,13 @@ mod resolution_tests {
         assert_eq!(event.tx_id, [0xa2; 32]);
         assert!(h.keys("gift_outpoints").is_empty(), "the spent coin is forgotten");
         assert!(h.gifts.try_recv().is_err());
+
+        // A reorg removes the accepting block: the coin is back for the spend that wins.
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.handle_vcc_removal(&mut wtx, &RpcHash::from_bytes(accepting), &state)
+            .unwrap();
+        wtx.commit().unwrap().unwrap();
+        assert_eq!(h.keys("gift_outpoints"), vec![coin.as_bytes().to_vec()]);
     }
 
     #[test]

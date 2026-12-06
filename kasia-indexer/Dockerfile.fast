@@ -6,6 +6,9 @@ RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static curl
 FROM pre-builder AS builder
 WORKDIR /usr/src/build
 
+# The sources (and, with target removed from .dockerignore, the host's cached target dir).
+COPY . .
+
 RUN cargo build --release
 RUN cp /usr/src/build/target/release/indexer /usr/src/indexer
 
@@ -14,5 +17,12 @@ FROM alpine:3.20
 WORKDIR /usr/src
 
 COPY --from=builder /usr/src/indexer .
+
+# Run unprivileged. /app/data (KASIA_INDEXER_DB_ROOT in docker-compose.yaml) is created owned by
+# that user, so a fresh named volume mounted there is writable. A volume first created by an older
+# image that ran as root needs `chown -R 10001:10001` once.
+RUN addgroup -S -g 10001 kasia && adduser -S -D -H -u 10001 -G kasia kasia \
+    && mkdir -p /app/data && chown kasia:kasia /app/data
+USER kasia
 
 CMD ["./indexer"]

@@ -40,12 +40,15 @@ send that device one push:
 - `address`: the gift address it spent from
 - `taken`: the sompi it spent from that address (sum of those inputs), as a string
 - `outputs`: `[{"address": "kaspa:q...", "amount": "500000000"}, ...]`, every output of the
-  transaction (amounts as strings)
+  transaction (amounts as strings). A push holds at most 4 KB: when the outputs take more than
+  2,500 bytes, only the largest that fit are sent (in the transaction's order) and the push also
+  carries `outputs_cut: true` (`"true"` in FCM and Web Push data).
 - `aps`: `alert` title "Kaspa gift", body "Your gift was opened.", `mutable-content: 1`,
   `thread-id: "gifts"`, sound unless the device turned sound off (`notify_sound`), the device's
   badge as for any other push. K's notification extension rewrites the words (who opened it, how
   much, gift or invite) and silences a take-back.
-- `apns-collapse-id`: the `tx_id`.
+- `apns-collapse-id`: the `tx_id`. When one transaction opens two or more links, none is set,
+  so one link's push doesn't replace another's.
 
 Rules:
 - Only once per (device, address): the first accepted spend of the address's largest coin. A
@@ -84,8 +87,14 @@ Built as asked, with these details:
   `gift_addresses`, it also looks the addresses up in the node's UTXO index, once at once and once
   30 s later. This needs the node to run with `--utxoindex` (the KaChat node does). Without it,
   only links paid after registering are matched.
+  - One worker does the lookups, one at a time, from a queue of 64; a full queue skips the lookup.
+  - An address looked up in the last 10 minutes isn't looked up again (a heartbeat resending the
+    same list costs nothing).
+  - An address holding more than 50 coins is no gift link: its coins aren't recorded.
 - **Where it's kept:** the coins sit in a new `gift_outpoints` partition until their spend is
-  accepted, or until no device lists the address any more.
+  accepted, or until no device lists the address any more. If a reorg takes the accepting block
+  away, the coins come back. A push already sent stays sent, and its device no longer lists the
+  link, so the spend that wins rings only devices that still list it.
 - **When the push goes out:** a spend is held from its block until the tx is accepted. A spend
   never accepted within 15 minutes is dropped. If the indexer restarts between the block and the
   acceptance, that one push is lost.

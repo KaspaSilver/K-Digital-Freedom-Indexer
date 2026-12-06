@@ -68,6 +68,11 @@ struct Args {
     /// from env ADMIN_TOKEN so it stays off the command line.
     #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
     admin_token: Option<String>,
+    /// With no ADMIN_TOKEN, only requests naming the API by IP address or localhost in `Host`
+    /// are answered (DNS rebinding). Other host names to answer to, comma separated (for
+    /// example a proxy's `kachat-app`). Not needed, and not checked, when ADMIN_TOKEN is set.
+    #[arg(long, env = "ADMIN_ALLOWED_HOSTS", value_delimiter = ',')]
+    allowed_hosts: Vec<String>,
     /// URL of the vendored kasia (chat) indexer's metrics endpoint, proxied to the Chat tab.
     #[arg(long, default_value = "http://127.0.0.1:8600/metrics")]
     chat_metrics_url: String,
@@ -236,11 +241,21 @@ async fn main() -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(std::sync::Arc::from);
-    let token_set = admin_token.is_some();
+    let host_guard = HostGuard {
+        token_set: admin_token.is_some(),
+        allowed: args
+            .allowed_hosts
+            .iter()
+            .map(|h| host_name(h.trim()))
+            .filter(|h| !h.is_empty())
+            .collect::<Vec<_>>()
+            .into(),
+    };
     if admin_token.is_none() && !is_loopback_bind(&args.bind_address) {
         tracing::warn!(
             "ADMIN_TOKEN is not set and the admin API listens on {}: anything that can reach \
-             that address can use it",
+             that address can use it. Requests are answered only when their Host is an IP address, \
+             localhost or a name in ADMIN_ALLOWED_HOSTS",
             args.bind_address
         );
     }
@@ -273,7 +288,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/services", get(get_services))
         .route("/api/chat-import", post(post_chat_import))
         .route("/api/chat-export", get(get_chat_export))
-        .route("/api/chat-import-file", post(post_chat_import_file))
+        // The only route taking a large body: a chat backup file, passed on to the chat indexer.
+        .route(
+            "/api/chat-import-file",
+            post(post_chat_import_file).layer(axum::extract::DefaultBodyLimit::max(IMPORT_FILE_BODY_LIMIT)),
+        )
         .route("/api/settings", get(get_settings).post(post_settings))
         .route("/api/broadcasts/delete", post(post_broadcast_delete))
         .route("/api/kaposts/delete", post(post_content_delete))
@@ -294,10 +313,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/word-filter/purge", post(words::post_word_filter_purge))
         .route("/api/scheduled-posts", get(scheduled::get_scheduled_posts))
         .route("/api/translate-status", get(get_translate_status))
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         // No CORS layer (kachat-audits IDX-003): the dashboard is same-origin or
         // proxied server-side by the panel, so other web origins get no access.
-        .layer(axum::middleware::from_fn(move |req, next| refuse_cross_site(token_set, req, next)))
+        .layer(axum::middleware::from_fn(move |req, next| refuse_cross_site(host_guard.clone(), req, next)))
         .layer(axum::middleware::from_fn(move |req, next| {
             require_admin_token(admin_token.clone(), req, next)
         }))
@@ -308,6 +327,13 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
     Ok(())
 }
+
+/// Request body limit on every route but the chat import file: JSON requests, the largest being
+/// settings with the personal address list.
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Body limit for `/api/chat-import-file`, a whole chat backup.
+const IMPORT_FILE_BODY_LIMIT: usize = 1024 * 1024 * 1024;
 
 /// 401 unless the request carries `x-admin-token` equal to the configured token (constant
 /// time). With no token configured every request passes, as before.
@@ -360,23 +386,49 @@ mod admin_token_tests {
     }
 }
 
-/// Refuses state-changing requests a browser sent from another site (kachat-audits
-/// IDX-003): an `Origin` whose host is not this request's `Host`, or
-/// `Sec-Fetch-Site: cross-site`. A plain HTML form POST from any web page used to be
-/// enough to purge the chat store. Server-side callers (the panel's proxy, curl)
-/// send no Origin and are unaffected.
-///
-/// With no ADMIN_TOKEN, a browser's Origin must also name the dashboard by an IP address or
-/// localhost: DNS rebinding points an attacker's name at this machine, and its page's Origin
-/// then equals the Host. Rebinding can't add the token, so with one set any name works.
-async fn refuse_cross_site(
+/// Which `Host` names the API answers to when no ADMIN_TOKEN is set.
+#[derive(Clone)]
+struct HostGuard {
     token_set: bool,
+    /// ADMIN_ALLOWED_HOSTS, as `host_name` gives them.
+    allowed: std::sync::Arc<[String]>,
+}
+
+impl HostGuard {
+    /// A host (with or without a port) the API may be named by in a browser: with a token any,
+    /// else one DNS rebinding can't produce, or one the operator listed.
+    fn trusts(&self, host: &str) -> bool {
+        self.token_set || rebinding_safe(host) || self.allowed.contains(&host_name(host))
+    }
+}
+
+/// Refuses requests a browser could have been tricked into sending.
+///
+/// - Every method, with no ADMIN_TOKEN: a `Host` that is not an IP address, localhost or a name
+///   in ADMIN_ALLOWED_HOSTS. DNS rebinding points an attacker's name at this machine, and its
+///   page can then read the API (chat export, settings) as same-origin; its requests name the
+///   attacker's host. Rebinding can't add the token, so with one set any name works. A request
+///   with no `Host` (not a browser) passes.
+/// - State-changing requests sent from another site (kachat-audits IDX-003): an `Origin` whose
+///   host is not this request's `Host`, or `Sec-Fetch-Site: cross-site`. A plain HTML form POST
+///   from any web page used to be enough to purge the chat store. Server-side callers (the
+///   panel's proxy, curl) send no Origin and are unaffected.
+async fn refuse_cross_site(
+    guard: HostGuard,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::{Method, StatusCode};
     use axum::response::IntoResponse;
-    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && is_cross_site(req.headers(), token_set) {
+    if !host_trusted(req.headers(), &guard) {
+        return (
+            StatusCode::FORBIDDEN,
+            "request refused: open the dashboard by IP address or localhost, list this host name in \
+             ADMIN_ALLOWED_HOSTS, or set ADMIN_TOKEN",
+        )
+            .into_response();
+    }
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && is_cross_site(req.headers(), &guard) {
         return (
             StatusCode::FORBIDDEN,
             "cross-site request refused (open the dashboard by IP address or localhost, or set ADMIN_TOKEN)",
@@ -386,7 +438,15 @@ async fn refuse_cross_site(
     next.run(req).await
 }
 
-fn is_cross_site(headers: &axum::http::HeaderMap, token_set: bool) -> bool {
+/// The request's `Host` is one the guard trusts, or there is none.
+fn host_trusted(headers: &axum::http::HeaderMap, guard: &HostGuard) -> bool {
+    match headers.get("host") {
+        None => true,
+        Some(host) => host.to_str().is_ok_and(|host| guard.trusts(host)),
+    }
+}
+
+fn is_cross_site(headers: &axum::http::HeaderMap, guard: &HostGuard) -> bool {
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     if get("sec-fetch-site") == Some("cross-site") {
         return true;
@@ -396,28 +456,37 @@ fn is_cross_site(headers: &axum::http::HeaderMap, token_set: bool) -> bool {
         Some(origin) => {
             let origin_host = origin.split_once("://").map(|(_, rest)| rest).unwrap_or(origin);
             let origin_host = origin_host.trim_end_matches('/');
-            Some(origin_host) != get("host") || (!token_set && !rebinding_safe(origin_host))
+            Some(origin_host) != get("host") || !guard.trusts(origin_host)
         }
     }
 }
 
-/// A host (with or without a port) no one else's DNS can point here: an IP address, or
-/// localhost, which browsers resolve to this machine themselves.
-fn rebinding_safe(host: &str) -> bool {
+/// The name in a host with or without a port (`[::1]:3081` gives `::1`), lowercase.
+fn host_name(host: &str) -> String {
     let name = match host.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => host.rsplit_once(':').map_or(host, |(name, port)| {
             if port.bytes().all(|b| b.is_ascii_digit()) { name } else { host }
         }),
     };
-    let name = name.to_ascii_lowercase();
+    name.to_ascii_lowercase()
+}
+
+/// A host (with or without a port) no one else's DNS can point here: an IP address, or
+/// localhost, which browsers resolve to this machine themselves.
+fn rebinding_safe(host: &str) -> bool {
+    let name = host_name(host);
     name.parse::<std::net::IpAddr>().is_ok() || name == "localhost" || name.ends_with(".localhost")
 }
 
 #[cfg(test)]
 mod cross_site_tests {
-    use super::{is_cross_site, rebinding_safe};
+    use super::{HostGuard, host_trusted, is_cross_site, rebinding_safe};
     use axum::http::HeaderMap;
+
+    fn guard(token_set: bool, allowed: &[&str]) -> HostGuard {
+        HostGuard { token_set, allowed: allowed.iter().map(|h| h.to_string()).collect::<Vec<_>>().into() }
+    }
 
     fn h(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut m = HeaderMap::new();
@@ -430,16 +499,37 @@ mod cross_site_tests {
     #[test]
     fn refuses_other_origins_and_allows_same_origin_or_none() {
         for token_set in [false, true] {
-            assert!(is_cross_site(&h(&[("origin", "http://evil.example"), ("host", "localhost:3081")]), token_set));
-            assert!(is_cross_site(&h(&[("sec-fetch-site", "cross-site"), ("host", "localhost:3081")]), token_set));
-            assert!(!is_cross_site(&h(&[("origin", "http://localhost:3081"), ("host", "localhost:3081")]), token_set));
-            assert!(!is_cross_site(&h(&[("origin", "http://192.168.1.5:3081"), ("host", "192.168.1.5:3081")]), token_set));
-            assert!(!is_cross_site(&h(&[("host", "kachat-app:3081")]), token_set), "server-side proxy sends no Origin");
+            let g = guard(token_set, &[]);
+            assert!(is_cross_site(&h(&[("origin", "http://evil.example"), ("host", "localhost:3081")]), &g));
+            assert!(is_cross_site(&h(&[("sec-fetch-site", "cross-site"), ("host", "localhost:3081")]), &g));
+            assert!(!is_cross_site(&h(&[("origin", "http://localhost:3081"), ("host", "localhost:3081")]), &g));
+            assert!(!is_cross_site(&h(&[("origin", "http://192.168.1.5:3081"), ("host", "192.168.1.5:3081")]), &g));
+            assert!(!is_cross_site(&h(&[("host", "kachat-app:3081")]), &g), "server-side proxy sends no Origin");
         }
         // DNS rebinding: the attacker's name, same in Origin and Host. Only the token stops it.
         let rebound = h(&[("origin", "http://evil.example:3081"), ("host", "evil.example:3081")]);
-        assert!(is_cross_site(&rebound, false));
-        assert!(!is_cross_site(&rebound, true));
+        assert!(is_cross_site(&rebound, &guard(false, &[])));
+        assert!(!is_cross_site(&rebound, &guard(true, &[])));
+    }
+
+    #[test]
+    fn without_a_token_every_method_needs_a_trusted_host() {
+        let open = guard(false, &[]);
+        // A rebound page's GET sends no Origin, only the attacker's name in Host.
+        assert!(!host_trusted(&h(&[("host", "evil.example:3081")]), &open));
+        assert!(!host_trusted(&h(&[("host", "kachat-app:3081")]), &open));
+        for host in ["127.0.0.1:3081", "localhost:3081", "[::1]:3081", "192.168.1.5:3081"] {
+            let headers: HeaderMap = [(axum::http::header::HOST, host.parse().unwrap())].into_iter().collect();
+            assert!(host_trusted(&headers, &open), "{host}");
+        }
+        assert!(host_trusted(&HeaderMap::new(), &open), "no Host: not a browser");
+        // Names the operator listed, with any port and in any case.
+        let listed = guard(false, &["kachat-app"]);
+        assert!(host_trusted(&h(&[("host", "KaChat-App:3081")]), &listed));
+        assert!(!host_trusted(&h(&[("host", "evil.example")]), &listed));
+        assert!(!is_cross_site(&h(&[("origin", "http://kachat-app:3081"), ("host", "kachat-app:3081")]), &listed));
+        // With a token any name is answered (rebinding can't add the token).
+        assert!(host_trusted(&h(&[("host", "evil.example:3081")]), &guard(true, &[])));
     }
 
     #[test]
@@ -926,6 +1016,8 @@ struct RemovalStats {
     mentions: i64,
     contents: i64,
     votes: i64,
+    /// Others' votes and poll votes on the author's posts, which go with them.
+    votes_on_posts: i64,
     broadcasts: i64,
     blocks: i64,
     follows: i64,
@@ -947,24 +1039,27 @@ async fn post_remove(
 
     // Everything the author sent on posts, under any form of the key (`02x`, `03x`, bare `x`
     // are one author to the processor), tombstoned so the processor never stores it again. A
-    // preview runs the same statement and rolls it back.
+    // preview only counts the same rows (a plain read: nothing deleted, no row locks).
     let xonly = pubkey_bytes[pubkey_bytes.len() - 32..].to_vec();
-    let mut tx = state.pool.begin().await.map_err(ApiError::db)?;
-    let row = sqlx::query(&blocklist::author_purge_sql())
-        .bind(&xonly)
-        .bind(now_ms())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(ApiError::db)?;
-    if req.dry_run {
-        tx.rollback().await.map_err(ApiError::db)?;
+    let row = if req.dry_run {
+        sqlx::query(&blocklist::author_preview_sql()).bind(&xonly).fetch_one(&state.pool).await
     } else {
-        tx.commit().await.map_err(ApiError::db)?;
+        sqlx::query(&blocklist::author_purge_sql()).bind(&xonly).bind(now_ms()).fetch_one(&state.pool).await
+    }
+    .map_err(ApiError::db)?;
+    if !req.dry_run {
         info!("kachat-admin executed content removal for {}", pubkey);
     }
     let count = |cte: &str| row.get::<i64, _>(cte);
-    let (mentions, contents, votes, broadcasts, blocks, follows) =
-        (count("d0"), count("contents"), count("d1"), count("d9"), count("d2"), count("d3"));
+    let (mentions, contents, votes, broadcasts, blocks, follows) = (
+        count("d0") + count("vote_mentions"),
+        count("contents"),
+        count("d1"),
+        count("d9"),
+        count("d2"),
+        count("d3"),
+    );
+    let votes_on_posts = count("on_posts0") + count("on_posts1");
     // Tips, edits, polls and the rest are in the total.
     let total = count("total");
     Ok(Json(RemovalStats {
@@ -973,6 +1068,7 @@ async fn post_remove(
         mentions,
         contents,
         votes,
+        votes_on_posts,
         broadcasts,
         blocks,
         follows,
@@ -1356,9 +1452,15 @@ async fn get_denylist(State(state): State<AppState>) -> Result<Json<Vec<Denylist
 #[derive(Deserialize)]
 struct DenylistAdd {
     pubkey: String,
-    /// "block" or "mute" (informational; both stop storage). Defaults to "block".
+    /// "block" or "mute" (informational; both stop storage and purge for good). Defaults to
+    /// "block".
     kind: Option<String>,
 }
+
+/// Said with every denylist add and remove: a mute is not a soft hide.
+const DENYLIST_PURGE_NOTE: &str = "Adding to the denylist (block or mute) deletes everything the author has posted and \
+     tombstones each transaction, so a reindex never stores it again. Removing the author later only lets new posts \
+     in: what was purged does not come back.";
 
 async fn post_denylist_add(
     State(state): State<AppState>,
@@ -1381,7 +1483,9 @@ async fn post_denylist_add(
     .map_err(ApiError::db)?;
 
     // Purge everything this author has already published, under any form of the key, and
-    // tombstone it (the same statement as moderation remove).
+    // tombstone it (the same statement as moderation remove). For good, for a mute too: the
+    // tombstones aren't tied to the denylist entry (the processor writes more while it is listed),
+    // so removing the entry can't tell which to clear (docs/ADDRESS_BLOCKLIST.md).
     let row = sqlx::query(&blocklist::author_purge_sql())
         .bind(&bytes[bytes.len() - 32..])
         .bind(now_ms())
@@ -1389,8 +1493,14 @@ async fn post_denylist_add(
         .await
         .map_err(ApiError::db)?;
     let purged = row.get::<i64, _>("total");
-    info!("kachat-admin {} author {} and purged {} existing rows", kind, pk, purged);
-    Ok(Json(serde_json::json!({ "pubkey": pk, "kind": kind, "purged": purged })))
+    info!("kachat-admin {} author {} and purged {} existing rows for good (tombstoned; removing the {} restores nothing)", kind, pk, purged, kind);
+    Ok(Json(serde_json::json!({
+        "pubkey": pk,
+        "kind": kind,
+        "purged": purged,
+        "permanent": true,
+        "note": DENYLIST_PURGE_NOTE,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1398,18 +1508,22 @@ struct DenylistRemove {
     pubkey: String,
 }
 
+/// Stops refusing the author's new posts. What the add purged stays purged (DENYLIST_PURGE_NOTE).
 async fn post_denylist_remove(
     State(state): State<AppState>,
     Json(req): Json<DenylistRemove>,
-) -> Result<Json<DeleteResult>, ApiError> {
-    let (_pk, bytes) = decode_pubkey(&req.pubkey)?;
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (pk, bytes) = decode_pubkey(&req.pubkey)?;
     let deleted = sqlx::query("DELETE FROM kachat_kaposts_denylist WHERE pubkey = $1")
         .bind(&bytes)
         .execute(&state.pool)
         .await
         .map_err(ApiError::db)?
         .rows_affected();
-    Ok(Json(DeleteResult { deleted }))
+    if deleted > 0 {
+        info!("kachat-admin removed author {pk} from the denylist; its purged posts stay purged");
+    }
+    Ok(Json(serde_json::json!({ "deleted": deleted, "note": DENYLIST_PURGE_NOTE })))
 }
 
 // ---------------------------------------------------------------------------

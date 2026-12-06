@@ -3,7 +3,8 @@
 //!
 //! A background task asks the Kaspa REST API for each such transaction with its previous
 //! outpoints resolved, and stores inputs minus outputs: the network fee plus the registry's
-//! price, which is paid as fee. A transaction the API cannot account for gets -1, so it is not
+//! price, which is paid as fee. A transaction the API cannot account for (an answer without
+//! every input amount, or MAX_FAILURES failed answers, a 404 included) gets -1, so it is not
 //! asked about again and is left out of the totals. Only where the REST API is allowed
 //! (KACHAT_NAMES_REST_BOOTSTRAP is not `off`).
 use std::collections::HashMap;
@@ -15,8 +16,13 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 const BATCH: i64 = 20;
-/// Failed answers a transaction gets, while the API answers the others, before it is given -1.
+/// Failed answers a transaction gets, while the API is up, before it is given -1.
 const MAX_FAILURES: u32 = 10;
+
+/// Asked when no transaction in a batch got an answer, to tell "the API is down" (nothing
+/// counts) from "the API is up and fails only on these" (each failure counts). Any answer that is
+/// not a sign of trouble (`api_trouble`) says it is up, a 404 included.
+const PROBE_PATH: &str = "/info/blockdag";
 
 /// Runs for the life of the follower: a batch every couple of seconds while rows are missing a
 /// fee, then a look every ten minutes.
@@ -47,7 +53,8 @@ pub async fn backfill(pool: PgPool, http: reqwest::Client, base: String) {
 
 /// One batch; how many transactions got an answer (0 = nothing left, or the API is not answering).
 /// Transactions the API failed on come last, so a batch of them can't hold up every other fee;
-/// one it keeps failing on while it answers the others is given -1 after MAX_FAILURES.
+/// one it keeps failing on while the API is up is given -1 after MAX_FAILURES, however few are
+/// pending.
 async fn step(pool: &PgPool, http: &reqwest::Client, base: &str, failing: &mut HashMap<Vec<u8>, u32>) -> Result<usize> {
     let failed_before: Vec<Vec<u8>> = failing.keys().cloned().collect();
     let ids: Vec<Vec<u8>> = sqlx::query_scalar(
@@ -59,6 +66,8 @@ async fn step(pool: &PgPool, http: &reqwest::Client, base: &str, failing: &mut H
     .await?;
     let mut answered = 0;
     let mut failed = Vec::new();
+    // Some answer about a failed transaction showed the API itself is up (a 404, a bad body).
+    let mut api_up = false;
     for id in ids {
         let url = format!(
             "{base}/transactions/{}?inputs=true&outputs=true&resolve_previous_outpoints=light",
@@ -68,13 +77,20 @@ async fn step(pool: &PgPool, http: &reqwest::Client, base: &str, failing: &mut H
             Ok(r) if r.status().is_success() => match r.json::<Value>().await {
                 Ok(tx) => fee_of(&tx).unwrap_or(-1),
                 Err(_) => {
+                    api_up = true;
                     failed.push(id);
                     continue;
                 }
             },
-            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => -1,
-            // The API is busy or down: this one is asked again later.
-            _ => {
+            // A 404 (the API may not have indexed it yet) or another failed answer: asked again
+            // later, and given -1 only after MAX_FAILURES like any other failure.
+            Ok(r) => {
+                api_up |= !api_trouble(r.status());
+                failed.push(id);
+                continue;
+            }
+            // No answer: the API may be down.
+            Err(_) => {
                 failed.push(id);
                 continue;
             }
@@ -84,11 +100,15 @@ async fn step(pool: &PgPool, http: &reqwest::Client, base: &str, failing: &mut H
         answered += 1;
     }
     // Each failure puts the transaction last next time; it counts toward MAX_FAILURES only while
-    // the API answers others, so nothing is given up while it is down.
+    // the API is up, so nothing is given up while it is down. With nothing else answered in this
+    // batch (a few failing transactions and nothing else pending), the API is asked directly.
     for id in &failed {
         failing.entry(id.clone()).or_default();
     }
-    if answered > 0 {
+    if !failed.is_empty() && answered == 0 && !api_up {
+        api_up = probe(http, base).await;
+    }
+    if counts_failures(answered, api_up) {
         for id in failed {
             let failures = failing.entry(id.clone()).or_default();
             *failures += 1;
@@ -100,6 +120,25 @@ async fn step(pool: &PgPool, http: &reqwest::Client, base: &str, failing: &mut H
         }
     }
     Ok(answered)
+}
+
+/// Whether failures count toward MAX_FAILURES: only while the API is up.
+fn counts_failures(answered: usize, api_up: bool) -> bool {
+    answered > 0 || api_up
+}
+
+/// An HTTP status that says the API (or what is in front of it) is in trouble, not that it
+/// failed on this one request: rate limiting and server errors.
+fn api_trouble(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Whether the API is up: it answers a cheap request without trouble.
+async fn probe(http: &reqwest::Client, base: &str) -> bool {
+    match http.get(format!("{base}{PROBE_PATH}")).send().await {
+        Ok(r) => !api_trouble(r.status()),
+        Err(_) => false,
+    }
 }
 
 async fn set_fee(pool: &PgPool, id: &[u8], fee: i64) -> Result<()> {
@@ -141,6 +180,25 @@ mod tests {
             "outputs": [{"amount": 100000000}, {"amount": 100000000}, {"amount": 100000000}, {"amount": "991583689898"}],
         });
         assert_eq!(fee_of(&tx), Some(5_001_581_400));
+    }
+
+    #[test]
+    fn failures_count_only_while_the_api_is_up() {
+        use reqwest::StatusCode;
+        // A 404 or a client error is an answer: the API is up, so the failure counts.
+        for status in [StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST, StatusCode::OK] {
+            assert!(!api_trouble(status), "{status}");
+        }
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE, StatusCode::GATEWAY_TIMEOUT]
+        {
+            assert!(api_trouble(status), "{status}");
+        }
+        // Others answered, or the API showed it is up (however few are pending): failures count.
+        assert!(counts_failures(3, false));
+        assert!(counts_failures(0, true));
+        // Nothing answered and no sign of life: the API may be down, nothing counts.
+        assert!(!counts_failures(0, false));
     }
 
     #[test]

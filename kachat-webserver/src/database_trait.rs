@@ -206,12 +206,14 @@ pub trait DatabaseInterface: Send + Sync {
     ) -> DatabaseResult<PaginatedResult<Tipper>>;
 
     // Fork addition: KaChat broadcasts for a tracked channel, newest-first. Returns the page
-    // of messages plus whether more older rows exist. `before` filters block_time (ms).
+    // of messages plus whether more older rows exist. `before` filters block_time (ms);
+    // with `before_tx_id` (the previous page's last message) it is a (block_time, id) cursor.
     async fn get_broadcasts(
         &self,
         channel: &str,
         limit: u32,
         before: Option<i64>,
+        before_tx_id: Option<&str>,
     ) -> DatabaseResult<(Vec<BroadcastMessage>, bool)>;
 
     // Chess Tournaments (5.1): every retained `chess_t` row of chess::ARENA_ROOMS for the

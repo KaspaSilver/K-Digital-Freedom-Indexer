@@ -44,6 +44,10 @@ back, rooms would show them with no app change.
 - The hourly loop keeps the recovered-transactions clean-up and the picture purge.
 - `GET /get-broadcasts` needed no change: `before` has no age limit, and the index
   `idx_bcast_channel_time (channel, block_time DESC, id DESC)` serves deep pages.
+- Since 2026-12-06 (docs/AUDIT_2026-12-05b.md), a page may also send `beforeTxId`: the txId of
+  the previous page's oldest message, next to `before`. Paging then runs on (block time, id), so
+  no message is skipped however many share one block time. Without it, a page still stops after
+  500 messages that share the last block time, as before.
 - The 30-day texts are updated.
 - Pruned rows: on 2026-12-02 the oldest stored `#kaspa` message is from 2026-11-25, so older ones
   are gone from this database. Getting them back would need a backup or a re-read of the chain.

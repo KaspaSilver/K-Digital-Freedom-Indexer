@@ -21,8 +21,9 @@ GET /api/scheduled-posts?status=<scheduled|submitting|submitted|failed|cancelled
 
 - `status` defaults to `all`. `limit` defaults to 25 and is held to 1–100.
 - `total` counts the rows matching the filter. `counts` covers the whole table.
-- `submitting` (added 2026-12-02, SCHEDULED_POST_EDITS.md): the scheduler is relaying the post
-  right now. It lasts seconds, so it is almost always 0.
+- `submitting` (added 2026-12-02, SCHEDULED_POST_EDITS.md): the scheduler is relaying the post,
+  or the relay's answer was unclear and the next tick checks whether it landed. Usually seconds;
+  minutes while the node or relay is having trouble.
 - **Order:** posts still `scheduled` or `submitting` first, soonest `not_before` first. Then the rest, most recent
   first, by `submitted_at`, or `not_before` when that is null.
 - Times are ms, as stored.

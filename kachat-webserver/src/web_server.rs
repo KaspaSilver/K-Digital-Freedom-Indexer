@@ -350,6 +350,10 @@ struct GetBroadcastsQuery {
     channel: Option<String>,
     limit: Option<u32>,
     before: Option<i64>,
+    /// Optional tie-breaker: the txId of the message `before` came from. With it, a page can
+    /// end inside one block time without skipping the rest of it.
+    #[serde(rename = "beforeTxId")]
+    before_tx_id: Option<String>,
 }
 
 /// Fork addition: query for GET /get-post-engagement (per-post actor lists).
@@ -966,42 +970,20 @@ async fn handle_stats(
     // Check rate limit first
     check_rate_limit(&app_state, addr).await?;
 
-    // Seven COUNT(*)s and the chat indexer's slice per request: kept for STATS_CACHE_FOR, and
-    // one request at a time builds it.
-    static CACHE: tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> =
-        tokio::sync::Mutex::const_new(None);
+    // Seven COUNT(*)s and the chat indexer's slice: kept for STATS_CACHE_FOR, built by one
+    // caller at a time in its own task (crate::snapshot), so a request dropped by the timeout
+    // mid-build still caches the result. A failed build is never cached: the last good answer is
+    // served, and with none a 500 as before.
+    static CACHE: std::sync::OnceLock<Arc<SnapshotCache<serde_json::Value>>> = std::sync::OnceLock::new();
     const STATS_CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
-    let mut cache = CACHE.lock().await;
-    if let Some((at, value)) = cache.as_ref()
-        && at.elapsed() < STATS_CACHE_FOR
-    {
-        return Ok(Json(value.clone()));
-    }
-
-    match app_state.db.get_stats().await {
-        Ok(stats) => {
-            let mut out = serde_json::json!({
-                "broadcasts": stats.broadcasts_count,
-                "posts": stats.posts_count,
-                "replies": stats.replies_count,
-                "quotes": stats.quotes_count,
-                "votes": stats.votes_count,
-                "follows": stats.follows_count,
-                "blocks": stats.blocks_count
-            });
-            // Merge in the Kaspa Hub → KaChat Stats shape (updatedAt/indexedSince/categories),
-            // including the chat indexer's slice. Superset response: old + new consumers both work.
-            let extra = build_kachat_stats(&app_state).await;
-            if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
-                for (k, v) in e {
-                    o.insert(k.clone(), v.clone());
-                }
-            }
-            *cache = Some((std::time::Instant::now(), out.clone()));
-            Ok(Json(out))
-        }
-        Err(e) => {
-            log_error!("Failed to get database stats: {}", e);
+    let cache = CACHE.get_or_init(|| Arc::new(SnapshotCache::new(()))).clone();
+    let state = app_state.clone();
+    let value = cache
+        .get(STATS_CACHE_FOR, "stats", move |_| Box::pin(build_stats(state)))
+        .await;
+    match value {
+        Some(value) => Ok(Json(value)),
+        None => {
             let error = ApiError {
                 error: "Failed to retrieve database statistics".to_string(),
                 code: "INTERNAL_ERROR".to_string(),
@@ -1009,6 +991,29 @@ async fn handle_stats(
             Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)))
         }
     }
+}
+
+/// The whole `/stats` answer: the legacy flat counts plus the Kaspa Hub → KaChat Stats shape
+/// (updatedAt/indexedSince/categories), including the chat indexer's slice. Superset response:
+/// old + new consumers both work. `Err` if any count fails, rather than a zero.
+async fn build_stats(app_state: Arc<AppState>) -> Result<serde_json::Value, String> {
+    let stats = app_state.db.get_stats().await.map_err(|e| format!("database stats: {e}"))?;
+    let mut out = serde_json::json!({
+        "broadcasts": stats.broadcasts_count,
+        "posts": stats.posts_count,
+        "replies": stats.replies_count,
+        "quotes": stats.quotes_count,
+        "votes": stats.votes_count,
+        "follows": stats.follows_count,
+        "blocks": stats.blocks_count
+    });
+    let extra = build_kachat_stats(&app_state).await?;
+    if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(out)
 }
 
 async fn handle_get_posts(
@@ -1257,10 +1262,9 @@ async fn handle_get_poll(
 // GET /stats — transaction counts by category for Kaspa Hub → KaChat Stats. This content indexer
 // reports the KaPosts/chess/public-chat categories from Postgres, and aggregates the chat indexer's
 // slice (comm/handshakes/payments/groups/self-stash) from 127.0.0.1:8600/stats (same container).
-// kchat:1: root only. Cached ~60s to absorb pull-to-refresh. Public, no auth (200 always).
+// kchat:1: root only. Cached 30 s to absorb pull-to-refresh (handle_stats). Public, no auth.
 
-static STATS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>> =
-    std::sync::OnceLock::new();
+/// How long an Explorer answer is served before it is computed again.
 const STATS_TTL: Duration = Duration::from_secs(60);
 
 fn stats_now_ms() -> i64 {
@@ -1287,35 +1291,22 @@ struct StatsCutoffs {
     d7: i64,
 }
 
-/// Run a `count(*) / FILTER(>d1) / FILTER(>d7)` query, returning (total, last24h, last7d).
-async fn stats_count(pool: &sqlx::PgPool, sql: &str, c: StatsCutoffs) -> (i64, i64, i64) {
+/// Run a `count(*) / FILTER(>d1) / FILTER(>d7)` query, returning (total, last24h, last7d). A
+/// failed count is an error, never counted as 0.
+async fn stats_count(pool: &sqlx::PgPool, sql: &str, c: StatsCutoffs) -> Result<(i64, i64, i64), String> {
     use sqlx::Row;
-    match sqlx::query(sql).bind(c.d1).bind(c.d7).fetch_one(pool).await {
-        Ok(r) => (
-            r.get::<i64, _>("t"),
-            r.get::<i64, _>("d1"),
-            r.get::<i64, _>("d7"),
-        ),
-        Err(e) => {
-            log_error!("stats query failed: {}", e);
-            (0, 0, 0)
-        }
-    }
+    let r = sqlx::query(sql)
+        .bind(c.d1)
+        .bind(c.d7)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("stats query failed: {e}"))?;
+    Ok((r.get::<i64, _>("t"), r.get::<i64, _>("d1"), r.get::<i64, _>("d7")))
 }
 
 /// Build the Kaspa Hub → KaChat Stats fields ({updatedAt, indexedSince, categories}) — merged into
-/// GET /stats alongside the legacy flat counts. Cached ~60s.
-async fn build_kachat_stats(app_state: &Arc<AppState>) -> serde_json::Value {
-    // Serve from cache if fresh (absorbs pull-to-refresh bursts).
-    let cache = STATS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((at, value)) = guard.as_ref() {
-            if at.elapsed() < STATS_TTL {
-                return value.clone();
-            }
-        }
-    }
-
+/// GET /stats alongside the legacy flat counts (cached by `handle_stats`).
+async fn build_kachat_stats(app_state: &Arc<AppState>) -> Result<serde_json::Value, String> {
     let now = stats_now_ms();
     let cutoffs = StatsCutoffs { d1: now - 86_400_000, d7: now - 7 * 86_400_000 };
     let pool = &app_state.scheduled_pool;
@@ -1327,30 +1318,30 @@ async fn build_kachat_stats(app_state: &Arc<AppState>) -> serde_json::Value {
 
     let kaposts = stats_count(pool,
         "SELECT count(*) t, count(*) FILTER (WHERE block_time > $1) d1, count(*) FILTER (WHERE block_time > $2) d7 \
-         FROM k_contents WHERE content_type IN ('post','reply','quote','poll')", cutoffs).await;
+         FROM k_contents WHERE content_type IN ('post','reply','quote','poll')", cutoffs).await?;
     let (k, v) = cat("kaposts", kaposts); categories.insert(k, v);
 
     let actions = stats_count(pool,
         "SELECT count(*) t, count(*) FILTER (WHERE bt > $1) d1, count(*) FILTER (WHERE bt > $2) d7 FROM ( \
            SELECT block_time bt FROM k_votes UNION ALL SELECT block_time FROM k_follows \
            UNION ALL SELECT block_time FROM k_edits UNION ALL SELECT block_time FROM k_deletes \
-           UNION ALL SELECT block_time FROM k_poll_votes) a", cutoffs).await;
+           UNION ALL SELECT block_time FROM k_poll_votes) a", cutoffs).await?;
     let (k, v) = cat("kapostActions", actions); categories.insert(k, v);
 
     let public_chats = stats_count(pool,
         "SELECT count(*) t, count(*) FILTER (WHERE block_time > $1) d1, count(*) FILTER (WHERE block_time > $2) d7 \
-         FROM kachat_broadcasts WHERE channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade')", cutoffs).await;
+         FROM kachat_broadcasts WHERE channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade')", cutoffs).await?;
     let (k, v) = cat("publicChats", public_chats); categories.insert(k, v);
 
     let chess_moves = stats_count(pool,
         "SELECT count(*) t, count(*) FILTER (WHERE block_time > $1) d1, count(*) FILTER (WHERE block_time > $2) d7 \
          FROM kachat_broadcasts WHERE (channel = 'chess-arena' OR (channel = 'kplay-arcade' AND content LIKE '%\"type\":\"chess_t\"%')) \
-           AND content LIKE '%\"a\":\"move\"%'", cutoffs).await;
+           AND content LIKE '%\"a\":\"move\"%'", cutoffs).await?;
     let (k, v) = cat("chessMoves", chess_moves); categories.insert(k, v);
 
     let arcade = stats_count(pool,
         "SELECT count(*) t, count(*) FILTER (WHERE block_time > $1) d1, count(*) FILTER (WHERE block_time > $2) d7 \
-         FROM kachat_broadcasts WHERE channel = 'kplay-arcade' AND content LIKE '%\"type\":\"arcade\"%'", cutoffs).await;
+         FROM kachat_broadcasts WHERE channel = 'kplay-arcade' AND content LIKE '%\"type\":\"arcade\"%'", cutoffs).await?;
     let (k, v) = cat("arcadeScores", arcade); categories.insert(k, v);
 
     // chessGames: games started per the leaderboard reducer (reuses the cached chess snapshot).
@@ -1368,7 +1359,7 @@ async fn build_kachat_stats(app_state: &Arc<AppState>) -> serde_json::Value {
                 "SELECT count(DISTINCT tx_id) t, count(DISTINCT tx_id) FILTER (WHERE at > $1) d1, \
                  count(DISTINCT tx_id) FILTER (WHERE at > $2) d7 FROM names_history WHERE op IN ({list})"
             );
-            let (k, v) = cat(key, stats_count(pool, &sql, cutoffs).await);
+            let (k, v) = cat(key, stats_count(pool, &sql, cutoffs).await?);
             categories.insert(k, v);
         }
     }
@@ -1405,12 +1396,7 @@ async fn build_kachat_stats(app_state: &Arc<AppState>) -> serde_json::Value {
         out.insert("indexedSince".to_string(), serde_json::json!(since));
     }
     out.insert("categories".to_string(), serde_json::Value::Object(categories));
-    let value = serde_json::Value::Object(out);
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((std::time::Instant::now(), value.clone()));
-    }
-    value
+    Ok(serde_json::Value::Object(out))
 }
 
 #[derive(Deserialize)]
@@ -2622,7 +2608,7 @@ async fn handle_get_broadcasts(
 
     match app_state
         .db
-        .get_broadcasts(&channel, limit, params.before)
+        .get_broadcasts(&channel, limit, params.before, params.before_tx_id.as_deref())
         .await
     {
         Ok((messages, has_more)) => Ok(Json(BroadcastsResponse { messages, has_more })),

@@ -8,6 +8,8 @@ A 24-hour block on one address's public posts. The owner asked for it on 2026-11
 - **Its private conversations are not limited** (owner's call): direct chats, handshakes,
   payments and group messages are indexed as usual. The chat indexer never sees timeouts.
 - What it posts publicly during the timeout is never stored, even after the timeout ends.
+- What it takes back still goes through: deletes, unquotes, unvotes, unfollows, unblocks and room
+  message deletes. A post it deletes during the timeout stays deleted.
 - Messages sent *to* the address are not affected.
 
 **When the timeout starts**, what the address posted publicly in the last 24 hours (by block

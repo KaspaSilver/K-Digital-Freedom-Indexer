@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use utoipa::ToSchema;
 
@@ -961,6 +961,11 @@ async fn get_web_config() -> axum::response::Response {
 /// seen by the block processor: their coins are looked up in the node's UTXO index (needs
 /// `--utxoindex`; without it, only links paid after registering are matched). Asked again after
 /// `GIFT_LOOKUP_RETRY`, for a link paid moments before that wasn't in the index yet.
+///
+/// One worker asks the node, one lookup at a time, from a short queue (a full queue skips the
+/// lookup). An address looked up in the last `GIFT_LOOKUP_INTERVAL` isn't asked again, so a
+/// heartbeat resending the same list costs nothing, and an address holding more than
+/// `MAX_GIFT_COINS_PER_ADDRESS` coins is no gift link and is left out.
 fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<String>>) {
     let addresses: Vec<RpcAddress> = gift_addresses
         .unwrap_or_default()
@@ -972,39 +977,118 @@ fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<Strin
     if addresses.is_empty() {
         return;
     }
-    let rpc_client = rpc_client.clone();
-    tokio::spawn(async move {
-        for wait in [Duration::ZERO, GIFT_LOOKUP_RETRY] {
-            tokio::time::sleep(wait).await;
-            let entries = match tokio::time::timeout(
-                Duration::from_secs(10),
-                rpc_client.get_utxos_by_addresses(addresses.clone()),
-            )
-            .await
-            {
-                Ok(Ok(entries)) => entries,
-                Ok(Err(err)) => {
-                    tracing::debug!("[Push] gift coin lookup failed: {err}");
-                    return;
-                }
-                Err(_) => continue,
-            };
-            let coins: Vec<indexer_actors::GiftCoinFound> = entries
-                .iter()
-                .filter_map(|entry| {
-                    let address =
-                        AddressPayload::try_from(&entry.utxo_entry.script_public_key).ok()?;
-                    Some((
-                        entry.outpoint.transaction_id.as_bytes(),
-                        entry.outpoint.index,
-                        address,
-                        entry.utxo_entry.amount,
-                    ))
-                })
-                .collect();
-            indexer_actors::add_found_gift_coins(coins);
-        }
+    let lookups = GIFT_LOOKUPS.get_or_init(|| {
+        let (tx, rx) = tokio::sync::mpsc::channel(GIFT_LOOKUP_QUEUE);
+        tokio::spawn(gift_lookup_worker(rpc_client.clone(), rx, tx.clone()));
+        tx
     });
+    if lookups
+        .try_send(GiftLookup {
+            addresses,
+            retry: false,
+        })
+        .is_err()
+    {
+        tracing::debug!("[Push] gift coin lookup skipped: queue full");
+    }
+}
+
+/// Addresses to look up, and whether this is the lookup's retry.
+struct GiftLookup {
+    addresses: Vec<RpcAddress>,
+    retry: bool,
+}
+
+static GIFT_LOOKUPS: std::sync::OnceLock<tokio::sync::mpsc::Sender<GiftLookup>> =
+    std::sync::OnceLock::new();
+
+const GIFT_LOOKUP_QUEUE: usize = 64;
+const GIFT_LOOKUP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// At most this many addresses are remembered as looked up; past it, lookups aren't deduped.
+const GIFT_LOOKUP_MEMORY: usize = 100_000;
+const MAX_GIFT_COINS_PER_ADDRESS: usize = 50;
+
+async fn gift_lookup_worker(
+    rpc_client: KaspaRpcClient,
+    mut rx: tokio::sync::mpsc::Receiver<GiftLookup>,
+    tx: tokio::sync::mpsc::Sender<GiftLookup>,
+) {
+    let mut looked_up: HashMap<String, Instant> = HashMap::new();
+    while let Some(lookup) = rx.recv().await {
+        let addresses = if lookup.retry {
+            lookup.addresses
+        } else {
+            let now = Instant::now();
+            looked_up.retain(|_, at| now.duration_since(*at) < GIFT_LOOKUP_INTERVAL);
+            lookup
+                .addresses
+                .into_iter()
+                .filter(|address| {
+                    let key = address.to_string();
+                    if looked_up.contains_key(&key) {
+                        return false;
+                    }
+                    if looked_up.len() < GIFT_LOOKUP_MEMORY {
+                        looked_up.insert(key, now);
+                    }
+                    true
+                })
+                .collect()
+        };
+        if addresses.is_empty() {
+            continue;
+        }
+        if !lookup_gift_coins(&rpc_client, &addresses).await || lookup.retry {
+            continue;
+        }
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(GIFT_LOOKUP_RETRY).await;
+            _ = tx.try_send(GiftLookup {
+                addresses,
+                retry: true,
+            });
+        });
+    }
+}
+
+/// Hands the block processor the coins on `addresses`. False when the node refused (no UTXO
+/// index): a retry would fail the same way.
+async fn lookup_gift_coins(rpc_client: &KaspaRpcClient, addresses: &[RpcAddress]) -> bool {
+    let entries = match tokio::time::timeout(
+        Duration::from_secs(10),
+        rpc_client.get_utxos_by_addresses(addresses.to_vec()),
+    )
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(_)) => {
+            // The node's error text can quote an address: not logged.
+            tracing::debug!("[Push] gift coin lookup failed");
+            return false;
+        }
+        Err(_) => return true,
+    };
+    let mut by_address: HashMap<AddressPayload, Vec<indexer_actors::GiftCoinFound>> =
+        HashMap::new();
+    for entry in &entries {
+        let Ok(address) = AddressPayload::try_from(&entry.utxo_entry.script_public_key) else {
+            continue;
+        };
+        by_address.entry(address).or_default().push((
+            entry.outpoint.transaction_id.as_bytes(),
+            entry.outpoint.index,
+            address,
+            entry.utxo_entry.amount,
+        ));
+    }
+    let coins: Vec<indexer_actors::GiftCoinFound> = by_address
+        .into_values()
+        .filter(|coins| coins.len() <= MAX_GIFT_COINS_PER_ADDRESS)
+        .flatten()
+        .collect();
+    indexer_actors::add_found_gift_coins(coins);
+    true
 }
 
 const GIFT_LOOKUP_RETRY: Duration = Duration::from_secs(30);
@@ -1026,13 +1110,11 @@ async fn register_device(
 ) -> impl IntoResponse {
     let dt = &payload.device_token;
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
-    let watched_sample: Vec<&String> = payload.watched_addresses.iter().take(4).collect();
     tracing::info!(
-        "[Push] register platform={} token=...{} watched={} watched_sample={:?} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} apns_topic={:?} primary={} auth={}",
+        "[Push] register platform={} token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} apns_topic={:?} primary={} auth={}",
         payload.platform,
         token_suffix,
         payload.watched_addresses.len(),
-        watched_sample,
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
         payload.watched_broadcast_channels.len(),
         payload.kaposts_pubkey.is_some(),

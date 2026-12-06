@@ -351,26 +351,57 @@ async fn unspent_outpoints(address: &Address) -> Result<HashSet<Outpoint>, Strin
         .collect())
 }
 
-/// Whether transaction `tid` already reached the node: in its mempool, or accepted (an output of
-/// it is an unspent coin of the key's address, where a post pays its change). A relay that timed
-/// out after the node took the post left it waiting, and its spent coins then failed it.
-async fn already_sent(tid: &str, unspent: &HashSet<Outpoint>) -> bool {
-    if unspent.iter().any(|(t, _)| t == tid) {
+/// Whether transaction `tid` already reached the node: in its mempool, accepted with an output
+/// still an unspent coin of the key's address (where a post pays its change), or accepted and
+/// stored by the indexer. The last one holds after the wallet spent that change: a relay that
+/// timed out after the node took the post, and a coin check that came after that spend, would
+/// otherwise fail a published post.
+async fn landed(state: &Arc<AppState>, tid: &str, unspent: Option<&HashSet<Outpoint>>) -> bool {
+    if unspent.is_some_and(|u| u.iter().any(|(t, _)| t == tid)) {
+        return true;
+    }
+    if indexed(state, tid).await {
         return true;
     }
     let (Some(node), Ok(id)) = (node(), kaspa_rpc_core::RpcTransactionId::from_str(tid)) else {
         return false;
     };
-    matches!(
-        tokio::time::timeout(NODE_CALL_TIMEOUT, node.get_mempool_entry(id, false, false)).await,
-        Ok(Ok(_))
-    )
+    node.is_connected()
+        && matches!(
+            tokio::time::timeout(NODE_CALL_TIMEOUT, node.get_mempool_entry(id, false, false)).await,
+            Ok(Ok(_))
+        )
+}
+
+/// The indexer's tables that store an accepted K action by its transaction id (all indexed on
+/// it), and the moderation tombstones of removed ones.
+const LANDED_TABLES: [&str; 5] = ["k_contents", "k_edits", "k_poll_votes", "k_votes", "kachat_removed_txs"];
+
+/// Whether the indexer stored transaction `tid`: it was accepted on chain. One query per table,
+/// so an image without one of them still checks the rest.
+async fn indexed(state: &Arc<AppState>, tid: &str) -> bool {
+    let Ok(bytes) = hex::decode(tid) else { return false };
+    for table in LANDED_TABLES {
+        let found = sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE transaction_id = $1)"))
+            .bind(&bytes)
+            .fetch_one(&state.scheduled_pool)
+            .await;
+        if let Ok(true) = found {
+            return true;
+        }
+    }
+    false
+}
+
+/// A key's 32-byte x-only form: one author whether stored as x, 02‖x or 03‖x.
+fn x_only(pubkey_bytes: &[u8]) -> &[u8] {
+    if pubkey_bytes.len() == 33 { &pubkey_bytes[1..] } else { pubkey_bytes }
 }
 
 /// The three byte forms one key posts under (x, 02‖x, 03‖x). The processor treats them as one
 /// author, so the quota and the one-row-per-coin rule count them together.
 fn key_forms(pubkey_bytes: &[u8]) -> Vec<Vec<u8>> {
-    let x = if pubkey_bytes.len() == 33 { &pubkey_bytes[1..] } else { pubkey_bytes };
+    let x = x_only(pubkey_bytes);
     vec![x.to_vec(), [&[2u8][..], x].concat(), [&[3u8][..], x].concat()]
 }
 
@@ -672,14 +703,15 @@ async fn existing_status(
 }
 
 /// The answer for a txId that already has a row: 200 `scheduled` while it still waits (the
-/// same request again), else 409 `ALREADY_FINISHED`.
+/// same request again), 200 `submitting` while it is being sent (the post is going out; the
+/// same transaction again changes nothing), else 409 `ALREADY_FINISHED`.
 fn answer_existing(
     tx_id: String,
     not_before: i64,
     status: &str,
 ) -> Result<Json<ScheduleAck>, (StatusCode, Json<ApiError>)> {
-    if status == "scheduled" {
-        return Ok(Json(ScheduleAck { tx_id, not_before, status: "scheduled".to_string() }));
+    if status == "scheduled" || status == "submitting" {
+        return Ok(Json(ScheduleAck { tx_id, not_before, status: status.to_string() }));
     }
     Err((
         StatusCode::CONFLICT,
@@ -694,8 +726,29 @@ fn answer_existing(
 pub struct ScheduledListQuery {
     pub pubkey: Option<String>,
     /// Optional proof of ownership: `ts` (ms) and a signature over `list-scheduled:<pubkey>:<ts>`.
+    /// Better sent as the headers `LIST_TS_HEADER` / `LIST_SIGNATURE_HEADER`, which stay out of
+    /// URLs and so out of proxy logs; the query form is kept for the apps that send it.
     pub ts: Option<i64>,
     pub signature: Option<String>,
+}
+
+/// The list proof as headers (`ts` in ms, and the signature hex). Either half falls back to the
+/// query string when its header is absent.
+const LIST_TS_HEADER: &str = "x-scheduled-list-ts";
+const LIST_SIGNATURE_HEADER: &str = "x-scheduled-list-signature";
+
+/// The list proof (`ts`, `signature`): from the headers, else from the query string.
+fn list_proof(headers: &axum::http::HeaderMap, q: &ScheduledListQuery) -> (Option<i64>, Option<String>) {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let ts = header(LIST_TS_HEADER).and_then(|v| v.parse().ok()).or(q.ts);
+    let signature = header(LIST_SIGNATURE_HEADER).or_else(|| q.signature.clone());
+    (ts, signature)
 }
 
 /// How far a signed list request's `ts` may be from now.
@@ -731,20 +784,23 @@ pub struct ScheduledListResponse {
 }
 
 /// GET /scheduled-posts?pubkey= — the owner's scheduled posts. Never serves the transaction bytes.
-/// Every author's key is public, so without the owner's signature (`ts`, `signature`) the text
-/// of a post not published yet is left out: the apps read only each row's outcome.
+/// Every author's key is public, so without the owner's signature (`ts`, `signature`, as headers
+/// or in the query string) the text of a post not published yet is left out: the apps read only
+/// each row's outcome. Nothing here logs the request's URL.
 pub async fn handle_scheduled_posts(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ScheduledListQuery>,
 ) -> Result<Json<ScheduledListResponse>, (StatusCode, Json<ApiError>)> {
     crate::web_server::check_rate_limit(&state, addr).await?;
+    let (ts, signature) = list_proof(&headers, &q);
     let pubkey = q.pubkey.unwrap_or_default().trim().to_lowercase();
     if pubkey.is_empty() {
         return Err(bad_request("missing pubkey"));
     }
     let pubkey_bytes = hex::decode(&pubkey).map_err(|_| bad_request("pubkey is not hex"))?;
-    let signed = list_signed(&pubkey, q.ts, q.signature.as_deref(), now_ms());
+    let signed = list_signed(&pubkey, ts, signature.as_deref(), now_ms());
     let rows = sqlx::query(
         r#"
         SELECT encode(tx_id, 'hex') as tid, not_before, status, submitted_at, error, post_content
@@ -798,7 +854,9 @@ pub struct CancelAck {
     status: String,
 }
 
-/// POST /cancel-scheduled-post — drop a still-`scheduled` entry. A submitted one can't be cancelled.
+/// POST /cancel-scheduled-post — drop a still-`scheduled` entry. A submitted one can't be
+/// cancelled, nor a `submitting` one: it is being sent, or was sent with no answer yet. The key
+/// may be given in any of its forms (x, 02‖x, 03‖x), whichever the post was scheduled under.
 pub async fn handle_cancel_scheduled_post(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
@@ -815,27 +873,33 @@ pub async fn handle_cancel_scheduled_post(
     let pubkey_bytes = hex::decode(&pubkey).map_err(|_| bad_request("pubkey is not hex"))?;
     let res = sqlx::query(
         "UPDATE k_scheduled_posts SET status='cancelled' \
-         WHERE tx_id=$1 AND pubkey=$2 AND status='scheduled'",
+         WHERE tx_id=$1 AND pubkey = ANY($2) AND status='scheduled'",
     )
     .bind(&tx_id_bytes)
-    .bind(&pubkey_bytes)
+    .bind(key_forms(&pubkey_bytes))
     .execute(&state.scheduled_pool)
     .await
-    .map_err(|e| {
-        tracing::warn!("cancel-scheduled-post failed: {e}");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: "storage error".to_string(),
-                code: "INTERNAL_ERROR".to_string(),
-            }),
-        )
-    })?;
+    .map_err(storage_error)?;
     if res.rows_affected() == 0 {
+        // Still 404 NOT_FOUND (what the apps read), with the reason when it is being sent.
+        let sending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM k_scheduled_posts \
+             WHERE tx_id=$1 AND pubkey = ANY($2) AND status='submitting')",
+        )
+        .bind(&tx_id_bytes)
+        .bind(key_forms(&pubkey_bytes))
+        .fetch_one(&state.scheduled_pool)
+        .await
+        .unwrap_or(false);
+        let error = if sending {
+            "the scheduled post with that txId is being sent and can no longer be cancelled"
+        } else {
+            "no cancellable scheduled post with that txId"
+        };
         return Err((
             StatusCode::NOT_FOUND,
             Json(ApiError {
-                error: "no cancellable scheduled post with that txId".to_string(),
+                error: error.to_string(),
                 code: "NOT_FOUND".to_string(),
             }),
         ));
@@ -848,31 +912,138 @@ pub async fn handle_cancel_scheduled_post(
 
 // ------------------------------------------------------------------ scheduler ---
 
+/// First wait after a relay answer that leaves a post to be tried again; doubled after each
+/// such answer in a row, up to `RETRY_MAX_WAIT_MS`.
+const RETRY_FIRST_WAIT_MS: i64 = 60 * 1000;
+const RETRY_MAX_WAIT_MS: i64 = 30 * 60 * 1000;
+/// A post still not sent this long after it was due fails, once it was tried at least
+/// `RETRY_MIN_TRIES` times since the process started (so a restart after a long outage still
+/// tries it a few times first). A wrong internal secret no longer retries forever.
+const GIVE_UP_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
+const RETRY_MIN_TRIES: u32 = 5;
+/// A post sent with no clear answer whose coins are now spent is waited on this long for the
+/// indexer to store its transaction, before it is failed as spent by another one.
+const LANDING_GRACE_MS: i64 = 10 * 60 * 1000;
+
+/// What a relay attempt says about the post.
+#[derive(Debug, PartialEq)]
+enum Relayed {
+    /// The node has it.
+    Sent,
+    /// The node refused the transaction itself (400 bad transaction JSON, 422 refused).
+    Refused,
+    /// It never reached the node: the relay could not be connected to, or refused the request
+    /// before submitting it (401 a wrong secret, 404, 413, 429 …). Safe to cancel.
+    NotSent,
+    /// It may have reached the node: a 5xx (the relay answers 503 for a submit that timed out
+    /// or a node that went away mid-call), or the request failed after it was sent.
+    Unknown,
+}
+
+fn relay_status(status: StatusCode) -> Relayed {
+    if status.is_success() {
+        Relayed::Sent
+    } else if relay_rejected(status) {
+        Relayed::Refused
+    } else if status.is_client_error() {
+        Relayed::NotSent
+    } else {
+        Relayed::Unknown
+    }
+}
+
+/// Wait before the next try after `tries` failed ones in a row.
+fn backoff_ms(tries: u32) -> i64 {
+    let doublings = tries.saturating_sub(1).min(20);
+    (RETRY_FIRST_WAIT_MS << doublings).min(RETRY_MAX_WAIT_MS)
+}
+
+/// Whether a post due at `not_before`, tried `tries` times without being sent, is given up.
+fn gives_up(tries: u32, not_before: i64, now: i64) -> bool {
+    tries >= RETRY_MIN_TRIES && now - not_before >= GIVE_UP_AFTER_MS
+}
+
+/// One post's tries that did not send it, in this process.
+#[derive(Default)]
+struct Retry {
+    tries: u32,
+    /// Not tried again before this (ms).
+    next_ms: i64,
+    /// Since when it has been `submitting` with no clear answer (ms).
+    unknown_since: Option<i64>,
+}
+
+/// The scheduler's memory of posts not sent at the first try, by txId hex.
+#[derive(Default)]
+struct Retries(HashMap<String, Retry>);
+
+impl Retries {
+    /// The posts waiting for their next try, to leave out of the due list.
+    fn waiting(&self, now: i64) -> Vec<Vec<u8>> {
+        self.0
+            .iter()
+            .filter(|(_, r)| r.next_ms > now)
+            .filter_map(|(tid, _)| hex::decode(tid).ok())
+            .collect()
+    }
+
+    /// A try that did not send the post: the next one waits longer. Returns the tries so far.
+    fn failed(&mut self, tid: &str, now: i64) -> u32 {
+        let r = self.0.entry(tid.to_string()).or_default();
+        r.tries += 1;
+        r.next_ms = now + backoff_ms(r.tries);
+        r.tries
+    }
+
+    /// Since when the post has had no clear answer (now, if this is the first time seen).
+    fn unknown_since(&mut self, tid: &str, now: i64) -> i64 {
+        *self.0.entry(tid.to_string()).or_default().unknown_since.get_or_insert(now)
+    }
+
+    /// Look again at the next tick.
+    fn recheck(&mut self, tid: &str, now: i64) {
+        self.0.entry(tid.to_string()).or_default().next_ms = now + RETRY_FIRST_WAIT_MS;
+    }
+
+    fn done(&mut self, tid: &str) {
+        self.0.remove(tid);
+    }
+
+    /// Forget posts gone from the due list (cancelled, or finished elsewhere) once their wait
+    /// is long over.
+    fn forget_stale(&mut self, now: i64) {
+        self.0.retain(|_, r| r.next_ms > now - GIVE_UP_AFTER_MS);
+    }
+}
+
 /// Start the per-minute scheduler that broadcasts due scheduled posts. Each due `scheduled` row
 /// is claimed as `submitting` before it is relayed, so a cancel can no longer succeed after the
-/// relay (SCHEDULED_POST_EDITS.md); then `submitted` on success. A transient relay/network
-/// error puts the row back to `scheduled` so the next tick retries; a node rejection is terminal
-/// (`failed`, no retry) per §5.10.
+/// relay (SCHEDULED_POST_EDITS.md); then `submitted` on success. A row stays `submitting` while
+/// the outcome is unknown (a 5xx or a request lost after it was sent: the node may have it), and
+/// the next tries first check whether the transaction landed. Only an answer that proves the
+/// post never reached the node puts it back to `scheduled` (cancellable). A node rejection is
+/// terminal (`failed`, no retry) per §5.10. Tries back off, and a post still not sent a day after
+/// it was due fails with the last reason.
 pub fn spawn_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
         // Start connecting to the node now, not on the first /schedule-post.
         let _ = node();
-        // A claim outlives its tick only if the process stopped mid-relay: retry it. Had it
-        // reached the node, the retry fails (its coins are spent) instead of sending it twice.
-        match sqlx::query("UPDATE k_scheduled_posts SET status='scheduled' WHERE status='submitting'")
-            .execute(&state.scheduled_pool)
+        // A claim that outlived its tick (the process stopped mid-relay) may have reached the
+        // node: it stays `submitting`, so it can't be cancelled, and the tick checks whether it
+        // landed before sending it again.
+        match sqlx::query_scalar::<_, i64>("SELECT count(*) FROM k_scheduled_posts WHERE status='submitting'")
+            .fetch_one(&state.scheduled_pool)
             .await
         {
-            Ok(r) if r.rows_affected() > 0 => {
-                tracing::warn!("[scheduled] {} post(s) left submitting by a restart are due again", r.rows_affected())
-            }
+            Ok(n) if n > 0 => tracing::warn!("[scheduled] {n} post(s) left submitting by a restart are checked again"),
             Ok(_) => {}
-            Err(e) => tracing::warn!("[scheduled] cannot reset submitting posts: {e}"),
+            Err(e) => tracing::warn!("[scheduled] cannot count submitting posts: {e}"),
         }
         // Small initial delay so the API + node connection settle after startup.
         tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut retries = Retries::default();
         loop {
-            if let Err(e) = tick(&state).await {
+            if let Err(e) = tick(&state, &mut retries).await {
                 tracing::warn!("[scheduled] tick error: {e}");
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -880,18 +1051,24 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
     });
 }
 
-async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
+async fn tick(state: &Arc<AppState>, retries: &mut Retries) -> anyhow::Result<()> {
     let now = now_ms();
     prune(state, now).await;
+    retries.forget_stale(now);
     // Round-robin per key (IDX-019): every key's first due post, then every key's second, …,
-    // so one key's backlog cannot starve the others.
+    // so one key's backlog cannot starve the others. A key is its x-only form, so one author
+    // posting under x, 02‖x and 03‖x gets one turn, not three. Posts waiting for their next try
+    // are left out, so they can't fill the batch.
     let due = sqlx::query(
         r#"
-        SELECT tid, pk, transaction_json FROM (
-            SELECT encode(tx_id, 'hex') AS tid, encode(pubkey, 'hex') AS pk, transaction_json, not_before,
-                   ROW_NUMBER() OVER (PARTITION BY pubkey ORDER BY not_before, created_at) AS turn
-            FROM k_scheduled_posts
-            WHERE status = 'scheduled' AND not_before <= $1
+        SELECT tid, pk, status, not_before, transaction_json FROM (
+            SELECT encode(tx_id, 'hex') AS tid, encode(xk, 'hex') AS pk, status, transaction_json, not_before,
+                   ROW_NUMBER() OVER (PARTITION BY xk ORDER BY not_before, created_at) AS turn
+            FROM (
+                SELECT *, CASE WHEN length(pubkey) = 33 THEN substring(pubkey from 2) ELSE pubkey END AS xk
+                FROM k_scheduled_posts
+                WHERE status IN ('scheduled', 'submitting') AND not_before <= $1 AND NOT (tx_id = ANY($3))
+            ) waiting
         ) due
         ORDER BY turn, not_before
         LIMIT $2
@@ -899,6 +1076,7 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
     )
     .bind(now)
     .bind(TICK_BATCH)
+    .bind(retries.waiting(now))
     .fetch_all(&state.scheduled_pool)
     .await?;
 
@@ -916,11 +1094,15 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
     for row in due {
         let tid: String = row.get("tid");
         let pk: String = row.get("pk");
+        let not_before: i64 = row.get("not_before");
+        // Sent before with no clear answer (or a restart cut it short): the node may have it.
+        let unknown = row.get::<String, _>("status") == "submitting";
         let tx_json_str: String = row.get("transaction_json");
         let transaction: serde_json::Value = match serde_json::from_str(&tx_json_str) {
             Ok(v) => v,
             Err(e) => {
                 mark_failed(state, &tid, &format!("stored transaction not JSON: {e}")).await;
+                retries.done(&tid);
                 continue;
             }
         };
@@ -942,33 +1124,61 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
         }
         if let Some(Some(unspent)) = coins.get(&pk) {
             if let Some((txid, index)) = first_missing(&inputs, unspent) {
-                if already_sent(&tid, unspent).await {
+                let reason = format!("input {txid}:{index} is already spent");
+                if landed(state, &tid, Some(unspent)).await {
                     mark_submitted(state, &tid).await;
+                    retries.done(&tid);
                     tracing::info!("[scheduled] {tid} was already on the node; submitted");
+                } else if unknown && now - retries.unknown_since(&tid, now) < LANDING_GRACE_MS {
+                    // Likely spent by this very post, not stored by the indexer yet.
+                    retries.recheck(&tid, now);
                 } else {
-                    mark_failed(state, &tid, &format!("input {txid}:{index} is already spent")).await;
+                    mark_failed(state, &tid, &reason).await;
+                    retries.done(&tid);
                 }
                 continue;
             }
         }
-        // Claim it: a cancel that landed since the select wins, and none can win after this.
-        let claimed = sqlx::query(
-            "UPDATE k_scheduled_posts SET status='submitting' WHERE tx_id=$1 AND status='scheduled'",
-        )
-        .bind(hex::decode(&tid).unwrap_or_default())
-        .execute(&state.scheduled_pool)
-        .await?;
-        if claimed.rows_affected() == 0 {
-            continue;
+        if unknown {
+            // Its coins are unspent (or can't be checked): not accepted. Sent again below; a
+            // node that still holds it in its mempool answers that it has it.
+            retries.unknown_since(&tid, now);
+        } else {
+            // Claim it: a cancel that landed since the select wins, and none can win after this.
+            let claimed = sqlx::query(
+                "UPDATE k_scheduled_posts SET status='submitting' WHERE tx_id=$1 AND status='scheduled'",
+            )
+            .bind(hex::decode(&tid).unwrap_or_default())
+            .execute(&state.scheduled_pool)
+            .await?;
+            if claimed.rows_affected() == 0 {
+                continue;
+            }
         }
         let body = serde_json::json!({ "transaction": inner_tx(&transaction) });
         let mut rb = state.http.post(&submit_url).json(&body);
         if let Some(s) = &secret {
             rb = rb.header("x-internal-secret", s);
         }
-        match rb.send().await {
-            Ok(resp) if resp.status().is_success() => {
+        let (outcome, reason) = match rb.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                match relay_status(status) {
+                    // The node's own words, as the row's error has always read.
+                    Relayed::Refused => (Relayed::Refused, msg),
+                    outcome => (outcome, format!("relay answered {status}: {msg}")),
+                }
+            }
+            // Never connected: the request did not go out.
+            Err(e) if e.is_connect() => (Relayed::NotSent, format!("relay unreachable: {e}")),
+            // Timed out or cut off after it was sent.
+            Err(e) => (Relayed::Unknown, format!("relay gave no answer: {e}")),
+        };
+        match outcome {
+            Relayed::Sent => {
                 mark_submitted(state, &tid).await;
+                retries.done(&tid);
                 tracing::info!("[scheduled] submitted {tid}");
                 // Its coins are spent now, for this key's later rows in the same tick.
                 if let Some(Some(unspent)) = coins.get_mut(&pk) {
@@ -977,24 +1187,40 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
                     }
                 }
             }
-            Ok(resp) if relay_rejected(resp.status()) => {
-                // The node refused the transaction itself (e.g. inputs already spent): terminal,
-                // no retry (§5.10).
-                let msg = resp.text().await.unwrap_or_default();
-                mark_failed(state, &tid, &format!("submit rejected: {msg}")).await;
+            Relayed::Refused => {
+                // The node refused the transaction itself: terminal, no retry (§5.10). Unless an
+                // earlier send already landed it (its coins spent by itself).
+                if landed(state, &tid, None).await {
+                    mark_submitted(state, &tid).await;
+                    retries.done(&tid);
+                    tracing::info!("[scheduled] {tid} was already on the node; submitted");
+                } else if unknown && now - retries.unknown_since(&tid, now) < LANDING_GRACE_MS {
+                    retries.recheck(&tid, now);
+                    tracing::warn!("[scheduled] {tid} refused after an unanswered send, checking again: {reason}");
+                } else {
+                    mark_failed(state, &tid, &format!("submit rejected: {reason}")).await;
+                    retries.done(&tid);
+                }
             }
-            Ok(resp) => {
-                // The node or the relay couldn't take it now (a node restart answers 503): its
-                // coins are unspent, so the next tick tries again.
-                let status = resp.status();
-                let msg = resp.text().await.unwrap_or_default();
-                unclaim(state, &tid).await;
-                tracing::warn!("[scheduled] relay answered {status} for {tid}, will retry: {msg}");
-            }
-            Err(e) => {
-                // Relay unreachable — transient; back to 'scheduled' so the next tick retries.
-                unclaim(state, &tid).await;
-                tracing::warn!("[scheduled] relay unreachable for {tid}, will retry: {e}");
+            Relayed::NotSent | Relayed::Unknown => {
+                if outcome == Relayed::NotSent && !unknown {
+                    // Never reached the node, nor did an earlier try: cancellable again.
+                    unclaim(state, &tid).await;
+                } else {
+                    // The node may have it: stays `submitting`, so a cancel can't claim it unsent.
+                    retries.unknown_since(&tid, now);
+                }
+                let tries = retries.failed(&tid, now);
+                if gives_up(tries, not_before, now) {
+                    if landed(state, &tid, None).await {
+                        mark_submitted(state, &tid).await;
+                    } else {
+                        mark_failed(state, &tid, &format!("not sent after {tries} tries since it was due: {reason}")).await;
+                    }
+                    retries.done(&tid);
+                } else {
+                    tracing::warn!("[scheduled] {tid} not sent (try {tries}), will retry: {reason}");
+                }
             }
         }
     }
@@ -1031,7 +1257,7 @@ async fn prune(state: &Arc<AppState>, now: i64) {
 
 /// The relay's answers that end a post: the transaction itself was refused (400 bad transaction
 /// JSON, 422 refused by the node). Every other one (5xx, a node restart, a bad secret) leaves it
-/// to be tried again.
+/// to be tried again, with a growing wait, for up to `GIVE_UP_AFTER_MS` past its time.
 fn relay_rejected(status: StatusCode) -> bool {
     matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
 }
@@ -1117,6 +1343,80 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_may_have_reached_the_node_is_not_unsent() {
+        assert_eq!(relay_status(StatusCode::OK), Relayed::Sent);
+        assert_eq!(relay_status(StatusCode::BAD_REQUEST), Relayed::Refused);
+        assert_eq!(relay_status(StatusCode::UNPROCESSABLE_ENTITY), Relayed::Refused);
+        // Refused by the relay before it submits: never reached the node.
+        for unsent in [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND, StatusCode::PAYLOAD_TOO_LARGE, StatusCode::TOO_MANY_REQUESTS] {
+            assert_eq!(relay_status(unsent), Relayed::NotSent, "{unsent}");
+        }
+        // A 503 is also a submit that timed out: the node may have it.
+        for unknown in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::BAD_GATEWAY, StatusCode::INTERNAL_SERVER_ERROR, StatusCode::GATEWAY_TIMEOUT] {
+            assert_eq!(relay_status(unknown), Relayed::Unknown, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn retries_back_off_and_give_up() {
+        assert_eq!(backoff_ms(1), RETRY_FIRST_WAIT_MS);
+        assert_eq!(backoff_ms(2), 2 * RETRY_FIRST_WAIT_MS);
+        assert_eq!(backoff_ms(3), 4 * RETRY_FIRST_WAIT_MS);
+        assert_eq!(backoff_ms(40), RETRY_MAX_WAIT_MS);
+        assert_eq!(backoff_ms(u32::MAX), RETRY_MAX_WAIT_MS);
+        let due = 1_000_000;
+        assert!(!gives_up(RETRY_MIN_TRIES, due, due + GIVE_UP_AFTER_MS - 1));
+        assert!(!gives_up(RETRY_MIN_TRIES - 1, due, due + 10 * GIVE_UP_AFTER_MS), "a restart still tries a few times");
+        assert!(gives_up(RETRY_MIN_TRIES, due, due + GIVE_UP_AFTER_MS));
+
+        let tid = "ab".repeat(32);
+        let mut r = Retries::default();
+        let now = 5_000_000;
+        assert!(r.waiting(now).is_empty());
+        assert_eq!(r.failed(&tid, now), 1);
+        assert_eq!(r.waiting(now), vec![hex::decode(&tid).unwrap()]);
+        assert!(r.waiting(now + RETRY_FIRST_WAIT_MS).is_empty(), "due again after its wait");
+        assert_eq!(r.failed(&tid, now), 2);
+        assert_eq!(r.unknown_since(&tid, now), now);
+        assert_eq!(r.unknown_since(&tid, now + 99), now, "kept from the first time");
+        r.forget_stale(now);
+        assert_eq!(r.0.len(), 1);
+        r.forget_stale(now + 2 * GIVE_UP_AFTER_MS);
+        assert!(r.0.is_empty());
+        r.failed(&tid, now);
+        r.done(&tid);
+        assert!(r.waiting(now).is_empty());
+    }
+
+    #[test]
+    fn a_key_is_one_author_in_every_form() {
+        let x = vec![9u8; 32];
+        assert_eq!(x_only(&x), &x[..]);
+        assert_eq!(x_only(&[&[2u8][..], &x].concat()), &x[..]);
+        assert_eq!(x_only(&[&[3u8][..], &x].concat()), &x[..]);
+        // Cancel matches every stored form of the key it is given.
+        for given in [x.clone(), [&[2u8][..], &x].concat(), [&[3u8][..], &x].concat()] {
+            let forms = key_forms(&given);
+            for stored in [x.clone(), [&[2u8][..], &x].concat(), [&[3u8][..], &x].concat()] {
+                assert!(forms.contains(&stored));
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_proof_may_come_as_headers() {
+        let q = ScheduledListQuery { pubkey: None, ts: Some(1), signature: Some("q".into()) };
+        let mut headers = axum::http::HeaderMap::new();
+        assert_eq!(list_proof(&headers, &q), (Some(1), Some("q".to_string())), "the query form still works");
+        headers.insert(LIST_TS_HEADER, "22".parse().unwrap());
+        headers.insert(LIST_SIGNATURE_HEADER, " ab ".parse().unwrap());
+        assert_eq!(list_proof(&headers, &q), (Some(22), Some("ab".to_string())));
+        let bare = ScheduledListQuery { pubkey: None, ts: None, signature: None };
+        assert_eq!(list_proof(&headers, &bare), (Some(22), Some("ab".to_string())));
+        assert_eq!(list_proof(&axum::http::HeaderMap::new(), &bare), (None, None));
+    }
+
+    #[test]
     fn a_list_request_is_signed_only_by_the_owner_and_only_now() {
         use kaspa_wallet_core::message::{sign_message, PersonalMessage, SignMessageOptions};
         let secp = secp256k1::Secp256k1::new();
@@ -1140,7 +1440,10 @@ mod tests {
     fn a_seen_tx_id_is_scheduled_only_while_it_waits() {
         let ok = answer_existing("aa".into(), 5, "scheduled").unwrap();
         assert_eq!((ok.0.status.as_str(), ok.0.not_before), ("scheduled", 5));
-        for status in ["submitting", "submitted", "failed", "cancelled"] {
+        // Being sent: not "already finished", the post is going out.
+        let sending = answer_existing("aa".into(), 5, "submitting").unwrap();
+        assert_eq!((sending.0.status.as_str(), sending.0.not_before), ("submitting", 5));
+        for status in ["submitted", "failed", "cancelled"] {
             let (code, Json(err)) = answer_existing("aa".into(), 5, status).err().unwrap();
             assert_eq!(code, StatusCode::CONFLICT);
             assert_eq!(err.code, "ALREADY_FINISHED");

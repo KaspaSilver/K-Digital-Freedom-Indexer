@@ -136,18 +136,21 @@ pub async fn post_timeout_add(
 
     let since = started_at - TIMEOUT_MS;
     let xonly = xonly_key(&addr);
-    let purged = purge(&state.pool, &address, xonly.clone(), since).await.map_err(ApiError::db)?;
+    // None only if the timeout was removed again in this instant: nothing to purge then.
+    let purged = purge(&state.pool, &address, xonly.clone(), since).await.map_err(ApiError::db)?.unwrap_or_default();
     let total = purged.total();
     add_purged(&state.pool, &address, total).await.map_err(ApiError::db)?;
     info!("kachat-admin timed out {address} until {expires_at} and purged {total} rows from the last 24 h");
 
-    // Whatever was stored before every process reread the list.
+    // Whatever was stored before every process reread the list. Not if the timeout was removed
+    // (or ended) in the meantime: what the address posts after that is kept.
     let pool = state.pool.clone();
     let late = address.clone();
     tokio::spawn(async move {
         tokio::time::sleep(SECOND_PASS).await;
         match purge(&pool, &late, xonly, since).await {
-            Ok(more) if more.total() > 0 => {
+            Ok(None) => info!("kachat-admin timeout of {late}: removed before the second pass, skipped"),
+            Ok(Some(more)) if more.total() > 0 => {
                 info!("kachat-admin timeout of {late}: second pass purged {} rows", more.total());
                 if let Err(e) = add_purged(&pool, &late, more.total()).await {
                     warn!("timeouts: could not count the second pass for {late}: {e}");
@@ -219,12 +222,24 @@ fn kx(col: &str) -> String {
 ///   deleted when there is none (an edit overwrites the original text).
 /// - Room messages and game stamps by address.
 /// - Profile records by address; the shown profile goes back to the last earlier one, if any.
-async fn purge(pool: &PgPool, address: &str, xonly: Option<Vec<u8>>, since: i64) -> Result<Purged, sqlx::Error> {
+///
+/// Only while the timeout is still running: None, and nothing purged, once it was removed or
+/// ended. Its entry is held (`FOR SHARE`) until the purge commits, so a removal waits for it.
+async fn purge(pool: &PgPool, address: &str, xonly: Option<Vec<u8>>, since: i64) -> Result<Option<Purged>, sqlx::Error> {
     // An address with no x-only key (a script address) has no KaPosts: match nothing.
     let key = xonly.unwrap_or_default();
     let mut tx = pool.begin().await?;
     let mut purged = Purged::default();
     let now = now_ms();
+    let running = sqlx::query_scalar::<_, i32>(STILL_RUNNING_SQL)
+        .bind(address)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+    if !running {
+        return Ok(None);
+    }
 
     let rooms: Vec<String> = sqlx::query_scalar(&tombstoned(
         "DELETE FROM kachat_broadcasts WHERE sender_address = $2 AND block_time >= $3 RETURNING transaction_id, channel",
@@ -355,16 +370,23 @@ async fn purge(pool: &PgPool, address: &str, xonly: Option<Vec<u8>>, since: i64)
     }
 
     tx.commit().await?;
-    Ok(purged)
+    Ok(Some(purged))
 }
 
+/// Locks the address's running timeout for the purge's transaction; no row once it was removed
+/// or ended. `$2` is now (ms).
+const STILL_RUNNING_SQL: &str =
+    "SELECT 1 FROM kachat_address_timeouts WHERE address = $1 AND expires_at > $2 FOR SHARE";
+
 /// The rows keyed by a post, which go with it: its poll and the poll's votes, cached
-/// translations, mentions, votes and edits. Hashtags cascade. `$1` is the posts' ids.
-pub(crate) const POST_DEPENDENTS: [&str; 6] = [
+/// translations, mentions, votes (with their notifications) and edits. Hashtags cascade. `$1` is the posts' ids.
+pub(crate) const POST_DEPENDENTS: [&str; 7] = [
     "DELETE FROM k_polls WHERE post_id = ANY($1)",
     "DELETE FROM k_poll_votes WHERE poll_id = ANY($1)",
     "DELETE FROM post_translations WHERE post_id = ANY($1)",
     "DELETE FROM k_mentions WHERE content_id = ANY($1)",
+    // The notifications the votes on the posts gave (`content_id` is the vote), before the votes.
+    "DELETE FROM k_mentions WHERE content_type = 'vote' AND content_id IN (SELECT transaction_id FROM k_votes WHERE post_id = ANY($1))",
     "DELETE FROM k_votes WHERE post_id = ANY($1)",
     "DELETE FROM k_edits WHERE post_id = ANY($1)",
 ];
@@ -407,5 +429,12 @@ mod tests {
         assert!(sql.contains("SELECT transaction_id, $1 FROM gone"));
         assert!(sql.ends_with("SELECT transaction_id FROM gone"));
         assert!(!sql.contains("$4"));
+    }
+
+    #[test]
+    fn vote_notifications_go_before_their_votes() {
+        let at = |needle: &str| POST_DEPENDENTS.iter().position(|sql| sql.contains(needle)).unwrap();
+        assert!(at("content_type = 'vote'") < at("DELETE FROM k_votes"));
+        assert!(STILL_RUNNING_SQL.contains("expires_at > $2") && STILL_RUNNING_SQL.ends_with("FOR SHARE"));
     }
 }

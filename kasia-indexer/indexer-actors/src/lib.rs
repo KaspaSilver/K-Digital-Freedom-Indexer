@@ -134,21 +134,22 @@ pub fn take_coinbase_credit(tx_id: &[u8; 32]) -> Option<HeldCoinbase> {
     PENDING_COINBASE.lock().ok()?.remove(tx_id).map(|(_, held)| held)
 }
 
-/// Txs whose records were dropped because their sender is blocked (oldest forgotten first). The
-/// same tx can arrive again in another block, with its sender unknown at that time: it is not
-/// stored again. Not persisted; after a restart such a tx is caught when its sender resolves.
+/// Txs whose records were dropped once their sender resolved: a blocked sender, or one personal
+/// mode doesn't keep (oldest forgotten first). The same tx can arrive again in another block,
+/// with its sender unknown at that time: it is not stored again. Not persisted; after a restart
+/// such a tx is caught when its sender resolves.
 static BLOCKED_TXS: LazyLock<std::sync::Mutex<fifo_set::FifoSet<[u8; 32]>>> =
     LazyLock::new(|| std::sync::Mutex::new(fifo_set::FifoSet::new(BLOCKED_TXS_CAPACITY)));
 const BLOCKED_TXS_CAPACITY: usize = 50_000;
 
-/// Remember that `tx_id` was sent by a blocked address.
+/// Remember that `tx_id`'s records were dropped for its sender.
 pub fn remember_blocked_tx(tx_id: [u8; 32]) {
     if let Ok(mut txs) = BLOCKED_TXS.lock() {
         txs.insert(tx_id);
     }
 }
 
-/// Was `tx_id` already found to be sent by a blocked address?
+/// Were `tx_id`'s records already dropped for its sender?
 pub fn is_blocked_tx(tx_id: &[u8; 32]) -> bool {
     BLOCKED_TXS.lock().map(|txs| txs.contains(tx_id)).unwrap_or(false)
 }
@@ -215,6 +216,24 @@ pub fn set_gift_addresses(addrs: HashSet<AddressPayload>) {
     }
 }
 
+/// Add and remove gift addresses (a registration change), without copying the whole set.
+pub fn change_gift_addresses(added: &[AddressPayload], removed: &[AddressPayload]) {
+    change_set(&GIFT_ADDRESSES, added, removed);
+}
+
+fn change_set(
+    set: &RwLock<HashSet<AddressPayload>>,
+    added: &[AddressPayload],
+    removed: &[AddressPayload],
+) {
+    if let Ok(mut guard) = set.write() {
+        for address in removed {
+            guard.remove(address);
+        }
+        guard.extend(added.iter().copied());
+    }
+}
+
 pub fn gift_addresses_empty() -> bool {
     GIFT_ADDRESSES.read().map(|g| g.is_empty()).unwrap_or(true)
 }
@@ -265,6 +284,11 @@ pub fn set_gift_request_pots(addrs: HashSet<AddressPayload>) {
     }
 }
 
+/// Add and remove request pots (a registration change), without copying the whole set.
+pub fn change_gift_request_pots(added: &[AddressPayload], removed: &[AddressPayload]) {
+    change_set(&GIFT_REQUEST_POTS, added, removed);
+}
+
 pub fn gift_request_pots_empty() -> bool {
     GIFT_REQUEST_POTS.read().map(|g| g.is_empty()).unwrap_or(true)
 }
@@ -291,11 +315,11 @@ pub fn hold_gift_spend(tx_id: [u8; 32], event: crate::push::GiftPushEvent) {
     if let Ok(mut pending) = PENDING_GIFT_SPENDS.lock() {
         let now = std::time::Instant::now();
         pending.retain(|_, (at, _)| now.duration_since(*at) < PENDING_GIFT_SPEND_TTL);
-        pending
-            .entry(tx_id)
-            .or_insert_with(|| (now, Vec::new()))
-            .1
-            .push(event);
+        // A retried block, or another block carrying the same tx, holds the same event again:
+        // the later copy replaces the earlier one.
+        let held = &mut pending.entry(tx_id).or_insert_with(|| (now, Vec::new())).1;
+        held.retain(|e| std::mem::discriminant(e) != std::mem::discriminant(&event));
+        held.push(event);
     }
 }
 

@@ -51,6 +51,11 @@ impl GiftOutpointPartition {
             .transpose()
     }
 
+    /// Whether the committed state holds `key`. Adds no read-conflict tracking.
+    pub fn contains_committed(&self, key: &WatchedOutpointKey) -> anyhow::Result<bool> {
+        Ok(self.0.inner().contains_key(key.as_bytes())?)
+    }
+
     pub fn remove_wtx(&self, wtx: &mut WriteTransaction, key: &WatchedOutpointKey) {
         wtx.remove(&self.0, key.as_bytes())
     }

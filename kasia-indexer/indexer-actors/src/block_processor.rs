@@ -124,6 +124,10 @@ pub struct BlockProcessor {
     /// until that block commits, so a retry writes them again.
     #[builder(default)]
     found_gift_coins: Vec<crate::GiftCoinFound>,
+    /// Gift coins written by the block being handled (tx id, output index): a spend in the same
+    /// block reads them through the write transaction, every other input only the committed state.
+    #[builder(default)]
+    gift_coins_written: std::cell::RefCell<std::collections::HashSet<([u8; 32], u32)>>,
     /// Sender lookups for the block being written, sent once it commits: (accepting daa, tx id).
     #[builder(default)]
     sender_requests: Vec<(u64, [u8; 32])>,
@@ -396,6 +400,7 @@ impl BlockProcessor {
     ) -> anyhow::Result<()> {
         // A retry after a conflict starts over.
         self.sender_requests.clear();
+        self.gift_coins_written.get_mut().clear();
         if let Some((last_prune, cursor, gift_cursor)) = self.watched_prune_undo.take() {
             self.last_watched_prune = last_prune;
             self.watched_gc_cursor = cursor;
@@ -529,6 +534,7 @@ impl BlockProcessor {
         self.found_gift_coins.extend(crate::take_found_gift_coins());
         for (tx_id, index, address, amount) in &self.found_gift_coins {
             if crate::gift_address_contains(address) {
+                self.gift_coins_written.get_mut().insert((*tx_id, *index));
                 self.gift_outpoint_partition.insert_wtx(
                     wtx,
                     &WatchedOutpointKey {
@@ -567,6 +573,16 @@ impl BlockProcessor {
                 tx_id: input.previous_outpoint.transaction_id.as_bytes(),
                 index: input.previous_outpoint.index.into(),
             };
+            // Most inputs spend no gift coin: the committed state and this block's own coins say
+            // so without a read through the write transaction (and its conflict tracking).
+            if !self
+                .gift_coins_written
+                .borrow()
+                .contains(&(outpoint.tx_id, outpoint.index.get()))
+                && !self.gift_outpoint_partition.contains_committed(&outpoint)?
+            {
+                continue;
+            }
             let Some(coin) = self.gift_outpoint_partition.get_wtx(wtx, &outpoint)? else {
                 continue;
             };
@@ -576,12 +592,14 @@ impl BlockProcessor {
                 None => taken.push((coin.address, coin.amount.get())),
             }
         }
-        let mut outputs: Vec<(AddressPayload, u64)> = Vec::new();
         for (index, output) in tx.outputs.iter().enumerate() {
             let Ok(address) = AddressPayload::try_from(&output.script_public_key) else {
                 continue;
             };
             if crate::gift_address_contains(&address) {
+                self.gift_coins_written
+                    .borrow_mut()
+                    .insert((tx_id_bytes, index as u32));
                 self.gift_outpoint_partition.insert_wtx(
                     wtx,
                     &WatchedOutpointKey {
@@ -594,9 +612,17 @@ impl BlockProcessor {
                     },
                 );
             }
-            outputs.push((address, output.value));
         }
         if !taken.is_empty() {
+            let outputs = tx
+                .outputs
+                .iter()
+                .filter_map(|output| {
+                    AddressPayload::try_from(&output.script_public_key)
+                        .ok()
+                        .map(|address| (address, output.value))
+                })
+                .collect();
             crate::hold_gift_spend(
                 tx_id_bytes,
                 GiftPushEvent::Opened(GiftOpenedEvent {
@@ -872,7 +898,8 @@ impl BlockProcessor {
         // its sender's key, so it is caught even before the sender's address is known; any other
         // record with an unknown sender is caught when the sender resolves
         // (virtual_chain_processor `handle_sender_address`).
-        // A tx already dropped for its blocked sender (it came in another block) is caught too.
+        // A tx already dropped for its sender (blocked, or not kept in personal mode; it came in
+        // another block) is caught too.
         let blocked = sender.as_ref().is_some_and(crate::is_blocked_address)
             || crate::is_blocked_tx(&tx_id.as_bytes())
             || matches!(&op, SealedOperation::GroupMessageV1(gm)
@@ -945,11 +972,18 @@ impl BlockProcessor {
         // With the sender unknown, the receiver may be the sender's own change at output 0. Note
         // where the records go if so (virtual_chain_processor `handle_sender_address`). Not when
         // an earlier copy of the tx is already resolved: its rows stay where they are, and these
-        // must join them.
+        // must join them. In personal mode a tx with no other output (a group message, a
+        // self-stash) notes its own receiver, so the sender resolution can tell it from a later
+        // copy of a resolved tx and check it (virtual_chain_processor `personal_keeps`).
         if sender.is_none()
             && !entries.is_empty()
             && previous.is_none_or(|previous| previous.has_entries)
-            && let Some(alt) = alt_receiver(&tx.outputs, receiver)
+            && let Some(alt) = alt_receiver(&tx.outputs, receiver).or_else(|| {
+                crate::personal_filtering_active().then(|| AltReceiver {
+                    receiver,
+                    amount: amount.into(),
+                })
+            })
         {
             self.tx_alt_receiver_partition
                 .insert_wtx(wtx, &tx_id.as_bytes(), &alt);
