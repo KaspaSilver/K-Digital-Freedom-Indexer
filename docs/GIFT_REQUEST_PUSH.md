@@ -1,0 +1,59 @@
+# Push when someone asks for a gift through a request pot
+
+**For:** the indexer session (push service). **From:** K iOS, 2026-12-05. **Status:** open.
+
+Gift Requests: a K user puts a permanent link in their bio; someone new to K taps it, makes an account and asks them
+for a gift. The request is an on-chain transaction through the owner's **request pot**, a covenant
+(`contracts/gift_request_pot.sil` in the iPhone repo; MESSAGING.md "Gift Requests"). K finds requests from the node
+and the Kaspa REST API alone; this push is only the notice while K is closed, the same kind of exception as
+`GIFT_OPENED_PUSH.md`. Nothing else about requests moves to the indexer.
+
+## What a request is on chain
+
+A transaction spending one coin of the pot's P2SH address straight back to that same address (one input, one output,
+the output slightly smaller: the fee), with a payload starting `kchat:1:giftask:` (a note sealed to the owner; the
+indexer can't read it and needn't). Its input's signature script starts `04030e3147` (the `ask` entry's tag). The
+owner taking Kaspa out (`takeOut`, tag `8e53bef6` after a 65-byte signature) is not a request.
+
+## Registration
+
+A new optional field on `POST /push/register` and the update, beside `gift_addresses`:
+
+```json
+"gift_request_pots": ["kaspa:p..."]
+```
+
+- This account's pot address, once it has held Kaspa (K sends at most one; accept up to 4).
+- Replace on every register and update, forget on unregister. Missing or empty: nothing changes.
+
+## The push
+
+When an **accepted** transaction has an input spending an output of one of a device's `gift_request_pots`, the
+input's signature script starts with `04030e3147`, and the payload starts with `kchat:1:giftask:`, send that device one
+push:
+
+- `type`: `"gift_request"`
+- `tx_id`: the request's transaction id
+- `address`: the pot address
+- `aps`: `alert` title "Gift Request", body "Someone new asked you for a gift.", `mutable-content: 1`,
+  `thread-id: "gift-requests"`, sound unless the device turned sound off (`notify_sound`), the device's badge as for
+  any other push. K's notification extension words it in the phone's language.
+- `apns-collapse-id`: the `tx_id`.
+
+Rules:
+- Accepted only, once per (device, tx_id).
+- At most one push per pot per minute per device: the pot takes one request a minute per coin anyway, and spam
+  shouldn't buzz a phone more than that. Drop the extras (K reads them all when opened).
+- Not tied to Address Activity or the chat kinds; the master switch is the app's.
+
+## Privacy
+
+The pot address is worked out from the owner's chatting address by anyone, so registering it says nothing new
+beyond the device wanting to hear of it. Don't log or expose the list, and don't use it for anything else.
+
+## Test
+
+1. In K: Wallet > Kaspa Gifts > Create or View Your Gift Request Link, Add Kaspa to the pot (0.2 KAS is plenty).
+2. Close K. On another phone with a brand-new K account, open the link and Ask for a Gift.
+3. One push on the owner's phone, "Gift Request: Someone new asked you for a gift.", opening Gift Requests.
+4. Take Out on the owner's phone: no push.
