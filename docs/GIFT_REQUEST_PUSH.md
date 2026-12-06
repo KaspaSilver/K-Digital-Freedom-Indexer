@@ -11,7 +11,8 @@ and the Kaspa REST API alone; this push is only the notice while K is closed, th
 ## What a request is on chain
 
 A transaction spending one coin of the pot's P2SH address straight back to that same address (one input, one output,
-the output slightly smaller: the fee), with a payload starting `kchat:1:giftask:` (a note sealed to the owner; the
+the output smaller by at most 250,000 sompi: the fee; the input at least 6,000 DAA old), with a payload starting
+`kchat:1:giftask:` (a note sealed to the owner; the
 indexer can't read it and needn't). Its input's signature script starts `04030e3147` (the `ask` entry's tag). The
 owner taking Kaspa out (`takeOut`, tag `8e53bef6` after a 65-byte signature) is not a request.
 
@@ -35,6 +36,9 @@ push:
 - `type`: `"gift_request"`
 - `tx_id`: the request's transaction id
 - `address`: the pot address
+- `payload`: the transaction's payload, hex (at most 700 bytes, so 1,400 hex characters; K caps it there). K's
+  notification extension opens the note with the account's key and checks the asker's signature: a request it can't
+  read is spam K won't list, and doesn't ring. Required: without it every garbage request would ring.
 - `aps`: `alert` title "Gift Request", body "Someone new asked you for a gift.", `mutable-content: 1`,
   `thread-id: "gift-requests"`, sound unless the device turned sound off (`notify_sound`), the device's badge as for
   any other push. K's notification extension words it in the phone's language.
@@ -42,8 +46,8 @@ push:
 
 Rules:
 - Accepted only, once per (device, tx_id).
-- At most one push per pot per minute per device: the pot takes one request a minute per coin anyway, and spam
-  shouldn't buzz a phone more than that. Drop the extras (K reads them all when opened).
+- At most one push per pot every ten minutes per device: the pot takes one request every ten minutes per coin, and
+  K keeps it one coin. Drop the extras (K reads them all when opened).
 - Not tied to Address Activity or the chat kinds; the master switch is the app's.
 
 ## Privacy
