@@ -3,7 +3,7 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
-> **From the K iOS app (2026-12-05), open:** `GIFT_REQUEST_PUSH.md` (a `gift_request` push when someone asks for a gift
+> **From the K iOS app (2026-12-05), done (f8f7844):** `GIFT_REQUEST_PUSH.md` (a `gift_request` push when someone asks for a gift
 > through one of a device's `gift_request_pots`: the owner of a gift request link hears of a request while K is closed).
 
 > **From the K iOS app (2026-12-05), done (51ddc7e):** `GIFT_OPENED_PUSH.md` (a `gift_opened` push when one of a
