@@ -136,6 +136,9 @@ pub struct PurgeMatch {
     channel: Option<String>,
     /// The list entry it contains (the first one found).
     word: String,
+    /// A KaPost of a posts denylist author, found in the denylist's archive (not shown now).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archived: bool,
     preview: String,
     timestamp: i64,
 }
@@ -147,6 +150,9 @@ pub struct PurgeResult {
     public_chats: u64,
     /// KaPosts (posts, replies, quotes, polls, profile broadcasts) the list catches.
     kaposts: u64,
+    /// KaPosts of posts denylist authors the list catches in the denylist's archive: removed
+    /// from it, so removing the author doesn't bring them back.
+    archived: u64,
     total: u64,
     /// Up to 50 of them, newest first.
     matches: Vec<PurgeMatch>,
@@ -194,6 +200,7 @@ pub async fn post_word_filter_purge(
                     word: word.to_string(),
                     preview: content.chars().take(200).collect(),
                     timestamp: r.get("block_time"),
+                    archived: false,
                 });
                 room_txs.push(tx);
             }
@@ -244,6 +251,7 @@ pub async fn post_word_filter_purge(
                         word: word.to_string(),
                         preview: text.trim().chars().take(200).collect(),
                         timestamp: r.get("block_time"),
+                        archived: false,
                     });
                     if src == "c" { content_txs.push(tx) } else { profile_txs.push(tx) }
                 }
@@ -251,11 +259,53 @@ pub async fn post_word_filter_purge(
         }
     }
 
+    // A posts denylist author's posts and profile sit in the denylist's archive while listed:
+    // read there too, so a purge for good also reaches them.
+    crate::author_purge::ensure_archive(&state.pool).await.map_err(ApiError::db)?;
+    let mut archived_txs: Vec<Vec<u8>> = Vec::new();
+    for sql in [ARCHIVED_POSTS_SQL, ARCHIVED_PROFILES_SQL] {
+        let mut after: (Vec<u8>, i64) = (Vec::new(), 0);
+        loop {
+            let posts = sqlx::query(sql)
+                .bind(&after.0)
+                .bind(after.1)
+                .bind(PURGE_PAGE)
+                .fetch_all(&state.pool)
+                .await
+                .map_err(ApiError::db)?;
+            let Some(last) = posts.last() else { break };
+            after = (last.get("pubkey"), last.get("id"));
+            for r in &posts {
+                let text: String = r.get("text");
+                let options: String = r.get("options");
+                let mut texts = vec![text.clone()];
+                texts.extend(options.split(',').filter(|o| !o.is_empty()).filter_map(decode_b64));
+                if let Some(word) = filter.first_match(&texts) {
+                    let tx: Vec<u8> = r.get("transaction_id");
+                    keep_sample(&mut matches, PurgeMatch {
+                        tx_id: hex::encode(&tx),
+                        kind: "kapost",
+                        channel: None,
+                        word: word.to_string(),
+                        preview: text.trim().chars().take(200).collect(),
+                        timestamp: r.get("block_time"),
+                        archived: true,
+                    });
+                    archived_txs.push(tx);
+                }
+            }
+        }
+    }
+
     let public_chats = room_txs.len() as u64;
     let kaposts = (content_txs.len() + profile_txs.len()) as u64;
-    if !req.dry_run && public_chats + kaposts > 0 {
+    let archived = archived_txs.len() as u64;
+    if !req.dry_run && public_chats + kaposts + archived > 0 {
         let now = now_ms();
         let mut tx = state.pool.begin().await.map_err(ApiError::db)?;
+        // The archive's lock first: a denylist change running now is waited for, rather than
+        // deadlocking with it on the posts both delete.
+        sqlx::query(crate::author_purge::LOCK_FOR_FORGET_SQL).execute(&mut *tx).await.map_err(ApiError::db)?;
         for (table, txs) in [("kachat_broadcasts", &room_txs), ("k_contents", &content_txs), ("k_broadcasts", &profile_txs)] {
             if txs.is_empty() {
                 continue;
@@ -271,14 +321,58 @@ pub async fn post_word_filter_purge(
         }
         // What hangs off the posts goes with them: a mention notification outlived its post.
         crate::timeouts::with_posts(&mut tx, &content_txs).await.map_err(ApiError::db)?;
+        // Out of the archive, with what hangs off them there; tombstoned (the denylist add
+        // already did), and the restore lifts only the tombstones of rows still archived.
+        if !archived_txs.is_empty() {
+            sqlx::query_scalar::<_, i64>(crate::author_purge::FORGET_ARCHIVED_SQL)
+                .bind(&archived_txs)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(ApiError::db)?;
+            sqlx::query(
+                "INSERT INTO kachat_removed_txs (transaction_id, removed_at) SELECT unnest($1::BYTEA[]), $2 \
+                 ON CONFLICT (transaction_id) DO NOTHING",
+            )
+            .bind(&archived_txs)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(ApiError::db)?;
+        }
         tx.commit().await.map_err(ApiError::db)?;
-        info!("kachat-admin word filter purge removed {public_chats} room message(s) and {kaposts} KaPost(s)");
+        info!(
+            "kachat-admin word filter purge removed {public_chats} room message(s), {kaposts} KaPost(s) and {archived} \
+             archived KaPost(s) of denylisted authors"
+        );
     }
 
     matches.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     matches.truncate(MAX_SAMPLES);
-    Ok(Json(PurgeResult { dry_run: req.dry_run, public_chats, kaposts, total: public_chats + kaposts, matches }))
+    Ok(Json(PurgeResult {
+        dry_run: req.dry_run,
+        public_chats,
+        kaposts,
+        archived,
+        total: public_chats + kaposts + archived,
+        matches,
+    }))
 }
+
+/// A page of the posts in the denylist's archive, as the live read gives them (current text,
+/// poll options), after (`$1` author, `$2` id), `$3` at most.
+const ARCHIVED_POSTS_SQL: &str = "SELECT a.pubkey, r.id, r.transaction_id, coalesce(r.message_text, '') AS text, \
+     coalesce((SELECT p.row_data->>'options' FROM kachat_denylist_archive p WHERE p.pubkey = a.pubkey \
+         AND p.table_name = 'k_polls' AND p.row_data->>'post_id' = a.row_data->>'transaction_id' LIMIT 1), '') AS options, \
+     r.block_time \
+     FROM kachat_denylist_archive a CROSS JOIN LATERAL jsonb_populate_record(NULL::k_contents, a.row_data) r \
+     WHERE a.table_name = 'k_contents' AND (a.pubkey, r.id) > ($1, $2) ORDER BY a.pubkey, r.id LIMIT $3";
+
+/// The same for the profile broadcasts in the archive.
+const ARCHIVED_PROFILES_SQL: &str = "SELECT a.pubkey, r.id, r.transaction_id, \
+     coalesce(r.nickname_text, '') || ' ' || coalesce(kachat_b64_utf8(r.base64_encoded_message), '') AS text, \
+     '' AS options, r.block_time \
+     FROM kachat_denylist_archive a CROSS JOIN LATERAL jsonb_populate_record(NULL::k_broadcasts, a.row_data) r \
+     WHERE a.table_name = 'k_broadcasts' AND (a.pubkey, r.id) > ($1, $2) ORDER BY a.pubkey, r.id LIMIT $3";
 
 /// Rows read per page by the purge.
 const PURGE_PAGE: i64 = 2_000;

@@ -6,8 +6,8 @@
 //!   Written when an output paying a registered gift address is seen, or when the push API finds
 //!   the coin in the node's UTXO index (it was paid before the address was registered). Removed
 //!   when the spend is accepted, or once no device lists the address any more.
-//! - `gift_pending_events`: (tx id, kind) -> (when it was seen, unix ms; the event, encoded by
-//!   `indexer_actors::push`). A gift spend or gift request seen in a block, kept until the tx is
+//! - `gift_pending_events`: (tx id, kind) -> (the DAA score of the block it came in; the event,
+//!   encoded by `indexer_actors::push`). A gift spend or gift request seen in a block, kept until the tx is
 //!   accepted, so a restart in between doesn't lose its push. Ones never accepted age out.
 
 use crate::AddressPayload;
@@ -44,17 +44,18 @@ impl GiftOutpointPartition {
         ))
     }
 
-    /// Holds a gift event of `kind` for `tx_id` (replacing one held before), seen at `seen_ms`.
+    /// Holds a gift event of `kind` for `tx_id` (replacing one held before), from a block with
+    /// DAA score `daa`.
     pub fn hold_event_wtx(
         &self,
         wtx: &mut WriteTransaction,
         tx_id: &[u8; 32],
         kind: u8,
-        seen_ms: u64,
+        daa: u64,
         event: &[u8],
     ) {
         let mut value = Vec::with_capacity(8 + event.len());
-        value.extend_from_slice(&seen_ms.to_be_bytes());
+        value.extend_from_slice(&daa.to_be_bytes());
         value.extend_from_slice(event);
         wtx.insert(&self.1, event_key(tx_id, kind), value)
     }
@@ -84,7 +85,7 @@ impl GiftOutpointPartition {
         wtx.remove(&self.1, event_key(tx_id, kind))
     }
 
-    /// Every held event as (tx id, kind, seen ms), from the committed state.
+    /// Every held event as (tx id, kind, block DAA score), from the committed state.
     pub fn held_events(&self) -> anyhow::Result<Vec<([u8; 32], u8, u64)>> {
         let mut out = Vec::new();
         for item in self.1.inner().iter() {

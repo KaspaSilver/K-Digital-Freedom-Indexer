@@ -313,9 +313,9 @@ pub const MAX_BROADCAST_CONTENT_CHARS: usize = 25_000;
 pub const MAX_BROADCAST_AUDIO_CHARS: usize = 1_000_000;
 
 /// Whether a room message is a voice note, the only kind that gets [`MAX_BROADCAST_AUDIO_CHARS`]:
-/// a JSON message whose `content` is an audio data URL (`data:audio/…`), carrying no more than a
-/// text message's worth of anything else. `data:audio` elsewhere (in a reply's text, in plain
-/// text) is text and gets the text cap.
+/// a JSON message whose `content` is an audio data URL (`data:audio/…;base64,` and base64 only),
+/// carrying no more than a text message's worth of anything else. `data:audio` elsewhere (in a
+/// reply's text, in plain text) is text and gets the text cap.
 pub fn is_audio_message(content: &str) -> bool {
     fn chars(value: &serde_json::Value) -> usize {
         match value {
@@ -331,7 +331,10 @@ pub fn is_audio_message(content: &str) -> bool {
     let Some(serde_json::Value::String(data)) = map.get("content") else {
         return false;
     };
-    if !data.get(..11).is_some_and(|head| head.eq_ignore_ascii_case("data:audio/")) {
+    // An audio data URL whose body is base64 and nothing else: any other text gets the text cap.
+    if !data.get(..11).is_some_and(|head| head.eq_ignore_ascii_case("data:audio/"))
+        || !crate::word_filter::is_media_data_url(data)
+    {
         return false;
     }
     let other: usize = map
@@ -340,6 +343,28 @@ pub fn is_audio_message(content: &str) -> bool {
         .map(|(key, value)| key.chars().count() + chars(value))
         .sum();
     other <= MAX_BROADCAST_CONTENT_CHARS
+}
+
+/// Longest room reaction `emoji` stored, in characters. A reaction is one emoji (the apps send
+/// `{"type":"reaction","targetTxId":…,"emoji":"👍","action":"add"}`); the longest single emoji, a
+/// tagged flag or a family, is under a dozen characters.
+pub const MAX_REACTION_EMOJI_CHARS: usize = 64;
+
+/// Whether a room reaction's `emoji` is a short text ([`MAX_REACTION_EMOJI_CHARS`]): a long one is
+/// a message riding on a reaction. Its words go through the word filter (`room_texts`). True for
+/// anything that is not a reaction, and for a reaction without one.
+pub fn reaction_emoji_ok(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(content.trim()) else {
+        return true;
+    };
+    if map.get("type").and_then(|t| t.as_str()) != Some("reaction") {
+        return true;
+    }
+    match map.get("emoji") {
+        None => true,
+        Some(serde_json::Value::String(emoji)) => emoji.chars().count() <= MAX_REACTION_EMOJI_CHARS,
+        Some(_) => false,
+    }
 }
 
 /// Max characters allowed in a KaChat message body (after the marker). Matches X Premium's
@@ -659,6 +684,13 @@ pub fn payload_retracts_only(payload: &[u8]) -> bool {
     }
 }
 
+/// A room delete as stored for a blocked, timed-out or tombstoned sender: only what the delete
+/// needs (ROOM_MESSAGE_DELETES.md), none of the other fields it carried. `target_hex` is a 64-hex
+/// id (`room_envelope_target`).
+fn room_delete_envelope(target_hex: &str) -> String {
+    format!(r#"{{"type":"delete","targetTxId":"{target_hex}"}}"#)
+}
+
 /// A room message that is its sender's delete of an earlier message.
 fn is_room_delete(content: &str) -> bool {
     matches!(crate::push_notify::room_envelope_target(content), Some((kind, _)) if kind == "delete")
@@ -855,34 +887,6 @@ pub struct KFollowRecord {
     pub following_action: String,
     pub followed_user_pubkey: String,
 }
-
-/// `hard_delete_content`: $1 = the post id, $2 = its author. A vote's notification row is keyed
-/// by the vote's own transaction id, so it goes by the votes deleted here.
-const HARD_DELETE_CONTENT_SQL: &str = r#"
-    WITH del_content AS (
-        DELETE FROM k_contents
-        WHERE transaction_id = $1 AND sender_pubkey = $2
-        RETURNING transaction_id
-    ),
-    del_votes AS (
-        DELETE FROM k_votes WHERE post_id = $1 RETURNING transaction_id
-    ),
-    del_polls AS (
-        DELETE FROM k_polls WHERE post_id = $1
-    ),
-    del_poll_votes AS (
-        DELETE FROM k_poll_votes WHERE poll_id = $1
-    ),
-    del_translations AS (
-        DELETE FROM post_translations WHERE post_id = $1
-    ),
-    del_edits AS (
-        DELETE FROM k_edits WHERE post_id = $1
-    )
-    DELETE FROM k_mentions
-    WHERE content_id = $1
-       OR (content_type = 'vote' AND content_id IN (SELECT transaction_id FROM del_votes))
-"#;
 
 pub struct KProtocolProcessor {
     db_pool: DbPool,
@@ -1624,6 +1628,10 @@ impl KProtocolProcessor {
             );
             return Ok(BcastOutcome::Done);
         }
+        if !reaction_emoji_ok(content) {
+            info!("Broadcast {} on #{} not stored: a reaction whose emoji is not a short text", transaction_id, channel);
+            return Ok(BcastOutcome::Done);
+        }
 
         // Same text-as-image art gate as KaPosts. Broadcasts are stored verbatim (plain text, JSON
         // reaction/reply envelopes, or base64 audio) — none of which contain drawing glyphs — so this
@@ -1645,10 +1653,14 @@ impl KProtocolProcessor {
 
         let transaction_id_bytes = hex::decode(transaction_id)?;
         // A sender's delete of their own message (ROOM_MESSAGE_DELETES.md) only takes back what
-        // they sent: it goes through for a blocked or timed-out sender and is never tombstoned,
-        // as a KaPosts delete is (`retracts_only`).
-        let own_delete = is_room_delete(content);
-        if !own_delete && self.is_removed(&transaction_id_bytes).await? {
+        // they sent: from a blocked or timed-out sender, or tombstoned, it still goes through when
+        // its target is that sender's own stored message, and is never tombstoned, as a KaPosts
+        // delete is (`retracts_only`). Its target is known only once the sender is.
+        let delete_target = crate::push_notify::room_envelope_target(content)
+            .filter(|(kind, _)| kind == "delete")
+            .map(|(_, target)| target);
+        let removed = self.is_removed(&transaction_id_bytes).await?;
+        if removed && delete_target.is_none() {
             info!("Broadcast {} was removed by the operator, not stored again", transaction_id);
             return Ok(BcastOutcome::Done);
         }
@@ -1737,12 +1749,29 @@ impl KProtocolProcessor {
         };
 
         // Address blocklist and timeouts: a blocked sender's room messages and game stamps are
-        // never stored. Their deletes of their own messages are (see `own_delete`).
-        if is_address_blocked(&sender_address) && !own_delete {
-            debug!("Broadcast {} from blocked address {} not stored", transaction_id, sender_address);
-            self.tombstone(transaction_id).await;
-            return Ok(BcastOutcome::Done);
-        }
+        // never stored. Their deletes of their own stored messages are (see `delete_target`),
+        // kept as the bare delete: nothing else such a sender sent is stored.
+        let blocked = is_address_blocked(&sender_address);
+        let bare_delete: String;
+        let content = if blocked || removed {
+            match self.denied_sender_delete(delete_target.as_deref(), &channel, &sender_address).await? {
+                Some(bare) => {
+                    bare_delete = bare;
+                    bare_delete.as_str()
+                }
+                None if blocked => {
+                    debug!("Broadcast {} from blocked address {} not stored", transaction_id, sender_address);
+                    self.tombstone(transaction_id).await;
+                    return Ok(BcastOutcome::Done);
+                }
+                _ => {
+                    info!("Broadcast {} was removed by the operator, not stored again", transaction_id);
+                    return Ok(BcastOutcome::Done);
+                }
+            }
+        } else {
+            content
+        };
 
         let block_time = transaction.block_time.unwrap_or(0);
         if crate::push_notify::is_broken_envelope(content) {
@@ -1870,6 +1899,23 @@ impl KProtocolProcessor {
             }
         }
         Ok(Some(inserted))
+    }
+
+    /// A blocked, timed-out or tombstoned sender's room message, its delete's target if it is one
+    /// (`delete_target`): the bare delete to store when that target is the sender's own message
+    /// stored in this room (what `apply_room_delete` removes), else None and nothing is stored.
+    async fn denied_sender_delete(&self, delete_target: Option<&str>, channel: &str, sender: &str) -> Result<Option<String>> {
+        let Some(target_hex) = delete_target else { return Ok(None) };
+        let Ok(target) = hex::decode(target_hex) else { return Ok(None) };
+        let own: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM kachat_broadcasts WHERE transaction_id = $1 AND channel = $2 AND sender_address = $3)",
+        )
+        .bind(&target)
+        .bind(channel)
+        .bind(sender)
+        .fetch_one(&self.db_pool)
+        .await?;
+        Ok(own.then(|| room_delete_envelope(target_hex)))
     }
 
     /// Record a sender delete and apply it: remove the target if it is stored in this room from
@@ -3128,7 +3174,22 @@ impl KProtocolProcessor {
         .bind(&sender_pubkey_bytes)
         .execute(&mut *db_tx)
         .await?;
+        // A denylisted sender's quotes sit in the archive, where the delete above can't reach
+        // them: tombstoned as the author's deletes, so lifting the block or mute doesn't bring
+        // them back (author_purge.rs).
+        let archived = sqlx::query(crate::author_purge::UNQUOTE_ARCHIVED_SQL)
+            .bind(&content_id_bytes)
+            .bind(&sender_pubkey_bytes)
+            .bind(hex::decode(transaction_id)?)
+            .bind(transaction.block_time.unwrap_or(0))
+            .bind(xonly_of(&sender_pubkey_bytes))
+            .execute(&mut *db_tx)
+            .await?
+            .rows_affected();
         db_tx.commit().await?;
+        if archived > 0 {
+            info!("K unquote {}: {} archived quote(s) of a listed author tombstoned", transaction_id, archived);
+        }
 
         info!(
             "Processed K unquote: {} un-quoted {} (removed quote/repost, {} mention rows)",
@@ -3429,7 +3490,7 @@ impl KProtocolProcessor {
     /// CTEs all execute regardless of reference. Callers have checked that `author` wrote the
     /// post. Returns the mention rows removed.
     async fn hard_delete_content(&self, post_id: &[u8], author: &[u8]) -> Result<u64> {
-        let deleted = sqlx::query(HARD_DELETE_CONTENT_SQL)
+        let deleted = sqlx::query(crate::author_purge::HARD_DELETE_CONTENT_SQL)
             .bind(post_id)
             .bind(author)
             .execute(&self.db_pool)
@@ -3441,13 +3502,11 @@ impl KProtocolProcessor {
     async fn deleted_by_author(&self, transaction: &Transaction, author_hex: &str) -> Result<bool> {
         let post_id = hex::decode(&transaction.transaction_id)?;
         let Ok(author) = hex::decode(author_hex) else { return Ok(false) };
-        let hit: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM kachat_delete_tombstones WHERE post_id = $1 AND sender_pubkey = $2 LIMIT 1",
-        )
-        .bind(&post_id)
-        .bind(&author)
-        .fetch_optional(&self.db_pool)
-        .await?;
+        let hit: Option<i32> = sqlx::query_scalar(crate::author_purge::DELETED_BY_AUTHOR_SQL)
+            .bind(&post_id)
+            .bind(&author)
+            .fetch_optional(&self.db_pool)
+            .await?;
         if hit.is_some() {
             info!("Content {} was deleted by its author; not indexed", transaction.transaction_id);
         }
@@ -3994,45 +4053,29 @@ impl KProtocolProcessor {
         Ok(BcastOutcome::Done)
     }
 
-    /// Process K block action (block/unblock) in database
-    /// Personal-mode helper: record a denylist entry for `pubkey_bytes`, and archive, purge and
-    /// tombstone all of that author's already-indexed content, as the panel's denylist add does
-    /// (author_purge.rs), in one transaction. Invoked when the operator blocks someone on-chain;
-    /// their on-chain unblock restores the archive (`operator_unblock_target`). Tried three times:
-    /// a concurrent write to one of the author's rows fails a REPEATABLE READ transaction.
-    async fn operator_block_target(&self, pubkey_bytes: &[u8], added_at: i64) -> Result<()> {
-        crate::author_purge::ensure_archive(&self.db_pool).await?;
-        let xonly = xonly_of(pubkey_bytes);
-        let mut tries = 0;
-        loop {
-            let done = async {
-                let mut tx = crate::author_purge::begin_change(&self.db_pool).await?;
-                sqlx::query(
-                    "INSERT INTO kachat_kaposts_denylist (pubkey, kind, added_at) VALUES ($1, 'block', $2) \
-                     ON CONFLICT (pubkey) DO UPDATE SET kind = 'block'",
-                )
-                .bind(pubkey_bytes)
-                .bind(added_at)
-                .execute(&mut *tx)
-                .await?;
-                let counts =
-                    crate::author_purge::archive_and_purge(&mut tx, xonly, crate::bcast_pending::now_ms()).await?;
-                tx.commit().await?;
-                Ok::<_, sqlx::Error>(counts)
-            }
-            .await;
-            match done {
-                Ok((archived, purged)) => {
-                    info!("Operator on-chain block: purged {} rows, {} archived until the unblock", purged, archived);
-                    return Ok(());
-                }
-                Err(e) if tries < 2 => {
-                    tries += 1;
-                    warn!("Operator on-chain block of {}: {}, trying again", hex::encode(pubkey_bytes), e);
-                }
-                Err(e) => return Err(e.into()),
-            }
+    /// Personal-mode helper: the operator blocked `pubkey_bytes` on-chain, and its denylist entry
+    /// is committed (with the k_blocks row, so the block always takes effect). Archives, purges
+    /// and tombstones all of that author's already-indexed content, as the panel's denylist add
+    /// does (author_purge.rs); their on-chain unblock restores the archive
+    /// (`operator_unblock_target`). Tried at once, `TRIES` times if a concurrent write fails the
+    /// REPEATABLE READ transaction, and again in the background (`purge_later`): a second pass for
+    /// what other workers stored meanwhile, and the retry of a purge that failed. A start purges
+    /// every listed author once more, so a restart before the retry loses nothing.
+    async fn operator_block_target(&self, pubkey_bytes: &[u8]) {
+        let pubkey_hex = hex::encode(pubkey_bytes);
+        let first = async {
+            crate::author_purge::ensure_archive(&self.db_pool).await?;
+            crate::author_purge::purge_if_listed(&self.db_pool, pubkey_bytes, crate::bcast_pending::now_ms()).await
         }
+        .await;
+        match first {
+            Ok(Some((archived, purged))) => {
+                info!("Operator on-chain block of {}: purged {} rows, {} archived until the unblock", pubkey_hex, purged, archived)
+            }
+            Ok(None) => info!("Operator on-chain block of {}: unblocked again before its purge", pubkey_hex),
+            Err(e) => warn!("Operator on-chain block of {}: purge failed ({}), retried in the background", pubkey_hex, e),
+        }
+        purge_later(self.db_pool.clone(), pubkey_bytes.to_vec());
     }
 
     /// Personal-mode helper: the operator's on-chain unblock. Removes the denylist entry and puts
@@ -4041,7 +4084,7 @@ impl KProtocolProcessor {
     /// key is listed.
     async fn operator_unblock_target(&self, pubkey_bytes: &[u8], pubkey_hex: &str) -> Result<()> {
         crate::author_purge::ensure_archive(&self.db_pool).await?;
-        let mut tx = crate::author_purge::begin_change(&self.db_pool).await?;
+        let mut tx = crate::author_purge::begin_restore(&self.db_pool).await?;
         sqlx::query("DELETE FROM kachat_kaposts_denylist WHERE pubkey = $1")
             .bind(pubkey_bytes)
             .execute(&mut *tx)
@@ -4067,6 +4110,7 @@ impl KProtocolProcessor {
         Ok(())
     }
 
+    /// Process K block action (block/unblock) in database
     pub async fn process_k_block_in_database(
         &self,
         transaction: &Transaction,
@@ -4145,6 +4189,20 @@ impl KProtocolProcessor {
                 .bind(&blocked_user_pubkey_bytes)
                 .execute(&mut *db_tx)
                 .await?;
+                // Personal mode: the operator's own block lists the target in the same
+                // transaction, so it takes effect even when the purge below fails (it is
+                // retried; a reindex would skip this transaction).
+                let operator = is_kaposts_operator(&k_block.sender_pubkey);
+                if operator {
+                    sqlx::query(
+                        "INSERT INTO kachat_kaposts_denylist (pubkey, kind, added_at) VALUES ($1, 'block', $2) \
+                         ON CONFLICT (pubkey) DO UPDATE SET kind = 'block'",
+                    )
+                    .bind(&blocked_user_pubkey_bytes)
+                    .bind(block_time)
+                    .execute(&mut *db_tx)
+                    .await?;
+                }
                 db_tx.commit().await?;
 
                 if result.rows_affected() == 0 {
@@ -4162,11 +4220,10 @@ impl KProtocolProcessor {
                 }
 
                 // Personal mode: if the blocker is THIS indexer's operator, mirror the block
-                // into the denylist — purge the target's content and stop storing it.
-                if is_kaposts_operator(&k_block.sender_pubkey) {
-                    self.operator_block_target(&blocked_user_pubkey_bytes, block_time)
-                        .await?;
+                // into the denylist: stop storing the target's content now, and purge it.
+                if operator {
                     add_kaposts_denied(&k_block.blocked_user_pubkey);
+                    self.operator_block_target(&blocked_user_pubkey_bytes).await;
                     info!(
                         "Operator on-chain block: denylisted + purged author {}",
                         k_block.blocked_user_pubkey
@@ -4588,6 +4645,44 @@ impl KProtocolProcessor {
         .await?)
     }
 }
+
+/// The background passes of an operator's on-chain block (`operator_block_target`): first
+/// `SECOND_PASS` after it, then, while a pass fails, again with a growing wait (up to 10 min,
+/// `PURGE_LATER_PASSES` in all). Stops once a pass ran, or the author is no longer listed.
+fn purge_later(pool: DbPool, pubkey: Vec<u8>) {
+    tokio::spawn(async move {
+        let mut wait = SECOND_PASS;
+        for _ in 0..PURGE_LATER_PASSES {
+            tokio::time::sleep(wait).await;
+            match crate::author_purge::purge_if_listed(&pool, &pubkey, crate::bcast_pending::now_ms()).await {
+                Ok(Some((archived, purged))) => {
+                    if purged > 0 {
+                        info!(
+                            "Operator on-chain block of {}: a later pass purged {} rows, {} archived",
+                            hex::encode(&pubkey),
+                            purged,
+                            archived
+                        );
+                    }
+                    return;
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    warn!("Operator on-chain block of {}: purge failed again ({}), retrying", hex::encode(&pubkey), e);
+                    wait = (wait * 2).min(std::time::Duration::from_secs(600));
+                }
+            }
+        }
+        error!("Operator on-chain block of {}: purge gave up; the next start purges it", hex::encode(&pubkey));
+    });
+}
+
+/// The processes reread the denylist about every 15 s: the second pass of a block runs this long
+/// after the first (as the admin's blocklist and timeouts do).
+const SECOND_PASS: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Background passes of an operator's block before it waits for the next start (about 6 hours).
+const PURGE_LATER_PASSES: u32 = 40;
 
 /// The x-only key of a pubkey's bytes: the last 32 of a compressed `02/03 || x`, a bare `x` as
 /// it is. Other lengths as given.
@@ -5121,6 +5216,30 @@ mod room_delete_tests {
         assert_eq!(store(&p, 16, "kplay-arcade", "alice", stamp).await, Some(true));
         assert_eq!(store(&p, 17, "kplay-arcade", "alice", &del(16)).await, None);
         assert_eq!(stored(&p).await, [4, 5, 7, 10, 11, 12, 13, 14, 15, 16]);
+
+        // A blocked, timed-out or tombstoned sender: only a delete of their own message stored
+        // in this room goes through, kept bare.
+        let target = hexid(14);
+        for (target, room, sender) in [
+            (None, ROOM, "alice"),
+            (Some(hexid(99)), ROOM, "alice"),
+            (Some(target.clone()), ROOM, "mallory"),
+            (Some(target.clone()), "other-room", "alice"),
+        ] {
+            assert_eq!(p.denied_sender_delete(target.as_deref(), room, sender).await.unwrap(), None, "{target:?} {room} {sender}");
+        }
+        let bare = p.denied_sender_delete(Some(&target), ROOM, "alice").await.unwrap().unwrap();
+        assert_eq!(bare, del(14));
+        let sent = format!(r#"{{"type":"delete","targetTxId":"{target}","text":"anything else"}}"#);
+        assert_eq!(crate::push_notify::room_envelope_target(&sent), crate::push_notify::room_envelope_target(&bare));
+        assert_eq!(store(&p, 18, ROOM, "alice", &bare).await, Some(true));
+        assert_eq!(stored(&p).await, [4, 5, 7, 10, 11, 12, 13, 15, 16, 18]);
+        let kept: String = sqlx::query_scalar("SELECT content FROM kachat_broadcasts WHERE transaction_id = $1")
+            .bind(id(18))
+            .fetch_one(&p.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, del(14));
     }
 }
 
@@ -5178,15 +5297,35 @@ mod retraction_tests {
     }
 
     #[test]
+    fn a_reaction_carries_a_short_emoji_only() {
+        let react = |emoji: &str| format!(r#"{{"type":"reaction","targetTxId":"ab","emoji":{emoji},"action":"add"}}"#);
+        for ok in [react(r#""👍""#), react(r#""👨‍👩‍👧‍👦""#), react(&format!(r#""{}""#, "x".repeat(MAX_REACTION_EMOJI_CHARS)))] {
+            assert!(reaction_emoji_ok(&ok), "{ok}");
+        }
+        for long in [react(&format!(r#""{}""#, "x".repeat(MAX_REACTION_EMOJI_CHARS + 1))), react("[1]"), react("{}")] {
+            assert!(!reaction_emoji_ok(&long), "{long}");
+        }
+        // Not a reaction, or one without an emoji: not this gate's.
+        assert!(reaction_emoji_ok(&format!(r#"{{"type":"reply","emoji":"{}"}}"#, "x".repeat(500))));
+        assert!(reaction_emoji_ok(r#"{"type":"reaction","targetTxId":"ab","action":"remove"}"#));
+        assert!(reaction_emoji_ok("plain text"));
+    }
+
+    #[test]
     fn only_a_voice_note_gets_the_audio_cap() {
         let voice = r#"{"type":"file","name":"voice.webm","mimeType":"audio/webm","content":"DATA:audio/webm;base64,GkXf"}"#;
         assert!(is_audio_message(voice));
+        assert!(is_audio_message(r#"{"type":"file","content":"data:audio/webm;codecs=opus;base64,GkXf+/==\r\nAAAA"}"#));
         for text in [
             "data:audio is what I typed".to_string(),
             r#"{"type":"reply","text":"data:audio/webm;base64,AAAA"}"#.to_string(),
             r#"{"type":"file","content":"see data:audio/webm"}"#.to_string(),
             // A voice note carrying a long text besides its audio.
             format!(r#"{{"type":"file","content":"data:audio/webm;base64,GkXf","text":"{}"}}"#, "a".repeat(MAX_BROADCAST_CONTENT_CHARS + 1)),
+            // Text dressed as a voice note: the body is not base64.
+            r#"{"type":"file","mimeType":"audio/webm","content":"data:audio/webm;base64,this is all text"}"#.to_string(),
+            r#"{"type":"file","content":"data:audio/webm,GkXf"}"#.to_string(),
+            r#"{"type":"file","content":"data:audio/;base64,GkXf"}"#.to_string(),
         ] {
             assert!(!is_audio_message(&text), "{text}");
         }

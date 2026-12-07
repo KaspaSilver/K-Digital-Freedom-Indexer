@@ -525,15 +525,6 @@ impl BlockProcessor {
         if unlisted > 0 {
             debug!(count = unlisted, "Removed gift coins of addresses no longer registered");
         }
-
-        // Gift pushes whose tx was never accepted.
-        let cutoff_ms = unix_ms().saturating_sub(crate::PENDING_GIFT_EVENT_TTL.as_millis() as u64);
-        for (tx_id, kind, seen_ms) in self.gift_outpoint_partition.held_events()? {
-            if seen_ms < cutoff_ms {
-                self.gift_outpoint_partition.remove_event_wtx(wtx, &tx_id, kind);
-                crate::forget_gift_pending(&tx_id);
-            }
-        }
         Ok(())
     }
 
@@ -568,6 +559,7 @@ impl BlockProcessor {
         wtx: &mut WriteTransaction,
         tx: &RpcTransaction,
         tx_id: RpcTransactionId,
+        daa: u64,
     ) -> anyhow::Result<()> {
         if crate::gift_addresses_empty()
             || tx.subnetwork_id == kaspa_consensus_core::subnets::SUBNETWORK_ID_COINBASE
@@ -634,6 +626,7 @@ impl BlockProcessor {
                 .collect();
             self.hold_gift_event(
                 wtx,
+                daa,
                 GiftPushEvent::Opened(GiftOpenedEvent {
                     tx_id: tx_id_bytes,
                     taken,
@@ -645,15 +638,13 @@ impl BlockProcessor {
         Ok(())
     }
 
-    /// Holds a gift push in the store until its tx is accepted (virtual_chain_processor
-    /// `handle_vcc_addition` sends it). Another block carrying the same tx replaces it.
-    fn hold_gift_event(&self, wtx: &mut WriteTransaction, event: GiftPushEvent) {
-        let tx_id = match &event {
-            GiftPushEvent::Opened(event) => event.tx_id,
-            GiftPushEvent::Request(event) => event.tx_id,
-        };
+    /// Holds a gift push in the store, with the DAA score of the block it came in, until its tx
+    /// is accepted (virtual_chain_processor `handle_vcc_addition` sends it). Another block
+    /// carrying the same tx replaces it.
+    fn hold_gift_event(&self, wtx: &mut WriteTransaction, daa: u64, event: GiftPushEvent) {
+        let tx_id = event.tx_id();
         self.gift_outpoint_partition
-            .hold_event_wtx(wtx, &tx_id, event.kind(), unix_ms(), &event.encode());
+            .hold_event_wtx(wtx, &tx_id, event.kind(), daa, &event.encode());
         crate::note_gift_pending(tx_id);
     }
 
@@ -667,6 +658,7 @@ impl BlockProcessor {
         wtx: &mut WriteTransaction,
         tx: &RpcTransaction,
         tx_id: RpcTransactionId,
+        daa: u64,
     ) {
         if crate::gift_request_pots_empty()
             || tx.inputs.len() != 1
@@ -693,6 +685,7 @@ impl BlockProcessor {
         let tx_id_bytes = tx_id.as_bytes();
         self.hold_gift_event(
             wtx,
+            daa,
             GiftPushEvent::Request(GiftRequestEvent {
                 tx_id: tx_id_bytes,
                 pot,
@@ -823,8 +816,8 @@ impl BlockProcessor {
         // acceptance; the dispatcher dedups by tx id, but a tx later reorged out of the selected
         // chain could yield a rare false "received" push.
         self.emit_funds_received(wtx, tx, tx_id, block_header)?;
-        self.note_gift_coins(wtx, tx, tx_id)?;
-        self.note_gift_request(wtx, tx, tx_id);
+        self.note_gift_coins(wtx, tx, tx_id, block_header.daa_score)?;
+        self.note_gift_request(wtx, tx, tx_id, block_header.daa_score);
 
         // todo handle the case when tx has many operations
         let Some(op) = parse_sealed_operation(&tx.payload).inspect(|op| {
@@ -1001,6 +994,9 @@ impl BlockProcessor {
         // must join them. In personal mode a tx with no other output (a group message, a
         // self-stash) notes its own receiver, so the sender resolution can tell it from a later
         // copy of a resolved tx and check it (virtual_chain_processor `personal_keeps`).
+        if sender.is_none() && !entries.is_empty() && crate::personal_filtering_active() {
+            crate::note_unresolved(tx_id.as_bytes(), block_header.daa_score);
+        }
         if sender.is_none()
             && !entries.is_empty()
             && previous.is_none_or(|previous| previous.has_entries)

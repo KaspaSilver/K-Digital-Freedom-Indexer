@@ -210,6 +210,19 @@ fn spk_address(prefix: Prefix, spk: &[u8]) -> Option<String> {
     Some(Address::new(prefix, version, payload).to_string())
 }
 
+/// The scriptPublicKey of `address` as `spk_address` reads it (its inverse); `None` for a
+/// string that is not an address.
+fn address_spk(address: &str) -> Option<Vec<u8>> {
+    let a = Address::try_from(address.trim()).ok()?;
+    let p = a.payload.as_slice();
+    Some(match a.version {
+        Version::PubKey if p.len() == 32 => [&[0x20][..], p, &[0xac]].concat(),
+        Version::PubKeyECDSA if p.len() == 33 => [&[0x21][..], p, &[0xab]].concat(),
+        Version::ScriptHash if p.len() == 32 => [&[0xaa, 0x20][..], p, &[0x87]].concat(),
+        _ => return None,
+    })
+}
+
 /// §4.2: every live row must still be an unspent output on the node. Returns the outpoints
 /// the node does not have.
 async fn self_test(node: &Node, m: &Manifest, reg: &kachat_names::ingest::Registry) -> Result<HashSet<Outpoint>> {
@@ -860,6 +873,11 @@ mod tests {
         let p2sh = hex::decode("aa2091e1c42572eec31a4bdfab6f4fe298fe51cb0934ac6f2cdb87e1052082744cc987").unwrap();
         assert!(spk_address(Prefix::Testnet, &p2sh).unwrap().starts_with("kaspatest:p"));
         assert_eq!(spk_address(Prefix::Testnet, &[0x51]), None);
+        // address_spk is its inverse.
+        assert_eq!(address_spk("kaspatest:qpk7e6f2h5y8j7zk9v8y09paskdag3r897ymc68u30aq8g7skflwsaxs0p99v"), Some(spk));
+        let p2sh_address = spk_address(Prefix::Mainnet, &p2sh).unwrap();
+        assert_eq!(address_spk(&p2sh_address), Some(p2sh));
+        assert_eq!(address_spk("not an address"), None);
     }
 
     #[test]

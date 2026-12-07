@@ -9,7 +9,9 @@ A 24-hour block on one address's public posts. The owner asked for it on 2026-11
   payments and group messages are indexed as usual. The chat indexer never sees timeouts.
 - What it posts publicly during the timeout is never stored, even after the timeout ends.
 - What it takes back still goes through: deletes, unquotes, unvotes, unfollows, unblocks and room
-  message deletes. A post it deletes during the timeout stays deleted.
+  message deletes. A post it deletes during the timeout stays deleted. A room message delete goes
+  through only for its own message stored in that room, and is stored bare (nothing else it
+  carried).
 - Messages sent *to* the address are not affected.
 
 **When the timeout starts**, what the address posted publicly in the last 24 hours (by block
@@ -64,4 +66,10 @@ POST /api/timeouts/remove  { "address": "kaspa:q…" }
 - The list is the `kachat_address_timeouts` table.
 - The processor and the profiles follower read it together with the blocklist every 15 s, and
   only use rows whose `expires_at` is still in the future.
+- The profiles follower also reads both tables' `purged` counters then. Only an address whose
+  counter rose (or that is new) has its stored profile compared with the follower's memory, by
+  index; every profile is compared once an hour, or every 15 s while the counters can't be read.
+- A reorg can't bring back a purged profile record: before blocks are undone, every record they
+  would restore that is tombstoned, or stamped to an address blocked or timed out now, is replaced
+  by the newest earlier save still kept for the address, or by none.
 - The chat indexer's `blocked_addresses.txt` holds the blocklist only, never timeouts.

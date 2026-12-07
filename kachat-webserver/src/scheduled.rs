@@ -352,10 +352,12 @@ async fn unspent_outpoints(address: &Address) -> Result<HashSet<Outpoint>, Strin
 }
 
 /// Whether transaction `tid` already reached the node: in its mempool, accepted with an output
-/// still an unspent coin of the key's address (where a post pays its change), or accepted and
-/// stored by the indexer. The last one holds after the wallet spent that change: a relay that
-/// timed out after the node took the post, and a coin check that came after that spend, would
-/// otherwise fail a published post.
+/// still an unspent coin of the key's address (where a post pays its change), accepted and
+/// stored by the indexer, or accepted per the node's virtual chain. The last two hold after the
+/// wallet spent that change: a relay that timed out after the node took the post, and a coin
+/// check that came after that spend, would otherwise fail a published post. The node's answer
+/// covers what the processor accepted on chain but stored nowhere (an unfollow or unblock, a
+/// denylisted author's post, dropped without a tombstone since e166f6e).
 async fn landed(state: &Arc<AppState>, tid: &str, unspent: Option<&HashSet<Outpoint>>) -> bool {
     if unspent.is_some_and(|u| u.iter().any(|(t, _)| t == tid)) {
         return true;
@@ -366,23 +368,115 @@ async fn landed(state: &Arc<AppState>, tid: &str, unspent: Option<&HashSet<Outpo
     let (Some(node), Ok(id)) = (node(), kaspa_rpc_core::RpcTransactionId::from_str(tid)) else {
         return false;
     };
-    node.is_connected()
-        && matches!(
-            tokio::time::timeout(NODE_CALL_TIMEOUT, node.get_mempool_entry(id, false, false)).await,
-            Ok(Ok(_))
+    if !node.is_connected() {
+        return false;
+    }
+    if matches!(
+        tokio::time::timeout(NODE_CALL_TIMEOUT, node.get_mempool_entry(id, false, false)).await,
+        Ok(Ok(_))
+    ) {
+        return true;
+    }
+    match accepted_on_node(state, node, id).await {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            tracing::warn!("[scheduled] cannot ask the node whether {tid} was accepted: {e}");
+            false
+        }
+    }
+}
+
+/// Blue-score windows past the transaction's block in which its acceptance is looked for, as the
+/// processor's broadcast check does (bcast_sender.rs): a small one first, then a wider one.
+const ACCEPTANCE_WINDOWS: [u64; 2] = [30, 300];
+
+/// Whether the node accepted transaction `id`: the block the ingester saw it in (`transactions`,
+/// kept an hour, or a reindex's copy), then the virtual chain from that block, held back to a
+/// window past it so the answer stays small. `Ok(false)` when the tx was never seen in a block,
+/// or is not accepted within the windows.
+async fn accepted_on_node(
+    state: &Arc<AppState>,
+    node: &KaspaRpcClient,
+    id: kaspa_rpc_core::RpcTransactionId,
+) -> Result<bool, String> {
+    use kaspa_rpc_core::model::{RpcDataVerbosityLevel, RpcHash};
+    let block: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT block_hash FROM transactions WHERE transaction_id = $1 AND block_hash IS NOT NULL \
+         UNION ALL SELECT block_hash FROM kachat_recovered_transactions WHERE transaction_id = $1 AND block_hash IS NOT NULL \
+         LIMIT 1",
+    )
+    .bind(id.as_bytes().to_vec())
+    .fetch_optional(&state.scheduled_pool)
+    .await
+    .map_err(|e| format!("block lookup: {e}"))?;
+    let Some(block) = block else { return Ok(false) };
+    let start: [u8; 32] = block.as_slice().try_into().map_err(|_| "block hash is not 32 bytes".to_string())?;
+    let start = RpcHash::from_bytes(start);
+    let start_score = timed("getBlock", node.get_block(start, false)).await?.header.blue_score;
+    for window in ACCEPTANCE_WINDOWS {
+        let sink_score = timed("getSinkBlueScore", node.get_sink_blue_score()).await?;
+        let hold_back = sink_score.saturating_sub(start_score + window);
+        let resp = timed(
+            "getVirtualChainFromBlockV2",
+            node.get_virtual_chain_from_block_v2(start, Some(RpcDataVerbosityLevel::Low), Some(hold_back)),
         )
+        .await?;
+        let found = resp
+            .chain_block_accepted_transactions
+            .iter()
+            .flat_map(|b| b.accepted_transactions.iter())
+            .any(|tx| tx.verbose_data.as_ref().and_then(|v| v.transaction_id.as_ref()) == Some(&id));
+        if found {
+            return Ok(true);
+        }
+        // The chain has not reached past this window yet: not accepted (yet).
+        if sink_score < start_score + window {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+/// A node call within `NODE_CALL_TIMEOUT`, its failure as text.
+async fn timed<T, E: std::fmt::Display>(
+    what: &str,
+    call: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(NODE_CALL_TIMEOUT, call).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(format!("{what}: {e}")),
+        Err(_) => Err(format!("{what} timed out")),
+    }
 }
 
 /// The indexer's tables that store an accepted K action by its transaction id (all indexed on
-/// it), and the moderation tombstones of removed ones.
-const LANDED_TABLES: [&str; 5] = ["k_contents", "k_edits", "k_poll_votes", "k_votes", "kachat_removed_txs"];
+/// it), and the moderation tombstones of removed ones: every kind /schedule-post accepts (any
+/// `kchat:1:` action) that leaves a row, as the processor's reindex "already stored" check reads
+/// them (reindex.rs), each with any condition of its own. A recovered copy counts once a worker
+/// consumed it.
+const LANDED_TABLES: [(&str, &str); 14] = [
+    ("k_contents", ""),
+    ("k_edits", ""),
+    ("k_poll_votes", ""),
+    ("k_votes", ""),
+    ("k_broadcasts", ""),
+    ("k_follows", ""),
+    ("k_blocks", ""),
+    ("k_deletes", ""),
+    ("k_tips", ""),
+    ("kachat_broadcasts", ""),
+    ("kachat_room_deletes", ""),
+    ("kachat_delete_tombstones", ""),
+    ("kachat_removed_txs", ""),
+    ("kachat_recovered_transactions", "consumed_at IS NOT NULL AND "),
+];
 
 /// Whether the indexer stored transaction `tid`: it was accepted on chain. One query per table,
 /// so an image without one of them still checks the rest.
 async fn indexed(state: &Arc<AppState>, tid: &str) -> bool {
     let Ok(bytes) = hex::decode(tid) else { return false };
-    for table in LANDED_TABLES {
-        let found = sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE transaction_id = $1)"))
+    for (table, also) in LANDED_TABLES {
+        let found = sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {also}transaction_id = $1)"))
             .bind(&bytes)
             .fetch_one(&state.scheduled_pool)
             .await;
@@ -969,8 +1063,9 @@ struct Retry {
     tries: u32,
     /// Not tried again before this (ms).
     next_ms: i64,
-    /// Since when it has been `submitting` with no clear answer (ms).
-    unknown_since: Option<i64>,
+    /// When it was last sent with no clear answer (ms): the send that may still land. A
+    /// `submitting` row found after a restart counts from when it is first seen.
+    unclear_send: Option<i64>,
 }
 
 /// The scheduler's memory of posts not sent at the first try, by txId hex.
@@ -995,9 +1090,20 @@ impl Retries {
         r.tries
     }
 
-    /// Since when the post has had no clear answer (now, if this is the first time seen).
-    fn unknown_since(&mut self, tid: &str, now: i64) -> i64 {
-        *self.0.entry(tid.to_string()).or_default().unknown_since.get_or_insert(now)
+    /// When the post was last sent with no clear answer (now, if none is known: a restart).
+    fn unclear_since(&mut self, tid: &str, now: i64) -> i64 {
+        *self.0.entry(tid.to_string()).or_default().unclear_send.get_or_insert(now)
+    }
+
+    /// A send just now that got no clear answer: the landing grace counts from here.
+    fn sent_unclear(&mut self, tid: &str, now: i64) {
+        self.0.entry(tid.to_string()).or_default().unclear_send = Some(now);
+    }
+
+    /// Whether a post sent with no clear answer may still land: its latest such send is less
+    /// than `LANDING_GRACE_MS` old.
+    fn may_still_land(&mut self, tid: &str, now: i64) -> bool {
+        now - self.unclear_since(tid, now) < LANDING_GRACE_MS
     }
 
     /// Look again at the next tick.
@@ -1129,7 +1235,7 @@ async fn tick(state: &Arc<AppState>, retries: &mut Retries) -> anyhow::Result<()
                     mark_submitted(state, &tid).await;
                     retries.done(&tid);
                     tracing::info!("[scheduled] {tid} was already on the node; submitted");
-                } else if unknown && now - retries.unknown_since(&tid, now) < LANDING_GRACE_MS {
+                } else if unknown && retries.may_still_land(&tid, now) {
                     // Likely spent by this very post, not stored by the indexer yet.
                     retries.recheck(&tid, now);
                 } else {
@@ -1142,7 +1248,7 @@ async fn tick(state: &Arc<AppState>, retries: &mut Retries) -> anyhow::Result<()
         if unknown {
             // Its coins are unspent (or can't be checked): not accepted. Sent again below; a
             // node that still holds it in its mempool answers that it has it.
-            retries.unknown_since(&tid, now);
+            retries.unclear_since(&tid, now);
         } else {
             // Claim it: a cancel that landed since the select wins, and none can win after this.
             let claimed = sqlx::query(
@@ -1194,7 +1300,8 @@ async fn tick(state: &Arc<AppState>, retries: &mut Retries) -> anyhow::Result<()
                     mark_submitted(state, &tid).await;
                     retries.done(&tid);
                     tracing::info!("[scheduled] {tid} was already on the node; submitted");
-                } else if unknown && now - retries.unknown_since(&tid, now) < LANDING_GRACE_MS {
+                } else if unknown && retries.may_still_land(&tid, now) {
+                    // The grace counts from the latest unclear send, not this refused one.
                     retries.recheck(&tid, now);
                     tracing::warn!("[scheduled] {tid} refused after an unanswered send, checking again: {reason}");
                 } else {
@@ -1206,9 +1313,13 @@ async fn tick(state: &Arc<AppState>, retries: &mut Retries) -> anyhow::Result<()
                 if outcome == Relayed::NotSent && !unknown {
                     // Never reached the node, nor did an earlier try: cancellable again.
                     unclaim(state, &tid).await;
+                } else if outcome == Relayed::Unknown {
+                    // The node may have it: stays `submitting`, so a cancel can't claim it unsent,
+                    // and the landing grace starts again from this send.
+                    retries.sent_unclear(&tid, now);
                 } else {
-                    // The node may have it: stays `submitting`, so a cancel can't claim it unsent.
-                    retries.unknown_since(&tid, now);
+                    // This try never went out; an earlier one may still land.
+                    retries.unclear_since(&tid, now);
                 }
                 let tries = retries.failed(&tid, now);
                 if gives_up(tries, not_before, now) {
@@ -1377,8 +1488,14 @@ mod tests {
         assert_eq!(r.waiting(now), vec![hex::decode(&tid).unwrap()]);
         assert!(r.waiting(now + RETRY_FIRST_WAIT_MS).is_empty(), "due again after its wait");
         assert_eq!(r.failed(&tid, now), 2);
-        assert_eq!(r.unknown_since(&tid, now), now);
-        assert_eq!(r.unknown_since(&tid, now + 99), now, "kept from the first time");
+        assert_eq!(r.unclear_since(&tid, now), now);
+        assert_eq!(r.unclear_since(&tid, now + 99), now, "kept until the next unclear send");
+        assert!(r.may_still_land(&tid, now + LANDING_GRACE_MS - 1));
+        assert!(!r.may_still_land(&tid, now + LANDING_GRACE_MS));
+        // Sent again later with no clear answer: the grace counts from that send.
+        r.sent_unclear(&tid, now + LANDING_GRACE_MS);
+        assert_eq!(r.unclear_since(&tid, now + LANDING_GRACE_MS + 5), now + LANDING_GRACE_MS);
+        assert!(r.may_still_land(&tid, now + 2 * LANDING_GRACE_MS - 1));
         r.forget_stale(now);
         assert_eq!(r.0.len(), 1);
         r.forget_stale(now + 2 * GIVE_UP_AFTER_MS);

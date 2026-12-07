@@ -88,17 +88,21 @@ Built as asked, with these details:
   30 s later. This needs the node to run with `--utxoindex` (the KaChat node does). Without it,
   only links paid after registering are matched.
   - One worker does the lookups, one at a time, from a queue of 64; a full queue skips the lookup.
-  - An address looked up in the last 10 minutes isn't looked up again (a heartbeat resending the
-    same list costs nothing).
-  - An address holding more than 50 coins is no gift link: its coins aren't recorded.
+  - An address queued or looked up in the last 10 minutes isn't queued again (a heartbeat resending
+    the same list costs nothing). A lookup the node refused leaves its addresses free for the next
+    register.
+  - An address holding more than 50 coins, or whose lookup timed out, is no gift link: its coins
+    aren't recorded and it isn't looked up again for a day.
 - **Where it's kept:** the coins sit in a new `gift_outpoints` partition until their spend is
   accepted, or until no device lists the address any more. If a reorg takes the accepting block
   away, the coins come back. A push already sent stays sent, and its device no longer lists the
   link, so the spend that wins rings only devices that still list it.
-- **When the push goes out:** a spend is held from its block until the tx is accepted. A spend
-  never accepted within 15 minutes is dropped. Since 2026-12-06 it is held in the store
-  (`gift_pending_events`), so a restart between the block and the acceptance no longer loses the
-  push, and the spent coin's row is still removed.
+- **When the push goes out:** a spend is held from its block until the tx is accepted. Since
+  2026-12-06 it is held in the store (`gift_pending_events`), so a restart between the block and
+  the acceptance no longer loses the push, and the spent coin's row is still removed. A spend not
+  accepted by the time the accepted chain is 9,000 DAA (15 minutes) past its block is dropped;
+  counted in DAA, not wall time, an outage doesn't use the wait up. If a reorg takes the
+  accepting block away, the push is held again with the coins.
 - **Who gets it:** only K takes `gift_opened`. The push filter sends it to no other app.
   - Android gets it as a data-only message, so the app decides what to show.
   - No push from this indexer sets a badge, so this one doesn't either.

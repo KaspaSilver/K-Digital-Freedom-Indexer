@@ -5608,7 +5608,6 @@ pub(crate) fn kaposts_key_matches_wallet(kaposts_pubkey: &str, wallet_pubkey: &s
     !wallet.is_empty() && kaposts_xonly(kaposts_pubkey) == wallet
 }
 
-/// x-only form of a KaPosts pubkey hex: drops the `02`/`03` parity byte of a compressed key.
 /// The outputs a `gift_opened` push carries, as JSON, and whether some were left out. A push
 /// holds at most 4 KB, so past `GIFT_OUTPUTS_BUDGET` bytes only the largest outputs that fit are
 /// kept (in the tx's order otherwise).
@@ -5643,6 +5642,7 @@ fn gift_outputs(
     (json, cut)
 }
 
+/// x-only form of a KaPosts pubkey hex: drops the `02`/`03` parity byte of a compressed key.
 fn kaposts_xonly(pubkey: &str) -> String {
     let pk = pubkey.trim().to_lowercase();
     // `get`, not `[2..]`: a 66-byte non-ASCII string would panic the registry thread.

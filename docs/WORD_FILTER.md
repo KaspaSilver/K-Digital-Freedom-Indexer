@@ -1,11 +1,12 @@
 # Word filter
 
-Keeps public chats and KaPosts family friendly: a message containing a listed word is not stored,
+Keeps public chats and posts family friendly: a message containing a listed word is not stored,
 so no app reading this indexer shows it. The owner asked for it on 2026-11-25.
 
 **What it covers:**
-- **Public chats:** the text of a room message, a reply (and the message it quotes) or an edit.
-  Reactions, media and KaPlay's game rooms are not read.
+- **Public chats:** the text of a room message, a reply (and the message it quotes), an edit or
+  a reaction's emoji (since 2026-12-07; a reaction's `emoji` is also capped at 64 characters).
+  Media and KaPlay's game rooms are not read.
 - **KaPosts:** posts, replies, quotes, edits, polls (question and options) and profile broadcasts
   (nickname and message).
 - **Not covered:** direct and group chats (encrypted, the chat indexer), profiles, `.kachat`

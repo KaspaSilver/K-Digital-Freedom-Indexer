@@ -304,10 +304,10 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS kachat_delete_tombstones_tx ON kachat_delete_tombstones(transaction_id)",
         )
-        .execute(&self.pool)
         .await?;
         // Deletes applied before the tombstones existed.
         sqlx::query(
@@ -441,19 +441,19 @@ impl KDbClient {
             .await?;
         // NOTE: index name must NOT match the schema verifier's `idx_k_%` pattern (where `_`
         // is a SQL single-char wildcard), so it is not miscounted as a K protocol index.
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS idx_bcast_channel_time \
              ON kachat_broadcasts(channel, block_time DESC, id DESC)",
         )
-        .execute(&self.pool)
         .await?;
         // A reaction's or edit's target (ROOM_MESSAGE_DELETES.md), so a delete finds what hangs
         // off its message by index: it scanned the whole room, and rooms are kept for good.
         add_column_if_missing(&self.pool, "kachat_broadcasts", "target_tx", "BYTEA").await?;
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS idx_bcast_target ON kachat_broadcasts(target_tx) WHERE target_tx IS NOT NULL",
         )
-        .execute(&self.pool)
         .await?;
         // Rows stored before the column, once.
         let filled: bool =
@@ -494,9 +494,11 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_room_deletes_target ON kachat_room_deletes(target_tx)")
-            .execute(&self.pool)
-            .await?;
+        create_index_if_missing(
+            &self.pool,
+            "CREATE INDEX IF NOT EXISTS idx_room_deletes_target ON kachat_room_deletes(target_tx)",
+        )
+        .await?;
         // kachat-audits IDX-020: broadcasts whose sender could not be resolved yet (node down,
         // tx not accepted yet), retried by bcast_pending.rs. Carries the payload and block hash
         // so a retry does not depend on the 1 h `transactions` retention. Times in ms.
@@ -515,9 +517,11 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS bcast_pending_next_at ON kachat_bcast_pending(next_at)")
-            .execute(&self.pool)
-            .await?;
+        create_index_if_missing(
+            &self.pool,
+            "CREATE INDEX IF NOT EXISTS bcast_pending_next_at ON kachat_bcast_pending(next_at)",
+        )
+        .await?;
         Ok(())
     }
 
@@ -571,11 +575,11 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS idx_edits_post_time \
              ON k_edits(post_id, block_time DESC, id DESC)",
         )
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -600,9 +604,7 @@ impl KDbClient {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_deletes_post ON k_deletes(post_id)")
-            .execute(&self.pool)
-            .await?;
+        create_index_if_missing(&self.pool, "CREATE INDEX IF NOT EXISTS idx_deletes_post ON k_deletes(post_id)").await?;
         Ok(())
     }
 
@@ -642,11 +644,11 @@ impl KDbClient {
         .execute(&self.pool)
         .await?;
         // Read path resolves current-vote-per-voter with DISTINCT ON (voter) ORDER BY block_time.
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS idx_pollvotes_poll_voter_time \
              ON k_poll_votes(poll_id, voter_pubkey, block_time DESC)",
         )
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -674,14 +676,12 @@ impl KDbClient {
         .execute(&self.pool)
         .await?;
         // tipsCount per post and the newest-first tippers list.
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS idx_tips_post_time ON k_tips(post_id, block_time DESC, id DESC)",
         )
-        .execute(&self.pool)
         .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_tips_sender ON k_tips(sender_pubkey)")
-            .execute(&self.pool)
-            .await?;
+        create_index_if_missing(&self.pool, "CREATE INDEX IF NOT EXISTS idx_tips_sender ON k_tips(sender_pubkey)").await?;
         // Tips indexed before they were notifications get their k_mentions row once (cheap: a
         // tip is matched by its own tx id, and the NOT EXISTS makes this a no-op afterwards).
         sqlx::query(
@@ -736,15 +736,15 @@ impl KDbClient {
         .execute(&self.pool)
         .await?;
         // The scheduler polls (status='scheduled' AND not_before <= now).
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS idx_scheduled_due ON k_scheduled_posts(status, not_before)",
         )
-        .execute(&self.pool)
         .await?;
-        sqlx::query(
+        create_index_if_missing(
+            &self.pool,
             "CREATE INDEX IF NOT EXISTS idx_scheduled_pubkey ON k_scheduled_posts(pubkey)",
         )
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -891,7 +891,7 @@ impl KDbClient {
             "CREATE INDEX IF NOT EXISTS kcontents_message_text_null ON k_contents (id) WHERE message_text IS NULL",
             "CREATE INDEX IF NOT EXISTS kbroadcasts_nickname_text_null ON k_broadcasts (id) WHERE nickname_text IS NULL",
         ] {
-            sqlx::query(ddl).execute(&self.pool).await?;
+            create_index_if_missing(&self.pool, ddl).await?;
         }
 
         for (table, column, source) in [
@@ -921,7 +921,7 @@ impl KDbClient {
                     "CREATE INDEX IF NOT EXISTS trgm_contents_message_text ON k_contents USING gin (message_text gin_trgm_ops)",
                     "CREATE INDEX IF NOT EXISTS trgm_broadcasts_nickname_text ON k_broadcasts USING gin (nickname_text gin_trgm_ops)",
                 ] {
-                    if let Err(e) = sqlx::query(ddl).execute(&self.pool).await {
+                    if let Err(e) = create_index_if_missing(&self.pool, ddl).await {
                         warn!("Search trigram index not created ({e}); /search scans the text columns");
                     }
                 }
@@ -951,16 +951,59 @@ impl KDbClient {
         .execute(&self.pool)
         .await?;
 
-        // Fire on KaChat payloads only:
-        //   - canonical KaChat payloads ('kchat:1:' = hex 6b636861743a313a) — covers both KaChat
-        //     posts and KaChat broadcasts, since both start with `kchat:1:`;
-        //   - pre-rebrand KaChat broadcast payloads ('ciph_msg:1:bcast:' =
-        //     hex 636970685f6d73673a313a62636173743a).
-        // Legacy K-social 'k:1:' (hex 6b3a313a) is deliberately NOT matched — it is a separate
-        // network, not KaChat, and indexing it would pollute KaChat stats.
-        sqlx::query(
-            r#"
-            CREATE OR REPLACE FUNCTION notify_transaction() RETURNS TRIGGER AS $$
+        // The function (NOTIFY_FUNCTION_BODY) and the trigger are (re)created only when they
+        // differ from what is wanted: each start dropped and re-created the trigger, under an
+        // ACCESS EXCLUSIVE lock on `transactions`, the busiest table, waiting behind every read
+        // of it.
+        let body: Option<String> =
+            sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure('notify_transaction()')")
+                .fetch_optional(&self.pool)
+                .await?;
+        if body.as_deref() != Some(NOTIFY_FUNCTION_BODY) {
+            sqlx::query(&format!(
+                "CREATE OR REPLACE FUNCTION notify_transaction() RETURNS TRIGGER AS $${NOTIFY_FUNCTION_BODY}$$ LANGUAGE plpgsql"
+            ))
+            .execute(&self.pool)
+            .await?;
+            info!("Notification function (re)created");
+        }
+
+        let trigger: Option<(String, String)> = sqlx::query_as(
+            "SELECT pg_get_triggerdef(oid), tgenabled::text FROM pg_trigger \
+             WHERE tgrelid = 'transactions'::regclass AND tgname = 'transaction_notify_trigger'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if !trigger.as_ref().is_some_and(|(definition, enabled)| notify_trigger_is_current(definition, enabled)) {
+            // Dropped and created in one transaction: no moment without the trigger.
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("DROP TRIGGER IF EXISTS transaction_notify_trigger ON transactions")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "CREATE TRIGGER transaction_notify_trigger AFTER INSERT ON transactions \
+                 FOR EACH ROW EXECUTE FUNCTION notify_transaction()",
+            )
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            info!("Notification trigger (re)created");
+        }
+
+        info!("Notification system created successfully");
+        Ok(())
+    }
+}
+
+/// `notify_transaction()`'s body (`pg_proc.prosrc`): what `create_notification_system` checks.
+/// Fire on KaChat payloads only:
+///   - canonical KaChat payloads ('kchat:1:' = hex 6b636861743a313a): both KaChat posts and
+///     KaChat broadcasts start with `kchat:1:`;
+///   - pre-rebrand KaChat broadcast payloads ('ciph_msg:1:bcast:' =
+///     hex 636970685f6d73673a313a62636173743a).
+/// Legacy K-social 'k:1:' (hex 6b3a313a) is deliberately NOT matched: it is a separate network,
+/// not KaChat, and indexing it would pollute KaChat stats.
+const NOTIFY_FUNCTION_BODY: &str = r#"
             BEGIN
                 IF substr(encode(NEW.payload, 'hex'), 1, 16) = '6b636861743a313a'
                    OR substr(encode(NEW.payload, 'hex'), 1, 34) = '636970685f6d73673a313a62636173743a' THEN
@@ -983,31 +1026,42 @@ impl KDbClient {
                 END IF;
                 RETURN NEW;
             END;
-            $$ LANGUAGE plpgsql
-        "#,
-        )
-        .execute(&self.pool)
-        .await?;
+            "#;
 
-        // Drop first so the trigger can be (re)asserted idempotently on every startup.
-        sqlx::query("DROP TRIGGER IF EXISTS transaction_notify_trigger ON transactions")
-            .execute(&self.pool)
-            .await?;
+/// Whether `transaction_notify_trigger`, as `pg_get_triggerdef` and `tgenabled` give it, is the
+/// one `create_notification_system` creates and fires: after each insert, for each row, calling
+/// `notify_transaction()`.
+fn notify_trigger_is_current(definition: &str, enabled: &str) -> bool {
+    let (Some(head), Some(tail)) = (
+        definition.strip_prefix("CREATE TRIGGER transaction_notify_trigger AFTER INSERT ON "),
+        definition.split_once(" FOR EACH ROW EXECUTE ").map(|(_, tail)| tail),
+    ) else {
+        return false;
+    };
+    let table = head.split_whitespace().next().unwrap_or_default();
+    (table == "transactions" || table.ends_with(".transactions"))
+        && matches!(tail, "FUNCTION notify_transaction()" | "PROCEDURE notify_transaction()")
+        && enabled != "D"
+}
 
-        // Create the trigger
-        sqlx::query(
-            r#"
-            CREATE TRIGGER transaction_notify_trigger
-            AFTER INSERT ON transactions
-            FOR EACH ROW EXECUTE FUNCTION notify_transaction()
-        "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        info!("Notification system created successfully");
-        Ok(())
+/// `CREATE [UNIQUE] INDEX IF NOT EXISTS <name> …`, only when nothing is named `<name>` yet. The
+/// statement takes a SHARE lock on its table even when the index exists, waiting behind any
+/// write and blocking every write queued behind it, on each start. `ddl` is a constant.
+async fn create_index_if_missing(pool: &DbPool, ddl: &str) -> Result<()> {
+    let Some(name) = index_name(ddl) else {
+        return Err(anyhow::anyhow!("no index name in: {ddl}"));
+    };
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass($1::text) IS NOT NULL").bind(name).fetch_one(pool).await?;
+    if !exists {
+        sqlx::query(ddl).execute(pool).await?;
+        info!("Created index {name}");
     }
+    Ok(())
+}
+
+/// The index a `CREATE … INDEX IF NOT EXISTS <name> …` statement names.
+fn index_name(ddl: &str) -> Option<&str> {
+    ddl.split_once(" IF NOT EXISTS ")?.1.split_whitespace().next()
 }
 
 // Embedded SQL migration files
@@ -1400,6 +1454,31 @@ mod ddl_tests {
         assert!(!content_type_check_is_current(&with_polls.replace(", 'poll'::character varying", "")));
         assert!(!content_type_check_is_current(""));
     }
+
+    #[test]
+    fn the_notify_trigger_is_recreated_only_when_it_differs() {
+        let live = "CREATE TRIGGER transaction_notify_trigger AFTER INSERT ON public.transactions FOR EACH ROW EXECUTE FUNCTION notify_transaction()";
+        assert!(notify_trigger_is_current(live, "O"));
+        assert!(notify_trigger_is_current(&live.replace("public.", ""), "A"));
+        assert!(notify_trigger_is_current(&live.replace("FUNCTION", "PROCEDURE"), "O"));
+        assert!(!notify_trigger_is_current(live, "D"), "disabled");
+        assert!(!notify_trigger_is_current(&live.replace("AFTER INSERT", "BEFORE INSERT"), "O"));
+        assert!(!notify_trigger_is_current(&live.replace("AFTER INSERT", "AFTER INSERT OR UPDATE"), "O"));
+        assert!(!notify_trigger_is_current(&live.replace("EACH ROW", "EACH STATEMENT"), "O"));
+        assert!(!notify_trigger_is_current(&live.replace("notify_transaction()", "other()"), "O"));
+        assert!(!notify_trigger_is_current(&live.replace("public.transactions", "public.transactions_old"), "O"));
+        assert!(!notify_trigger_is_current("", "O"));
+        // The function is compared by its body as created.
+        assert!(NOTIFY_FUNCTION_BODY.contains("PERFORM pg_notify('transaction_channel'"));
+    }
+
+    #[test]
+    fn an_index_is_known_by_its_name() {
+        assert_eq!(index_name("CREATE INDEX IF NOT EXISTS idx_tips_sender ON k_tips(sender_pubkey)"), Some("idx_tips_sender"));
+        assert_eq!(index_name("CREATE UNIQUE INDEX IF NOT EXISTS u \
+ ON t (x)"), Some("u"));
+        assert_eq!(index_name("CREATE INDEX idx ON t (x)"), None);
+    }
 }
 
 /// The start-up DDL against a real Postgres: `KACHAT_TEST_DB=postgres://… cargo test
@@ -1458,5 +1537,60 @@ mod startup_ddl_tests {
         // ...while an ALTER TABLE, even one with nothing to do, waits for it (here: times out).
         assert!(sqlx::query("ALTER TABLE k_contents ADD COLUMN IF NOT EXISTS edited_at BIGINT").execute(&pool).await.is_err());
         sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+
+        // An index: created once, then left alone while a write holds the table.
+        let index = "CREATE INDEX IF NOT EXISTS kcontents_type_test ON k_contents (content_type)";
+        create_index_if_missing(&pool, index).await.unwrap();
+        sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+        sqlx::query("LOCK TABLE startup_ddl_test.k_contents IN ROW EXCLUSIVE MODE").execute(&mut reader).await.unwrap();
+        create_index_if_missing(&pool, index).await.unwrap();
+        assert!(sqlx::query(index).execute(&pool).await.is_err(), "a bare IF NOT EXISTS waits (times out)");
+        sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+
+        // The notify trigger and its function: created, recreated when changed, else left alone
+        // while a read holds `transactions`.
+        sqlx::query("CREATE TABLE transactions (transaction_id BYTEA PRIMARY KEY, payload BYTEA, block_time BIGINT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let client = KDbClient::new(pool.clone());
+        client.create_notification_system().await.unwrap();
+        let trigger_oid = || async {
+            sqlx::query_scalar::<_, sqlx::postgres::types::Oid>(
+                "SELECT oid FROM pg_trigger WHERE tgrelid = 'transactions'::regclass AND tgname = 'transaction_notify_trigger'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let first = trigger_oid().await;
+        sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+        sqlx::query("LOCK TABLE startup_ddl_test.transactions IN ACCESS SHARE MODE").execute(&mut reader).await.unwrap();
+        client.create_notification_system().await.unwrap();
+        assert_eq!(trigger_oid().await, first, "not dropped and re-created");
+        sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+        // A disabled trigger and an older function body are put right.
+        sqlx::query("ALTER TABLE transactions DISABLE TRIGGER transaction_notify_trigger").execute(&pool).await.unwrap();
+        sqlx::query("CREATE OR REPLACE FUNCTION notify_transaction() RETURNS TRIGGER AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql")
+            .execute(&pool)
+            .await
+            .unwrap();
+        client.create_notification_system().await.unwrap();
+        assert_ne!(trigger_oid().await, first);
+        let (enabled, body): (String, String) = sqlx::query_as(
+            "SELECT t.tgenabled::text, p.prosrc FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid \
+             WHERE t.tgrelid = 'transactions'::regclass AND t.tgname = 'transaction_notify_trigger'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((enabled.as_str(), body.as_str()), ("O", NOTIFY_FUNCTION_BODY));
+        // It fires for a KaChat payload.
+        sqlx::query("INSERT INTO transactions VALUES ('\\x01', 'kchat:1:post:x'::bytea, 60000)").execute(&pool).await.unwrap();
+        let counted: i64 = sqlx::query_scalar("SELECT n FROM kachat_tx_minutes WHERE minute = 1 AND kind = 'post'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(counted, 1);
     }
 }

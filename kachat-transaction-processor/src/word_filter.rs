@@ -100,8 +100,8 @@ pub fn clean_entry(raw: &str) -> Option<String> {
 }
 
 /// The text a person reads in a public-chat message. Replies and edits are JSON envelopes whose
-/// text is in `text` (and `replyToPreview`, the quoted message); reactions carry no text to
-/// check. A media file's `content` (a `data:<type>/<subtype>;base64,` URL) is left out; any other
+/// text is in `text` (and `replyToPreview`, the quoted message); a reaction's is its `emoji`
+/// (the processor also keeps it short). A media file's `content` (a `data:<type>/<subtype>;base64,` URL) is left out; any other
 /// value is read, so text that merely starts with `data:` is still checked. Anything else is the
 /// text itself.
 pub fn room_texts(content: &str) -> Vec<String> {
@@ -109,7 +109,7 @@ pub fn room_texts(content: &str) -> Vec<String> {
     let Ok(serde_json::Value::Object(v)) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return vec![content.to_string()];
     };
-    ["text", "content", "replyToPreview", "caption", "fileName"]
+    ["text", "content", "replyToPreview", "caption", "fileName", "emoji"]
         .iter()
         .filter_map(|key| v.get(*key).and_then(|s| s.as_str()).map(|s| (*key, s)))
         .filter(|(key, s)| !(*key == "content" && is_media_data_url(s)))
@@ -118,8 +118,9 @@ pub fn room_texts(content: &str) -> Vec<String> {
 }
 
 /// A media data URL: `data:`, a MIME type (`image/…`, `audio/…`, `video/…`, `application/…`),
-/// optional parameters, `;base64,` and nothing but base64 after it.
-fn is_media_data_url(value: &str) -> bool {
+/// optional parameters, `;base64,` and nothing but base64 after it. The processor's
+/// `is_audio_message` asks it too.
+pub fn is_media_data_url(value: &str) -> bool {
     let Some(rest) = value.get(..5).filter(|head| head.eq_ignore_ascii_case("data:")).map(|_| &value[5..]) else {
         return false;
     };
@@ -264,7 +265,9 @@ mod tests {
         assert!(f.blocks(&room_texts(quoted)));
         let photo = r#"{"type":"file","mimeType":"image/jpeg","content":"data:image/jpeg;base64,fuckAAAA"}"#;
         assert!(room_texts(photo).is_empty());
-        assert!(room_texts(r#"{"emoji":"👍","type":"reaction","targetTxId":"ab","action":"add"}"#).is_empty());
+        assert_eq!(room_texts(r#"{"emoji":"👍","type":"reaction","targetTxId":"ab","action":"add"}"#), vec!["👍".to_string()]);
+        let rude = r#"{"emoji":"fuck you","type":"reaction","targetTxId":"ab","action":"add"}"#;
+        assert_eq!(f.first_match(&room_texts(rude)), Some("fuck*"));
         assert_eq!(room_texts("plain {not json"), vec!["plain {not json".to_string()]);
     }
 

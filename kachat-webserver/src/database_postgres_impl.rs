@@ -2839,8 +2839,11 @@ impl DatabaseInterface for PostgresDbManager {
             _ => None,
         };
         if let (Some(b), Some(id)) = (before, cursor_id) {
+            // A row comparison is an index condition on idx_bcast_channel_time (channel,
+            // block_time DESC, id DESC), so a deep page reads only the page; the spelled-out
+            // `block_time < $2 OR (block_time = $2 AND id < $3)` filtered every newer row.
             let rows = sqlx::query(&format!(
-                "{base} AND (block_time < $2 OR (block_time = $2 AND id < $3)) \
+                "{base} AND (block_time, id) < ($2, $3) \
                  ORDER BY block_time DESC, id DESC LIMIT $4"
             ))
             .bind(channel)

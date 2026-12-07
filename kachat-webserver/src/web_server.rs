@@ -973,13 +973,15 @@ async fn handle_stats(
     // Seven COUNT(*)s and the chat indexer's slice: kept for STATS_CACHE_FOR, built by one
     // caller at a time in its own task (crate::snapshot), so a request dropped by the timeout
     // mid-build still caches the result. A failed build is never cached: the last good answer is
-    // served, and with none a 500 as before.
-    static CACHE: std::sync::OnceLock<Arc<SnapshotCache<serde_json::Value>>> = std::sync::OnceLock::new();
+    // served, and with none a 500 as before. The refresh state keeps the chat indexer's last
+    // good slice, so a build whose chat call failed doesn't cache an answer without it.
+    static CACHE: std::sync::OnceLock<Arc<SnapshotCache<serde_json::Value, Option<ChatStatsSlice>>>> =
+        std::sync::OnceLock::new();
     const STATS_CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
-    let cache = CACHE.get_or_init(|| Arc::new(SnapshotCache::new(()))).clone();
+    let cache = CACHE.get_or_init(|| Arc::new(SnapshotCache::new(None))).clone();
     let state = app_state.clone();
     let value = cache
-        .get(STATS_CACHE_FOR, "stats", move |_| Box::pin(build_stats(state)))
+        .get(STATS_CACHE_FOR, "stats", move |last_chat| Box::pin(build_stats(state, last_chat)))
         .await;
     match value {
         Some(value) => Ok(Json(value)),
@@ -995,8 +997,9 @@ async fn handle_stats(
 
 /// The whole `/stats` answer: the legacy flat counts plus the Kaspa Hub → KaChat Stats shape
 /// (updatedAt/indexedSince/categories), including the chat indexer's slice. Superset response:
-/// old + new consumers both work. `Err` if any count fails, rather than a zero.
-async fn build_stats(app_state: Arc<AppState>) -> Result<serde_json::Value, String> {
+/// old + new consumers both work. `Err` if any count fails, rather than a zero. `last_chat` is
+/// the chat indexer's last good slice, kept across builds.
+async fn build_stats(app_state: Arc<AppState>, last_chat: &mut Option<ChatStatsSlice>) -> Result<serde_json::Value, String> {
     let stats = app_state.db.get_stats().await.map_err(|e| format!("database stats: {e}"))?;
     let mut out = serde_json::json!({
         "broadcasts": stats.broadcasts_count,
@@ -1007,7 +1010,7 @@ async fn build_stats(app_state: Arc<AppState>) -> Result<serde_json::Value, Stri
         "follows": stats.follows_count,
         "blocks": stats.blocks_count
     });
-    let extra = build_kachat_stats(&app_state).await?;
+    let extra = build_kachat_stats(&app_state, last_chat).await?;
     if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
             o.insert(k.clone(), v.clone());
@@ -1306,7 +1309,10 @@ async fn stats_count(pool: &sqlx::PgPool, sql: &str, c: StatsCutoffs) -> Result<
 
 /// Build the Kaspa Hub → KaChat Stats fields ({updatedAt, indexedSince, categories}) — merged into
 /// GET /stats alongside the legacy flat counts (cached by `handle_stats`).
-async fn build_kachat_stats(app_state: &Arc<AppState>) -> Result<serde_json::Value, String> {
+async fn build_kachat_stats(
+    app_state: &Arc<AppState>,
+    last_chat: &mut Option<ChatStatsSlice>,
+) -> Result<serde_json::Value, String> {
     let now = stats_now_ms();
     let cutoffs = StatsCutoffs { d1: now - 86_400_000, d7: now - 7 * 86_400_000 };
     let pool = &app_state.scheduled_pool;
@@ -1374,19 +1380,15 @@ async fn build_kachat_stats(app_state: &Arc<AppState>) -> Result<serde_json::Val
             .and_then(|r| r.try_get::<i64, _>("m").ok())
     };
 
-    // Aggregate the chat indexer's slice (same container, 127.0.0.1:8600). Best-effort: on any
-    // failure we just return our own categories, so a split deployment still works.
+    // Aggregate the chat indexer's slice (same container, 127.0.0.1:8600). When the call fails
+    // the last good slice is used, so a cached answer never loses the chat categories after it
+    // once had them; with none ever (a split deployment), our own categories alone.
     let chat_url = std::env::var("CHAT_STATS_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8600/stats".to_string());
-    if let Ok(resp) = app_state.http.get(&chat_url).timeout(Duration::from_secs(5)).send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(obj) = body.get("categories").and_then(|c| c.as_object()) {
-                    for (k, v) in obj {
-                        categories.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
-                }
-            }
+    let fetched = fetch_chat_slice(&app_state.http, &chat_url).await;
+    if let Some(slice) = chat_slice_to_use(last_chat, fetched) {
+        for (k, v) in slice {
+            categories.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
 
@@ -1397,6 +1399,41 @@ async fn build_kachat_stats(app_state: &Arc<AppState>) -> Result<serde_json::Val
     }
     out.insert("categories".to_string(), serde_json::Value::Object(categories));
     Ok(serde_json::Value::Object(out))
+}
+
+/// The chat indexer's `/stats` categories.
+type ChatStatsSlice = serde_json::Map<String, serde_json::Value>;
+
+/// The chat indexer's categories, or why they could not be read.
+async fn fetch_chat_slice(http: &reqwest::Client, url: &str) -> Result<ChatStatsSlice, String> {
+    let resp = http.get(url).timeout(Duration::from_secs(5)).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("answered {}", resp.status()));
+    }
+    let body = resp.json::<serde_json::Value>().await.map_err(|e| e.to_string())?;
+    match body.get("categories") {
+        Some(serde_json::Value::Object(obj)) => Ok(obj.clone()),
+        _ => Err("no categories in the answer".to_string()),
+    }
+}
+
+/// The slice a `/stats` build merges: a fresh one (remembered as the last good), else the last
+/// good one, else none.
+fn chat_slice_to_use(
+    last: &mut Option<ChatStatsSlice>,
+    fetched: Result<ChatStatsSlice, String>,
+) -> Option<&ChatStatsSlice> {
+    match fetched {
+        Ok(slice) => {
+            *last = Some(slice);
+        }
+        Err(e) => {
+            if last.is_some() {
+                tracing::warn!("stats: chat indexer slice unavailable ({e}); serving its last good one");
+            }
+        }
+    }
+    last.as_ref()
 }
 
 #[derive(Deserialize)]
@@ -2164,10 +2201,29 @@ async fn handle_search(
 async fn handle_search_users(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(app_state): State<Arc<AppState>>,
-    Query(params): Query<SearchUsersQuery>,
+    Query(mut params): Query<SearchUsersQuery>,
 ) -> Result<Json<PaginatedUsersResponse>, (StatusCode, Json<ApiError>)> {
-    // Check rate limit first
-    check_rate_limit(&app_state, addr).await?;
+    // A blank nickname filter is no filter (it matched every nickname before).
+    params.searched_user_nickname = params
+        .searched_user_nickname
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+    // A nickname or pubkey filter is a substring scan of k_broadcasts, so it costs what /search
+    // costs (IDX-022); the plain newest-first listing stays at one unit.
+    let filtered = params.searched_user_nickname.is_some() || params.searched_user_pubkey.is_some();
+    check_rate_limit_n(&app_state, addr, if filtered { SEARCH_RATE_COST } else { 1 }).await?;
+    if let Some(nickname) = &params.searched_user_nickname {
+        // As /search: shorter patterns match nearly everything and no index serves them.
+        if nickname.chars().count() < SEARCH_MIN_QUERY_CHARS {
+            let error = ApiError {
+                error: format!(
+                    "Parameter searchedUserNickname must be at least {SEARCH_MIN_QUERY_CHARS} characters"
+                ),
+                code: "QUERY_TOO_SHORT".to_string(),
+            };
+            return Err((StatusCode::BAD_REQUEST, Json(error)));
+        }
+    }
 
     // Validate required limit parameter
     let limit = match params.limit {
@@ -3600,5 +3656,19 @@ mod tests {
         assert_eq!(rate_limit_key(ip("172.18.0.3"), &junk, &trusted), ip("172.18.0.3"));
         // Untrusted peer: headers ignored, the peer itself.
         assert_eq!(rate_limit_key(ip("9.9.9.9"), &spoofed, &trusted), ip("9.9.9.9"));
+    }
+
+    #[test]
+    fn a_failed_chat_slice_keeps_the_last_good_one() {
+        let slice = |n: i64| {
+            let mut m = ChatStatsSlice::new();
+            m.insert("comm".to_string(), serde_json::json!({ "total": n }));
+            m
+        };
+        let mut last = None;
+        assert!(chat_slice_to_use(&mut last, Err("down".to_string())).is_none(), "never a full one: partial");
+        assert_eq!(chat_slice_to_use(&mut last, Ok(slice(1))), Some(&slice(1)));
+        assert_eq!(chat_slice_to_use(&mut last, Err("down".to_string())), Some(&slice(1)), "the last good slice");
+        assert_eq!(chat_slice_to_use(&mut last, Ok(slice(2))), Some(&slice(2)), "a fresh one replaces it");
     }
 }

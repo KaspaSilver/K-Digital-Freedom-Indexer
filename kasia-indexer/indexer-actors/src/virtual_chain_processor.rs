@@ -122,19 +122,24 @@ pub struct VirtualProcessor {
     /// that removes the block puts them back, so the spend that wins finds its coin. In memory
     /// only; reorgs are shallow.
     #[builder(default)]
-    removed_gift_coins: RefCell<VecDeque<([u8; 32], Vec<(WatchedOutpointKey, GiftCoin)>)>>,
-    /// Personal mode: records waiting on a sender whose tx isn't accepted, with when a sweep
-    /// first saw them (`sweep_unaccepted`). In memory: after a restart they are seen afresh.
+    removed_gift_coins: RefCell<VecDeque<([u8; 32], RemovedGifts)>>,
+    /// When the held gift pushes and personal mode's unresolved records were last swept.
     #[builder(default)]
-    unaccepted_seen: RefCell<HashMap<[u8; 32], Instant>>,
+    last_sweep: std::cell::Cell<Option<Instant>>,
+    /// Personal mode: the unresolved records still in the store were loaded at the first sweep.
     #[builder(default)]
-    last_unaccepted_sweep: std::cell::Cell<Option<Instant>>,
+    unresolved_loaded: std::cell::Cell<bool>,
 }
 
-/// How often personal mode looks for records whose tx was never accepted.
-const UNACCEPTED_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// How long such a record waits for its acceptance before personal mode decides on it.
-const UNACCEPTED_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// How often the held gift pushes and personal mode's unresolved records are swept.
+const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a record with its sender unknown waits for its tx's acceptance before personal mode
+/// decides on it, in DAA (a day at 10 per second) of the accepted chain.
+const UNACCEPTED_GRACE_DAA: u64 = 864_000;
+
+/// What a chain block's accepted gift spends took: the coins removed and the pushes taken (with
+/// their block's DAA score), put back if a reorg removes the block.
+type RemovedGifts = (Vec<(WatchedOutpointKey, GiftCoin)>, Vec<(u64, GiftPushEvent)>);
 
 /// How many chain blocks' removed gift coins are kept for a reorg.
 const REMOVED_GIFT_COINS_BLOCKS: usize = 1_000;
@@ -600,6 +605,8 @@ impl VirtualProcessor {
     ) -> anyhow::Result<([u8; 32], BlueWorkType)> {
         let resp = loop {
             let mut wtx = self.tx_keyspace.write_tx()?;
+            // A retry after a conflict takes the held gift pushes again.
+            self.taken_gift_spends.borrow_mut().clear();
             for block in vcc.removed_chain_block_hashes.as_slice() {
                 self.handle_vcc_removal(&mut wtx, block, state)?;
             }
@@ -625,8 +632,8 @@ impl VirtualProcessor {
         };
         self.send_coinbase_pushes();
         self.send_gift_pushes();
-        if let Err(err) = self.sweep_unaccepted() {
-            warn!(%err, "Sweep of never-accepted records failed");
+        if let Some((daa, _)) = state.processed_blocks.get(&resp.0) {
+            self.sweep(*daa);
         }
         Ok(resp)
     }
@@ -637,6 +644,8 @@ impl VirtualProcessor {
     ) -> anyhow::Result<([u8; 32], BlueWorkType)> {
         let resp = loop {
             let mut wtx = self.tx_keyspace.write_tx()?;
+            // A retry after a conflict takes the held gift pushes again.
+            self.taken_gift_spends.borrow_mut().clear();
             for block in vcc.removed_chain_block_hashes.as_slice() {
                 self.handle_vcc_removal(&mut wtx, block, state)?;
             }
@@ -662,8 +671,8 @@ impl VirtualProcessor {
         };
         self.send_coinbase_pushes();
         self.send_gift_pushes();
-        if let Err(err) = self.sweep_unaccepted() {
-            warn!(%err, "Sweep of never-accepted records failed");
+        if let Some((daa, _)) = state.processed_blocks.get(&resp.0) {
+            self.sweep(*daa);
         }
         Ok(resp)
     }
@@ -686,8 +695,10 @@ impl VirtualProcessor {
             return Ok(());
         };
         let daa = state_shared.processed_blocks.get(&block).unwrap().0;
-        // Kept in the list: a retried write transaction puts them back again.
-        if let Some((_, coins)) = self
+        // Kept in the list: a retried write transaction puts them back again. The pushes are
+        // held again too, so the tx accepted again (the usual outcome) takes the coins once more;
+        // its push goes to no device twice (each dropped the link with the first).
+        if let Some((_, (coins, events))) = self
             .removed_gift_coins
             .borrow()
             .iter()
@@ -695,6 +706,17 @@ impl VirtualProcessor {
         {
             for (key, coin) in coins {
                 self.gift_outpoint_partition.insert_wtx(wtx, key, coin);
+            }
+            for (event_daa, event) in events {
+                let tx_id = event.tx_id();
+                self.gift_outpoint_partition.hold_event_wtx(
+                    wtx,
+                    &tx_id,
+                    event.kind(),
+                    *event_daa,
+                    &event.encode(),
+                );
+                crate::note_gift_pending(tx_id);
             }
             debug!(count = coins.len(), "Put back the gift coins of a removed chain block");
         }
@@ -730,6 +752,7 @@ impl VirtualProcessor {
     ) -> anyhow::Result<()> {
         let mut tracked_tx_ids = Vec::new();
         let mut removed_gift_coins = Vec::new();
+        let mut taken_gift_events = Vec::new();
         let block_hash = block.accepting_block_hash.as_bytes();
         let daa = state.processed_blocks.get(&block_hash).unwrap().0;
         for tx in &block.accepted_transaction_ids {
@@ -746,6 +769,7 @@ impl VirtualProcessor {
                 }
             }
             for held in self.held_gift_spend(wtx, &tx.as_bytes())? {
+                taken_gift_events.push((daa, held.clone()));
                 let GiftPushEvent::Opened(gift) = held else {
                     continue;
                 };
@@ -794,14 +818,14 @@ impl VirtualProcessor {
         }
         self.accepting_block_to_tx_id_partition
             .insert_wtx(wtx, &block_hash, &tracked_tx_ids);
-        if !removed_gift_coins.is_empty() {
-            // A retried write transaction replaces the block's entry.
-            let mut removed = self.removed_gift_coins.borrow_mut();
-            removed.retain(|(hash, _)| *hash != block_hash);
+        // A retried write transaction replaces the block's entry.
+        let mut removed = self.removed_gift_coins.borrow_mut();
+        removed.retain(|(hash, _)| *hash != block_hash);
+        if !removed_gift_coins.is_empty() || !taken_gift_events.is_empty() {
             if removed.len() >= REMOVED_GIFT_COINS_BLOCKS {
                 removed.pop_front();
             }
-            removed.push_back((block_hash, removed_gift_coins));
+            removed.push_back((block_hash, (removed_gift_coins, taken_gift_events)));
         }
 
         Ok(())
@@ -1014,38 +1038,99 @@ impl VirtualProcessor {
         Ok(address_allows || inbox_tag_allows)
     }
 
-    /// Personal mode: a record waits on its sender until its tx is accepted. One whose tx is
-    /// never accepted (a double-spend loser) never gets a sender; once it has waited
-    /// `UNACCEPTED_GRACE`, it is kept only if it is mine without the sender (its receiver, inbox
-    /// tag or group). Runs at most once per `UNACCEPTED_SWEEP_INTERVAL`.
-    fn sweep_unaccepted(&self) -> anyhow::Result<()> {
-        if !crate::personal_filtering_active()
-            || self
-                .last_unaccepted_sweep
-                .get()
-                .is_some_and(|at| at.elapsed() < UNACCEPTED_SWEEP_INTERVAL)
+    /// After a committed change up to an accepting block with DAA score `daa`: ages out held
+    /// gift pushes and, in personal mode, records whose tx was never accepted. At most once per
+    /// `SWEEP_INTERVAL`. Both count the accepted chain's DAA, not wall time, so an outage or a
+    /// lag behind the block processor uses none of their wait.
+    fn sweep(&self, daa: u64) {
+        if self
+            .last_sweep
+            .get()
+            .is_some_and(|at| at.elapsed() < SWEEP_INTERVAL)
         {
+            return;
+        }
+        self.last_sweep.set(Some(Instant::now()));
+        if let Err(err) = self.expire_held_gifts(daa) {
+            warn!(%err, "Sweep of held gift pushes failed");
+        }
+        if let Err(err) = self.sweep_unaccepted(daa) {
+            warn!(%err, "Sweep of never-accepted records failed");
+        }
+    }
+
+    /// Drops the gift pushes held for a tx not accepted within `PENDING_GIFT_EVENT_TTL_DAA` of
+    /// its block.
+    fn expire_held_gifts(&self, daa: u64) -> anyhow::Result<()> {
+        let expired: Vec<_> = self
+            .gift_outpoint_partition
+            .held_events()?
+            .into_iter()
+            .filter(|(_, _, held_daa)| held_daa.saturating_add(crate::PENDING_GIFT_EVENT_TTL_DAA) < daa)
+            .collect();
+        if expired.is_empty() {
             return Ok(());
         }
-        let now = Instant::now();
-        self.last_unaccepted_sweep.set(Some(now));
-        let keys = self
-            .tx_id_to_acceptance_partition
-            .unaccepted_keys_with_entries()
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let seen = std::mem::take(&mut *self.unaccepted_seen.borrow_mut());
-        let mut waiting = HashMap::new();
-        let mut dropped = 0usize;
-        for key in keys {
-            let first = seen.get(&key.tx_id).copied().unwrap_or(now);
-            if now.duration_since(first) < UNACCEPTED_GRACE {
-                waiting.insert(key.tx_id, first);
-            } else if !self.personal_keeps_unsent(&key)? {
-                self.discard_sender_record(&key, key.tx_id, 0, false)?;
-                dropped += 1;
+        loop {
+            let mut wtx = self.tx_keyspace.write_tx()?;
+            for (tx_id, kind, _) in &expired {
+                self.gift_outpoint_partition.remove_event_wtx(&mut wtx, tx_id, *kind);
+            }
+            if wtx.commit()?.is_ok() {
+                break;
+            }
+            warn!("Conflict detected, retry dropping expired gift pushes");
+        }
+        for (tx_id, _, _) in &expired {
+            crate::forget_gift_pending(tx_id);
+        }
+        debug!(count = expired.len(), "Dropped gift pushes whose tx was never accepted");
+        Ok(())
+    }
+
+    /// Personal mode: a record waits on its sender until its tx is accepted. One whose tx is
+    /// never accepted (a double-spend loser) never gets a sender; once the accepted chain is
+    /// `UNACCEPTED_GRACE_DAA` past its block, it is kept only if it is mine without the sender
+    /// (its receiver, inbox tag or group). The records are the block processor's
+    /// `note_unresolved` ones, each looked up by tx id; the first sweep after a start loads the
+    /// ones still waiting from the store (one full read).
+    fn sweep_unaccepted(&self, daa: u64) -> anyhow::Result<()> {
+        if !crate::personal_filtering_active() {
+            return Ok(());
+        }
+        if !self.unresolved_loaded.replace(true) {
+            for key in self.tx_id_to_acceptance_partition.unaccepted_keys_with_entries() {
+                // Its block's score isn't kept: counted from now.
+                crate::note_unresolved(key?.tx_id, daa);
             }
         }
-        *self.unaccepted_seen.borrow_mut() = waiting;
+        let mut done = Vec::new();
+        let mut dropped = 0usize;
+        let rtx = self.tx_keyspace.read_tx();
+        for (tx_id, block_daa) in crate::unresolved_records() {
+            let Some(key) = self.tx_id_to_acceptance_partition.key_by_tx_id(&tx_id)? else {
+                done.push(tx_id);
+                continue;
+            };
+            let accepted = self
+                .tx_id_to_acceptance_partition
+                .acceptance_by_tx_id_rtx(&rtx, &tx_id)?
+                .is_some();
+            let waiting = !self
+                .tx_id_to_acceptance_partition
+                .entries(&key, entry_key_len)?
+                .is_empty();
+            if accepted || !waiting {
+                done.push(tx_id);
+            } else if block_daa.saturating_add(UNACCEPTED_GRACE_DAA) < daa {
+                if !self.personal_keeps_unsent(&key)? {
+                    self.discard_sender_record(&key, tx_id, 0, false)?;
+                    dropped += 1;
+                }
+                done.push(tx_id);
+            }
+        }
+        crate::forget_unresolved(&done);
         if dropped > 0 {
             info!(dropped, "Personal mode dropped records whose tx was never accepted");
         }
@@ -1891,12 +1976,35 @@ mod resolution_tests {
         assert!(h.keys("gift_pending_events").is_empty(), "taken once");
         assert!(h.gifts.try_recv().is_err());
 
-        // A reorg removes the accepting block: the coin is back for the spend that wins.
+        // A reorg removes the accepting block: the coin is back for the spend that wins, and the
+        // push is held again.
         let mut wtx = h.ks.write_tx().unwrap();
         p.handle_vcc_removal(&mut wtx, &RpcHash::from_bytes(accepting), &state)
             .unwrap();
         wtx.commit().unwrap().unwrap();
         assert_eq!(h.keys("gift_outpoints"), vec![coin.as_bytes().to_vec()]);
+        assert_eq!(p.gift_outpoint_partition.held_events().unwrap().len(), 1);
+
+        // The same tx accepted again (the usual outcome) takes the coin once more.
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.handle_vcc_addition(&mut wtx, &accepted, &state).unwrap();
+        wtx.commit().unwrap().unwrap();
+        p.send_gift_pushes();
+        assert!(h.keys("gift_outpoints").is_empty());
+        assert!(h.keys("gift_pending_events").is_empty());
+        assert!(matches!(h.gifts.try_recv(), Ok(GiftPushEvent::Opened(_))), "deduped downstream");
+
+        // A push held for a tx never accepted ages out by the accepted chain's DAA, not time.
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.gift_outpoint_partition
+            .hold_event_wtx(&mut wtx, &[0xa4; 32], held.kind(), 100, &held.encode());
+        wtx.commit().unwrap().unwrap();
+        crate::note_gift_pending([0xa4; 32]);
+        p.expire_held_gifts(100 + crate::PENDING_GIFT_EVENT_TTL_DAA).unwrap();
+        assert_eq!(h.keys("gift_pending_events").len(), 1, "within its wait");
+        p.expire_held_gifts(101 + crate::PENDING_GIFT_EVENT_TTL_DAA).unwrap();
+        assert!(h.keys("gift_pending_events").is_empty());
+        assert!(!crate::gift_pending(&[0xa4; 32]));
     }
 
     #[test]

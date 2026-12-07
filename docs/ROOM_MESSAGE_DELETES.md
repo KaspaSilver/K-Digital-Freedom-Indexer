@@ -80,3 +80,11 @@ Add a Status note here with the commit when done.
   the message stored and pushed.
 - **A delete, reaction or edit whose `targetTxId` is missing or not a tx id** is not stored. It
   was stored and pushed as if it were text.
+
+## Since 2026-12-07 (docs/AUDIT_2026-12-07.md)
+
+- **From a blocked, timed-out or tombstoned sender** a delete goes through only when its
+  `targetTxId` is that sender's own message stored in the same room. It is stored bare,
+  `{"type":"delete","targetTxId":"<64-hex>"}`, none of the other fields it carried. Anything else
+  from such a sender, a delete of someone else's message or of nothing stored included, is refused
+  (and tombstoned for a blocked one) like any other message.

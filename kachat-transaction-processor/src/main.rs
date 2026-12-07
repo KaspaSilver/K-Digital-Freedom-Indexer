@@ -1,3 +1,4 @@
+#[allow(dead_code)] // `add` and the archive's purges for good are kachat-admin's
 mod author_purge;
 mod bcast_pending;
 mod bcast_sender;
@@ -17,7 +18,7 @@ mod worker;
 use anyhow::Result;
 use clap::Parser;
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use config::AppConfig;
@@ -402,6 +403,18 @@ async fn main() -> Result<()> {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             refresh_flags(&flags_pool).await;
+        }
+    });
+
+    // Denylisted authors purged once more (author_purge.rs): an operator's on-chain block whose
+    // purge failed, or whose second pass a restart cut short, takes effect now. Usually nothing
+    // is left to purge. Detached: the workers don't wait for it.
+    let denylist_pool = database.pool().clone();
+    tokio::spawn(async move {
+        match author_purge::purge_listed(&denylist_pool, bcast_pending::now_ms()).await {
+            Ok((_, 0)) => {}
+            Ok((listed, purged)) => info!("Denylist: purged {purged} rows of {listed} listed author(s) left from before the start"),
+            Err(e) => warn!("Denylist: start-up purge failed: {e}"),
         }
     });
 

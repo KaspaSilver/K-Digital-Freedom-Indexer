@@ -76,6 +76,15 @@ Since 2026-12-06 (docs/AUDIT_2026-12-05b.md):
   `X-Scheduled-List-Signature`, so proxies don't log it. `ts` and `signature` in the query still
   work.
 
+Since 2026-12-07 (docs/AUDIT_2026-12-07.md):
+- **The landed check knows every kind.** Besides posts, edits, votes and tombstones it reads the
+  tables of profile broadcasts, follows, blocks, deletes, tips, room messages and room deletes
+  (and a reindex's consumed copy). For what the processor accepts but stores nowhere (an unfollow
+  or unblock, a denylisted author's post), it asks the node: the block the ingester saw the
+  transaction in, then whether the virtual chain accepted it within 300 blue scores of that block.
+- **The 10 minutes count from the latest unclear send,** not the first unclear answer: a post sent
+  again with no clear answer gets its full 10 minutes from that send.
+
 ## How K reads the answers
 
 - Cancel `NOT_FOUND` for a post the indexer held: K checks whether the original's coins are

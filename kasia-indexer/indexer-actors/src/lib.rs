@@ -306,8 +306,39 @@ pub fn gift_request_pot_contains(addr: &AddressPayload) -> bool {
 static PENDING_GIFT_TXS: LazyLock<std::sync::Mutex<HashSet<[u8; 32]>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-/// How long a held gift event waits for its tx's acceptance.
-pub const PENDING_GIFT_EVENT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// How long a held gift event waits for its tx's acceptance, in DAA (15 minutes at 10 per
+/// second), counted by the chain the virtual chain processor has accepted: an outage or a lag
+/// doesn't use it up.
+pub const PENDING_GIFT_EVENT_TTL_DAA: u64 = 9_000;
+
+/// Personal mode: records stored with their sender unknown, by tx id, with the DAA score of the
+/// block they came in (the earliest copy). The virtual chain processor checks them
+/// (`sweep_unaccepted`) and forgets them once resolved. Not persisted: a start loads the ones
+/// still waiting from the store.
+static UNRESOLVED_RECORDS: LazyLock<std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub fn note_unresolved(tx_id: [u8; 32], daa: u64) {
+    if let Ok(mut records) = UNRESOLVED_RECORDS.lock() {
+        let seen = records.entry(tx_id).or_insert(daa);
+        *seen = (*seen).min(daa);
+    }
+}
+
+pub fn unresolved_records() -> Vec<([u8; 32], u64)> {
+    UNRESOLVED_RECORDS
+        .lock()
+        .map(|records| records.iter().map(|(id, daa)| (*id, *daa)).collect())
+        .unwrap_or_default()
+}
+
+pub fn forget_unresolved(tx_ids: &[[u8; 32]]) {
+    if let Ok(mut records) = UNRESOLVED_RECORDS.lock() {
+        for tx_id in tx_ids {
+            records.remove(tx_id);
+        }
+    }
+}
 
 pub fn note_gift_pending(tx_id: [u8; 32]) {
     if let Ok(mut pending) = PENDING_GIFT_TXS.lock() {

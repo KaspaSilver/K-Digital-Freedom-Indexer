@@ -963,9 +963,11 @@ async fn get_web_config() -> axum::response::Response {
 /// `GIFT_LOOKUP_RETRY`, for a link paid moments before that wasn't in the index yet.
 ///
 /// One worker asks the node, one lookup at a time, from a short queue (a full queue skips the
-/// lookup). An address looked up in the last `GIFT_LOOKUP_INTERVAL` isn't asked again, so a
-/// heartbeat resending the same list costs nothing, and an address holding more than
-/// `MAX_GIFT_COINS_PER_ADDRESS` coins is no gift link and is left out.
+/// lookup). An address looked up in the last `GIFT_LOOKUP_INTERVAL` isn't queued again, so a
+/// heartbeat resending the same list costs nothing. A lookup the node refused leaves its addresses
+/// free to be asked at the next register. An address holding more than
+/// `MAX_GIFT_COINS_PER_ADDRESS` coins, or whose lookup timed out, is no gift link: it isn't asked
+/// again for `GIFT_LOOKUP_HEAVY_PAUSE`.
 fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<String>>) {
     let addresses: Vec<RpcAddress> = gift_addresses
         .unwrap_or_default()
@@ -974,6 +976,7 @@ fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<Strin
         .filter(|address| address.version == kaspa_addresses::Version::ScriptHash)
         .take(100)
         .collect();
+    let addresses = claim_gift_lookups(addresses, Instant::now());
     if addresses.is_empty() {
         return;
     }
@@ -982,13 +985,15 @@ fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<Strin
         tokio::spawn(gift_lookup_worker(rpc_client.clone(), rx, tx.clone()));
         tx
     });
-    if lookups
-        .try_send(GiftLookup {
-            addresses,
-            retry: false,
-        })
-        .is_err()
-    {
+    if let Err(err) = lookups.try_send(GiftLookup {
+        addresses,
+        retry: false,
+    }) {
+        let lookup = match err {
+            tokio::sync::mpsc::error::TrySendError::Full(lookup)
+            | tokio::sync::mpsc::error::TrySendError::Closed(lookup) => lookup,
+        };
+        release_gift_lookups(&lookup.addresses);
         tracing::debug!("[Push] gift coin lookup skipped: queue full");
     }
 }
@@ -1002,59 +1007,96 @@ struct GiftLookup {
 static GIFT_LOOKUPS: std::sync::OnceLock<tokio::sync::mpsc::Sender<GiftLookup>> =
     std::sync::OnceLock::new();
 
+/// Addresses queued or looked up, each until when it isn't asked again.
+static GIFT_LOOKED_UP: std::sync::LazyLock<StdMutex<HashMap<String, Instant>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
 const GIFT_LOOKUP_QUEUE: usize = 64;
 const GIFT_LOOKUP_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// At most this many addresses are remembered as looked up; past it, lookups aren't deduped.
+const GIFT_LOOKUP_HEAVY_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
+/// At most this many addresses are remembered; past it, lookups aren't deduped.
 const GIFT_LOOKUP_MEMORY: usize = 100_000;
 const MAX_GIFT_COINS_PER_ADDRESS: usize = 50;
+
+/// The `addresses` not queued or looked up lately, now marked until `GIFT_LOOKUP_INTERVAL` from
+/// `now`.
+fn claim_gift_lookups(addresses: Vec<RpcAddress>, now: Instant) -> Vec<RpcAddress> {
+    let Ok(mut looked_up) = GIFT_LOOKED_UP.lock() else {
+        return addresses;
+    };
+    looked_up.retain(|_, until| *until > now);
+    addresses
+        .into_iter()
+        .filter(|address| {
+            let key = address.to_string();
+            if looked_up.contains_key(&key) {
+                return false;
+            }
+            if looked_up.len() < GIFT_LOOKUP_MEMORY {
+                looked_up.insert(key, now + GIFT_LOOKUP_INTERVAL);
+            }
+            true
+        })
+        .collect()
+}
+
+/// Frees `addresses` to be looked up at the next register.
+fn release_gift_lookups(addresses: &[RpcAddress]) {
+    if let Ok(mut looked_up) = GIFT_LOOKED_UP.lock() {
+        for address in addresses {
+            looked_up.remove(&address.to_string());
+        }
+    }
+}
+
+/// Keeps `addresses` from being looked up for `GIFT_LOOKUP_HEAVY_PAUSE`.
+fn pause_gift_lookups(addresses: &[RpcAddress]) {
+    if let Ok(mut looked_up) = GIFT_LOOKED_UP.lock() {
+        let until = Instant::now() + GIFT_LOOKUP_HEAVY_PAUSE;
+        for address in addresses {
+            looked_up.insert(address.to_string(), until);
+        }
+    }
+}
+
+/// How a lookup went.
+enum GiftLookupOutcome {
+    Found,
+    /// The node refused (no UTXO index, or the link dropped): a retry would fail the same way.
+    Refused,
+    TimedOut,
+}
 
 async fn gift_lookup_worker(
     rpc_client: KaspaRpcClient,
     mut rx: tokio::sync::mpsc::Receiver<GiftLookup>,
     tx: tokio::sync::mpsc::Sender<GiftLookup>,
 ) {
-    let mut looked_up: HashMap<String, Instant> = HashMap::new();
     while let Some(lookup) = rx.recv().await {
-        let addresses = if lookup.retry {
-            lookup.addresses
-        } else {
-            let now = Instant::now();
-            looked_up.retain(|_, at| now.duration_since(*at) < GIFT_LOOKUP_INTERVAL);
-            lookup
-                .addresses
-                .into_iter()
-                .filter(|address| {
-                    let key = address.to_string();
-                    if looked_up.contains_key(&key) {
-                        return false;
-                    }
-                    if looked_up.len() < GIFT_LOOKUP_MEMORY {
-                        looked_up.insert(key, now);
-                    }
-                    true
-                })
-                .collect()
-        };
-        if addresses.is_empty() {
-            continue;
+        match lookup_gift_coins(&rpc_client, &lookup.addresses).await {
+            GiftLookupOutcome::Refused => {
+                if !lookup.retry {
+                    release_gift_lookups(&lookup.addresses);
+                }
+            }
+            GiftLookupOutcome::TimedOut => pause_gift_lookups(&lookup.addresses),
+            GiftLookupOutcome::Found if !lookup.retry => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(GIFT_LOOKUP_RETRY).await;
+                    _ = tx.try_send(GiftLookup {
+                        addresses: lookup.addresses,
+                        retry: true,
+                    });
+                });
+            }
+            GiftLookupOutcome::Found => {}
         }
-        if !lookup_gift_coins(&rpc_client, &addresses).await || lookup.retry {
-            continue;
-        }
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(GIFT_LOOKUP_RETRY).await;
-            _ = tx.try_send(GiftLookup {
-                addresses,
-                retry: true,
-            });
-        });
     }
 }
 
-/// Hands the block processor the coins on `addresses`. False when the node refused (no UTXO
-/// index): a retry would fail the same way.
-async fn lookup_gift_coins(rpc_client: &KaspaRpcClient, addresses: &[RpcAddress]) -> bool {
+/// Hands the block processor the coins on `addresses`.
+async fn lookup_gift_coins(rpc_client: &KaspaRpcClient, addresses: &[RpcAddress]) -> GiftLookupOutcome {
     let entries = match tokio::time::timeout(
         Duration::from_secs(10),
         rpc_client.get_utxos_by_addresses(addresses.to_vec()),
@@ -1065,9 +1107,9 @@ async fn lookup_gift_coins(rpc_client: &KaspaRpcClient, addresses: &[RpcAddress]
         Ok(Err(_)) => {
             // The node's error text can quote an address: not logged.
             tracing::debug!("[Push] gift coin lookup failed");
-            return false;
+            return GiftLookupOutcome::Refused;
         }
-        Err(_) => return true,
+        Err(_) => return GiftLookupOutcome::TimedOut,
     };
     let mut by_address: HashMap<AddressPayload, Vec<indexer_actors::GiftCoinFound>> =
         HashMap::new();
@@ -1082,13 +1124,24 @@ async fn lookup_gift_coins(rpc_client: &KaspaRpcClient, addresses: &[RpcAddress]
             entry.utxo_entry.amount,
         ));
     }
+    let heavy: Vec<RpcAddress> = addresses
+        .iter()
+        .filter(|address| {
+            AddressPayload::try_from(*address)
+                .ok()
+                .and_then(|payload| by_address.get(&payload))
+                .is_some_and(|coins| coins.len() > MAX_GIFT_COINS_PER_ADDRESS)
+        })
+        .cloned()
+        .collect();
+    pause_gift_lookups(&heavy);
     let coins: Vec<indexer_actors::GiftCoinFound> = by_address
         .into_values()
         .filter(|coins| coins.len() <= MAX_GIFT_COINS_PER_ADDRESS)
         .flatten()
         .collect();
     indexer_actors::add_found_gift_coins(coins);
-    true
+    GiftLookupOutcome::Found
 }
 
 const GIFT_LOOKUP_RETRY: Duration = Duration::from_secs(30);
@@ -2547,6 +2600,21 @@ impl PushApiError {
 mod tests {
     use super::*;
     use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey};
+
+    #[test]
+    fn gift_lookups_are_queued_once_until_released_or_due() {
+        let link = |b: u8| RpcAddress::new(kaspa_addresses::Prefix::Mainnet, Version::ScriptHash, &[b; 32]);
+        let now = Instant::now();
+        assert_eq!(claim_gift_lookups(vec![link(0xd1), link(0xd2)], now).len(), 2);
+        assert!(claim_gift_lookups(vec![link(0xd1)], now).is_empty(), "a heartbeat costs nothing");
+        // A lookup the node refused frees its addresses for the next register.
+        release_gift_lookups(&[link(0xd1)]);
+        assert_eq!(claim_gift_lookups(vec![link(0xd1)], now).len(), 1);
+        // Due again after the interval, unless paused as heavy.
+        pause_gift_lookups(&[link(0xd2)]);
+        let later = now + GIFT_LOOKUP_INTERVAL + Duration::from_secs(1);
+        assert_eq!(claim_gift_lookups(vec![link(0xd1), link(0xd2)], later), vec![link(0xd1)]);
+    }
 
     // §5.10: what KaPostsAPIClient.restJSON (iOS) stores via /schedule-post and the webserver
     // relays verbatim: REST shape, `amount`, `{version, scriptPublicKey}`, no gas, no mass.

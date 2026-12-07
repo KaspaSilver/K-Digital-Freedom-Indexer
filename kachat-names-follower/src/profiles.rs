@@ -9,7 +9,7 @@
 //! The rules are the engine's (`Registry::apply_profile_only`): v1 JSON ≤ 2 KB, a real
 //! self-send, newest wins by (accepting DAA, txid), reorgs roll back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,26 +21,59 @@ use sqlx::{PgPool, Row};
 use tracing::{error, info, warn};
 
 use crate::node::Node;
-use crate::{Args, Prefetched, Window, spk_address};
+use crate::{Args, Prefetched, Window, address_spk, spk_address};
 
 /// How often the operator's settings are reread.
 const SETTINGS_REFRESH: Duration = Duration::from_secs(15);
+/// How often every stored profile is compared with memory anyway, in case a purge raised no
+/// counter (its count failed to save). Between these, only the addresses whose counter rose.
+const FULL_PURGE_CHECK: Duration = Duration::from_secs(60 * 60);
 
 /// What the operator lets this follower store, reread every `SETTINGS_REFRESH`:
 /// `k_vars['feature_profiles']` (`off` stops saving new profiles; default on) and the address
 /// blocklist (`kachat_address_blocklist`, kept by the admin API; no profile is saved for these),
 /// with the addresses in a timeout (`kachat_address_timeouts`) until it ends.
 /// A read that fails keeps what was read last.
+///
+/// It also watches the `purged` counters of both tables, which kachat-admin raises once a purge
+/// that removed rows has committed: an address whose counter rose (or that is new) may have lost
+/// its profile, so only its rows are compared with memory (`purge_scope`).
 struct Settings {
     profiles_on: bool,
     blocked: HashSet<String>,
     read_at: Option<Instant>,
+    /// The last `purged` counters read, by (table, address); `None` before the first read.
+    purge_marks: Option<HashMap<(&'static str, String), i64>>,
+    /// Addresses to check for purged profiles at the next `purge_scope`.
+    purge_pending: HashSet<String>,
+    /// The counters could not be read: compare every stored profile instead.
+    purge_unknown: bool,
+    /// A full comparison failed: done again at the next refresh.
+    full_due: bool,
+    /// When every stored profile was last compared (memory is loaded from the table at start).
+    full_at: Instant,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { profiles_on: true, blocked: HashSet::new(), read_at: None }
+        Self {
+            profiles_on: true,
+            blocked: HashSet::new(),
+            read_at: None,
+            purge_marks: None,
+            purge_pending: HashSet::new(),
+            purge_unknown: false,
+            full_due: false,
+            full_at: Instant::now(),
+        }
     }
+}
+
+/// Which stored profiles `drop_purged` compares with memory.
+#[derive(Debug, PartialEq, Eq)]
+enum PurgeScope {
+    All,
+    Addresses(Vec<String>),
 }
 
 impl Settings {
@@ -75,7 +108,65 @@ impl Settings {
             Ok(rows) => self.blocked = rows.into_iter().map(|a| a.trim().to_ascii_lowercase()).collect(),
             Err(e) => warn!("[profiles] could not read the address blocklist ({e})"),
         }
+        match sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT 'blocklist', address, purged FROM kachat_address_blocklist \
+             UNION ALL SELECT 'timeouts', address, purged FROM kachat_address_timeouts",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => self.note_purge_marks(
+                rows.into_iter().map(|(t, a, n)| ((if t == "blocklist" { "blocklist" } else { "timeouts" }, a), n)).collect(),
+            ),
+            // No such tables (an image without kachat-admin): nothing is ever purged.
+            Err(e) if undefined_table(&e) => self.note_purge_marks(HashMap::new()),
+            Err(e) => {
+                if !self.purge_unknown {
+                    warn!("[profiles] could not read the purge counters ({e}); comparing every profile");
+                }
+                self.purge_unknown = true;
+            }
+        }
         true
+    }
+
+    /// Takes a fresh read of the purge counters: every address whose counter changed, or that
+    /// is new, is to be checked. The first read is the baseline (memory was just loaded).
+    fn note_purge_marks(&mut self, marks: HashMap<(&'static str, String), i64>) {
+        if let Some(old) = &self.purge_marks {
+            for (key, n) in &marks {
+                if old.get(key) != Some(n) {
+                    self.purge_pending.insert(key.1.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        self.purge_marks = Some(marks);
+        self.purge_unknown = false;
+    }
+
+    /// What `drop_purged` should compare now, if anything; taken, so a failed check must be
+    /// handed back with `purge_retry`.
+    fn purge_scope(&mut self) -> Option<PurgeScope> {
+        if self.purge_unknown || self.full_due || self.full_at.elapsed() >= FULL_PURGE_CHECK {
+            self.full_at = Instant::now();
+            self.full_due = false;
+            self.purge_pending.clear();
+            return Some(PurgeScope::All);
+        }
+        if self.purge_pending.is_empty() {
+            return None;
+        }
+        let mut addresses: Vec<String> = self.purge_pending.drain().collect();
+        addresses.sort();
+        Some(PurgeScope::Addresses(addresses))
+    }
+
+    /// A check that failed: asked again at the next refresh.
+    fn purge_retry(&mut self, scope: PurgeScope) {
+        match scope {
+            PurgeScope::All => self.full_due = true,
+            PurgeScope::Addresses(a) => self.purge_pending.extend(a),
+        }
     }
 
     /// Whether a profile stamped to `address` is saved.
@@ -103,21 +194,52 @@ type Profile = (String, (u64, [u8; 32]));
 /// `names_profiles`, and every write of its own commits before this runs, so a row that differs
 /// from memory was purged: memory takes the row (a timeout puts back an earlier record) or drops
 /// the profile (none left). The undo journal is fixed the same way, so a reorg can't restore a
-/// purged record and write it back.
-async fn drop_purged(pool: &PgPool, follower: &mut Follower) -> Result<()> {
-    let stored: std::collections::HashMap<Vec<u8>, Vec<u8>> =
-        sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>("SELECT spk, tx_id FROM names_profiles").fetch_all(pool).await?.into_iter().collect();
-    let differs: Vec<Vec<u8>> = follower
-        .registry
-        .profiles
-        .iter()
-        .filter(|(spk, (_, (_, txid)))| stored.get(*spk).is_none_or(|t| t.as_slice() != txid.as_slice()))
-        .map(|(spk, _)| spk.clone())
-        .collect();
+/// purged record and write it back. `scope` limits it to the addresses that may have lost
+/// something (an index lookup each); `All` reads the whole table.
+async fn drop_purged(pool: &PgPool, follower: &mut Follower, scope: &PurgeScope) -> Result<()> {
+    let differs: Vec<Vec<u8>> = match scope {
+        PurgeScope::All => {
+            let stored: HashMap<Vec<u8>, Vec<u8>> = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>("SELECT spk, tx_id FROM names_profiles")
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .collect();
+            follower
+                .registry
+                .profiles
+                .iter()
+                .filter(|(spk, (_, (_, txid)))| stored.get(*spk).is_none_or(|t| t.as_slice() != txid.as_slice()))
+                .map(|(spk, _)| spk.clone())
+                .collect()
+        }
+        PurgeScope::Addresses(addresses) => {
+            let spks: Vec<Vec<u8>> = addresses
+                .iter()
+                .filter_map(|a| address_spk(a))
+                .filter(|spk| follower.registry.profiles.contains_key(spk))
+                .collect();
+            if spks.is_empty() {
+                return Ok(());
+            }
+            let stored: HashMap<Vec<u8>, Vec<u8>> =
+                sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>("SELECT spk, tx_id FROM names_profiles WHERE spk = ANY($1)")
+                    .bind(&spks)
+                    .fetch_all(pool)
+                    .await?
+                    .into_iter()
+                    .collect();
+            spks.into_iter()
+                .filter(|spk| {
+                    let held = follower.registry.profiles.get(spk).map(|(_, (_, txid))| txid.as_slice());
+                    stored.get(spk).map(Vec::as_slice) != held
+                })
+                .collect()
+        }
+    };
     if differs.is_empty() {
         return Ok(());
     }
-    let mut now: std::collections::HashMap<Vec<u8>, Profile> = std::collections::HashMap::new();
+    let mut now: HashMap<Vec<u8>, Profile> = HashMap::new();
     for r in sqlx::query("SELECT spk, profile, daa, tx_id FROM names_profiles WHERE spk = ANY($1)")
         .bind(&differs)
         .fetch_all(pool)
@@ -147,7 +269,7 @@ async fn drop_purged(pool: &PgPool, follower: &mut Follower) -> Result<()> {
 fn scrub_journal(
     journal: &[kachat_names::ingest::UndoEntry],
     purged: &HashSet<[u8; 32]>,
-    now: &std::collections::HashMap<Vec<u8>, Profile>,
+    now: &HashMap<Vec<u8>, Profile>,
 ) -> Vec<kachat_names::ingest::UndoEntry> {
     journal
         .iter()
@@ -157,6 +279,107 @@ fn scrub_journal(
                 && prior.as_ref().is_some_and(|(_, (_, txid))| purged.contains(txid))
             {
                 *prior = now.get(spk).cloned();
+            }
+            e
+        })
+        .collect()
+}
+
+/// Before a reorg undoes `undone` (chain blocks): every prior those blocks' undo entries would
+/// restore (not only the record held in memory) that the operator purged, tombstoned in
+/// `kachat_removed_txs` or stamped to an address blocked or timed out now, is replaced by the
+/// newest earlier record still saved for its address (`profile_saves`, not tombstoned), or by
+/// none. So an undone block can't bring back a purged record. An error leaves the journal as it
+/// was (the caller retries the batch).
+async fn scrub_purged_priors(
+    pool: &PgPool,
+    follower: &mut Follower,
+    undone: &[[u8; 32]],
+    settings: &Settings,
+    prefix: Prefix,
+) -> Result<()> {
+    let restored = restored_priors(follower.registry.journal(), undone);
+    if restored.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Vec<u8>> = restored.iter().map(|(_, _, txid)| txid.to_vec()).collect();
+    let tombstoned: HashSet<[u8; 32]> =
+        match sqlx::query_scalar::<_, Vec<u8>>("SELECT transaction_id FROM kachat_removed_txs WHERE transaction_id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
+        {
+            Ok(ids) => ids.into_iter().filter_map(|id| id.try_into().ok()).collect(),
+            // The names-only image has no transaction processor and so no tombstones.
+            Err(e) if undefined_table(&e) => HashSet::new(),
+            Err(e) => return Err(e.into()),
+        };
+    let blocked = |spk: &[u8]| spk_address(prefix, spk).is_some_and(|a| settings.is_blocked(&a));
+    let mut replaced: HashMap<(Vec<u8>, [u8; 32]), Option<Profile>> = HashMap::new();
+    for (spk, daa, txid) in restored {
+        if blocked(&spk) {
+            replaced.insert((spk, txid), None);
+            continue;
+        }
+        if !tombstoned.contains(&txid) {
+            continue;
+        }
+        let earlier = sqlx::query(
+            "SELECT profile, daa, tx_id FROM profile_saves s \
+             WHERE spk = $1 AND profile IS NOT NULL AND (daa, tx_id) < ($2, $3) \
+               AND NOT EXISTS (SELECT 1 FROM kachat_removed_txs r WHERE r.transaction_id = s.tx_id) \
+             ORDER BY daa DESC, tx_id DESC LIMIT 1",
+        )
+        .bind(&spk)
+        .bind(daa as i64)
+        .bind(txid.to_vec())
+        .fetch_optional(pool)
+        .await?
+        .and_then(|r| {
+            let id: [u8; 32] = r.get::<Vec<u8>, _>("tx_id").try_into().ok()?;
+            Some((r.get::<String, _>("profile"), (r.get::<i64, _>("daa") as u64, id)))
+        });
+        replaced.insert((spk, txid), earlier);
+    }
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    let journal = replace_priors(follower.registry.journal(), &replaced);
+    follower.registry.restore_journal(journal);
+    info!("[profiles] reorg: {} purged record(s) kept out of the undo journal", replaced.len());
+    Ok(())
+}
+
+/// The records undoing `undone` would restore: each distinct (address, accepting DAA, txid)
+/// prior of their undo entries.
+fn restored_priors(journal: &[kachat_names::ingest::UndoEntry], undone: &[[u8; 32]]) -> Vec<(Vec<u8>, u64, [u8; 32])> {
+    let mut seen = HashSet::new();
+    journal
+        .iter()
+        .filter(|e| undone.contains(&e.block))
+        .filter_map(|e| {
+            let (spk, prior) = e.profile.as_ref()?;
+            let (_, (daa, txid)) = prior.as_ref()?;
+            seen.insert((spk.clone(), *txid)).then(|| (spk.clone(), *daa, *txid))
+        })
+        .collect()
+}
+
+/// The undo journal with each prior found in `replaced` (by address and txid) swapped for its
+/// replacement.
+fn replace_priors(
+    journal: &[kachat_names::ingest::UndoEntry],
+    replaced: &HashMap<(Vec<u8>, [u8; 32]), Option<Profile>>,
+) -> Vec<kachat_names::ingest::UndoEntry> {
+    journal
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            if let Some((spk, prior)) = e.profile.as_mut()
+                && let Some((_, (_, txid))) = prior.as_ref()
+                && let Some(with) = replaced.get(&(spk.clone(), *txid))
+            {
+                *prior = with.clone();
             }
             e
         })
@@ -434,9 +657,11 @@ pub async fn run(args: &Args) -> Result<()> {
     let mut settings = Settings::default();
     loop {
         if settings.refresh(&pool).await
-            && let Err(e) = drop_purged(&pool, &mut follower).await
+            && let Some(scope) = settings.purge_scope()
+            && let Err(e) = drop_purged(&pool, &mut follower, &scope).await
         {
             warn!("[profiles] could not check for purged profiles ({e:#})");
+            settings.purge_retry(scope);
         }
         let from = follower.checkpoint.ok_or_else(|| anyhow!("lost the checkpoint"))?;
         let (batch, last_daa) = match node.next_batch(from, args.min_confirmations, window.0).await {
@@ -538,12 +763,13 @@ pub async fn run(args: &Args) -> Result<()> {
                 }
             }
         };
-        // A reorg can bring back a record the operator purged since the last check (from the undo
-        // journal): drop purged records first, and retry the batch if that can't be checked.
+        // A reorg can bring back a record the operator purged (from the undo journal, any of its
+        // records, not only the one held in memory): scrub every purged prior first, and retry
+        // the batch if that can't be checked.
         if !batch.removed_blocks.is_empty()
-            && let Err(e) = drop_purged(&pool, &mut follower).await
+            && let Err(e) = scrub_purged_priors(&pool, &mut follower, &batch.removed_blocks, &settings, prefix).await
         {
-            warn!("[profiles] could not check for purged profiles ({e:#}); retrying the batch");
+            warn!("[profiles] could not check the undo journal for purged profiles ({e:#}); retrying the batch");
             tokio::time::sleep(Duration::from_millis(args.poll_ms * 5)).await;
             continue;
         }
@@ -679,6 +905,73 @@ mod tests {
         let scrubbed = scrub_journal(&journal, &purged, &now);
         let priors: Vec<_> = scrubbed.iter().map(|e| e.profile.clone().unwrap().1).collect();
         assert_eq!(priors, vec![Some(rec("a0", 0, 4)), None, Some(rec("b0", 1, 3)), None]);
+    }
+
+    #[test]
+    fn a_reorg_restores_no_purged_prior() {
+        use kachat_names::ingest::UndoEntry;
+        let (alice, bob) = (b"alice".to_vec(), b"bob".to_vec());
+        let rec = |json: &str, daa: u64, id: u8| (json.to_string(), (daa, [id; 32]));
+        let entry = |block: u8, spk: &Vec<u8>, prior: Option<Profile>| UndoEntry {
+            block: [block; 32],
+            added: Vec::new(),
+            removed: Vec::new(),
+            profile: Some((spk.clone(), prior)),
+        };
+        // Alice saved a1 then a2 (blocks 5, 6), both purged; memory holds a3 (block 7).
+        let journal = vec![
+            entry(4, &bob, Some(rec("b0", 1, 9))),
+            entry(5, &alice, Some(rec("a0", 2, 1))),
+            entry(6, &alice, Some(rec("a1", 3, 2))),
+            entry(7, &alice, Some(rec("a2", 4, 3))),
+            entry(7, &bob, None),
+        ];
+        // Undoing 6 and 7 restores a1 and a2 (an older record than the one in memory) and bob's
+        // none; block 4's and 5's priors stay.
+        let undone = [[6; 32], [7; 32]];
+        let restored = restored_priors(&journal, &undone);
+        assert_eq!(restored, vec![(alice.clone(), 3, [2; 32]), (alice.clone(), 4, [3; 32])]);
+        // Both purged: a1 falls back to the earlier save a0, a2 to none left.
+        let replaced = HashMap::from([
+            ((alice.clone(), [2; 32]), Some(rec("a0", 2, 1))),
+            ((alice.clone(), [3; 32]), None),
+        ]);
+        let scrubbed = replace_priors(&journal, &replaced);
+        let priors: Vec<_> = scrubbed.iter().map(|e| e.profile.clone().unwrap().1).collect();
+        assert_eq!(priors, vec![Some(rec("b0", 1, 9)), Some(rec("a0", 2, 1)), Some(rec("a0", 2, 1)), None, None]);
+    }
+
+    #[test]
+    fn only_addresses_whose_purge_counter_moved_are_checked() {
+        let marks = |v: &[(&'static str, &str, i64)]| v.iter().map(|(t, a, n)| ((*t, a.to_string()), *n)).collect();
+        let mut s = Settings::default();
+        // The first read is the baseline: memory was just loaded from the table.
+        s.note_purge_marks(marks(&[("blocklist", "kaspa:a", 3)]));
+        assert_eq!(s.purge_scope(), None);
+        // Unchanged: nothing to read.
+        s.note_purge_marks(marks(&[("blocklist", "kaspa:a", 3)]));
+        assert_eq!(s.purge_scope(), None);
+        // A purge raised a's counter, and b was timed out (new).
+        s.note_purge_marks(marks(&[("blocklist", "kaspa:a", 5), ("timeouts", "kaspa:B", 0)]));
+        assert_eq!(s.purge_scope(), Some(PurgeScope::Addresses(vec!["kaspa:a".into(), "kaspa:b".into()])));
+        assert_eq!(s.purge_scope(), None, "taken");
+        // A failed check is asked again.
+        s.purge_retry(PurgeScope::Addresses(vec!["kaspa:a".into()]));
+        assert_eq!(s.purge_scope(), Some(PurgeScope::Addresses(vec!["kaspa:a".into()])));
+        // Counters that can't be read: every profile, until they can.
+        s.purge_unknown = true;
+        assert_eq!(s.purge_scope(), Some(PurgeScope::All));
+        s.note_purge_marks(marks(&[("blocklist", "kaspa:a", 5)]));
+        assert_eq!(s.purge_scope(), None);
+        // A full comparison that failed is done again, even once the counters read fine.
+        s.purge_retry(PurgeScope::All);
+        s.note_purge_marks(marks(&[("blocklist", "kaspa:a", 5)]));
+        assert_eq!(s.purge_scope(), Some(PurgeScope::All));
+        assert_eq!(s.purge_scope(), None);
+        // And every profile once an hour anyway.
+        s.full_at = Instant::now() - FULL_PURGE_CHECK;
+        assert_eq!(s.purge_scope(), Some(PurgeScope::All));
+        assert_eq!(s.purge_scope(), None);
     }
 
     #[test]

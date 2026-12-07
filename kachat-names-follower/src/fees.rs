@@ -5,7 +5,9 @@
 //! outpoints resolved, and stores inputs minus outputs: the network fee plus the registry's
 //! price, which is paid as fee. A transaction the API cannot account for (an answer without
 //! every input amount, or MAX_FAILURES failed answers, a 404 included) gets -1, so it is not
-//! asked about again and is left out of the totals. Only where the REST API is allowed
+//! asked about again and is left out of the totals. Failures count only while the API is up: a
+//! refusal (401, 403 …), rate limiting, a server error or a body that is not JSON is trouble in
+//! front of it, not an answer about the transaction. Only where the REST API is allowed
 //! (KACHAT_NAMES_REST_BOOTSTRAP is not `off`).
 use std::collections::HashMap;
 use std::time::Duration;
@@ -21,7 +23,8 @@ const MAX_FAILURES: u32 = 10;
 
 /// Asked when no transaction in a batch got an answer, to tell "the API is down" (nothing
 /// counts) from "the API is up and fails only on these" (each failure counts). Any answer that is
-/// not a sign of trouble (`api_trouble`) says it is up, a 404 included.
+/// not a sign of trouble (`api_trouble`) says it is up, a 404 included; a success must be JSON
+/// (a firewall's challenge page is not the API).
 const PROBE_PATH: &str = "/info/blockdag";
 
 /// Runs for the life of the follower: a batch every couple of seconds while rows are missing a
@@ -76,8 +79,9 @@ async fn step(pool: &PgPool, http: &reqwest::Client, base: &str, failing: &mut H
         let fee = match http.get(&url).send().await {
             Ok(r) if r.status().is_success() => match r.json::<Value>().await {
                 Ok(tx) => fee_of(&tx).unwrap_or(-1),
+                // Not JSON: a firewall's or proxy's page in front of the API, not its answer, so
+                // no sign that the API is up.
                 Err(_) => {
-                    api_up = true;
                     failed.push(id);
                     continue;
                 }
@@ -127,16 +131,31 @@ fn counts_failures(answered: usize, api_up: bool) -> bool {
     answered > 0 || api_up
 }
 
-/// An HTTP status that says the API (or what is in front of it) is in trouble, not that it
-/// failed on this one request: rate limiting and server errors.
+/// An HTTP status that says the API (or what is in front of it) is in trouble or refused to
+/// answer, not that it failed on this one transaction: an answer refused (401, 403, 407, 451: a
+/// firewall or an auth wall answers everything this way), a timeout (408), rate limiting, server
+/// errors, and a redirect left unfollowed. Only "no such transaction" (404) and the like say the
+/// API is up.
 fn api_trouble(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+    use reqwest::StatusCode as S;
+    matches!(
+        status,
+        S::UNAUTHORIZED
+            | S::FORBIDDEN
+            | S::PROXY_AUTHENTICATION_REQUIRED
+            | S::REQUEST_TIMEOUT
+            | S::TOO_MANY_REQUESTS
+            | S::UNAVAILABLE_FOR_LEGAL_REASONS
+    ) || status.is_server_error()
+        || status.is_redirection()
 }
 
-/// Whether the API is up: it answers a cheap request without trouble.
+/// Whether the API is up: it answers a cheap request without trouble, a success in JSON.
 async fn probe(http: &reqwest::Client, base: &str) -> bool {
     match http.get(format!("{base}{PROBE_PATH}")).send().await {
-        Ok(r) => !api_trouble(r.status()),
+        Ok(r) if api_trouble(r.status()) => false,
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.is_ok(),
+        Ok(_) => true,
         Err(_) => false,
     }
 }
@@ -186,10 +205,14 @@ mod tests {
     fn failures_count_only_while_the_api_is_up() {
         use reqwest::StatusCode;
         // A 404 or a client error is an answer: the API is up, so the failure counts.
-        for status in [StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST, StatusCode::OK] {
+        for status in [StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST, StatusCode::GONE, StatusCode::OK] {
             assert!(!api_trouble(status), "{status}");
         }
-        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY,
+        // Refused (a firewall answering everything 401/403), timed out, limited, broken: trouble,
+        // so pending transactions are not given -1 for it.
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            StatusCode::REQUEST_TIMEOUT, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, StatusCode::FOUND,
+            StatusCode::TOO_MANY_REQUESTS, StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY,
             StatusCode::SERVICE_UNAVAILABLE, StatusCode::GATEWAY_TIMEOUT]
         {
             assert!(api_trouble(status), "{status}");

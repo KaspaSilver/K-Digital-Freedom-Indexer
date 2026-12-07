@@ -162,6 +162,14 @@ impl GiftPushEvent {
         }
     }
 
+    /// The tx it is about.
+    pub fn tx_id(&self) -> [u8; 32] {
+        match self {
+            GiftPushEvent::Opened(event) => event.tx_id,
+            GiftPushEvent::Request(event) => event.tx_id,
+        }
+    }
+
     /// The bytes it is held as until its tx is accepted.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();

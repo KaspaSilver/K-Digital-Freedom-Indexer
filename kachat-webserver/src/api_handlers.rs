@@ -456,9 +456,13 @@ impl ApiHandlers {
         searched_user_pubkey: Option<String>,
         searched_user_nickname: Option<String>,
     ) -> Result<String, String> {
+        // A malformed requester key is the caller's mistake (400), not a database error (500).
+        if let Err(e) = Self::validate_requester_pubkey(requester_pubkey) {
+            return Err(self.create_error_response(&e, "INVALID_USER_KEY"));
+        }
         // Validate searched_user_pubkey if provided
         if let Some(ref pubkey) = searched_user_pubkey {
-            if pubkey.len() != 66 {
+            if pubkey.len() != 66 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(self.create_error_response(
                     "Invalid searched user public key format. Must be 66 hex characters.",
                     "INVALID_USER_KEY",
