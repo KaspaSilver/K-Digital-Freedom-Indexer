@@ -46,8 +46,10 @@ push:
 
 Rules:
 - Accepted only, once per (device, tx_id).
-- At most one push per pot every ten minutes per device: the pot takes one request every ten minutes per coin, and
-  K keeps it one coin. Drop the extras (K reads them all when opened).
+- At most five pushes per pot every ten minutes per device (changed 2026-12-07): K now keeps the pot as up to five
+  coins, each taking one request every ten minutes, so five can come back to back. One per ten minutes would leave
+  four of five unannounced. Past five, drop the extras (K reads them all when opened). Each push is still once per
+  (device, tx_id).
 - Not tied to Address Activity or the chat kinds; the master switch is the app's.
 
 ## Privacy
