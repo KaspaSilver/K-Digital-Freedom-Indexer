@@ -49,11 +49,15 @@ const GIFT_OPENED_MIN_SOMPI: u64 = 10_000_000;
 const GIFT_OUTPUTS_BUDGET: usize = 2_500;
 /// Request pots per device (GIFT_REQUEST_PUSH.md: K sends at most one).
 const MAX_GIFT_REQUEST_POTS: usize = 4;
-/// At most one gift request push per pot this often per device: the pot takes one request every
-/// 6,000 DAA (ten minutes) per coin, and K keeps it one coin. A little under ten minutes, so the
-/// next request the chain allows (DAA can run a little fast, pushes go out a little late) still
-/// rings: a junk request then costs only the slot it took on chain too.
+/// At most `GIFT_REQUESTS_PER_INTERVAL` gift request pushes per pot within this window per device:
+/// each pot coin takes one request every 6,000 DAA (ten minutes), and K keeps the pot as up to
+/// five coins. A little under ten minutes, so the next round the chain allows (DAA can run a
+/// little fast, pushes go out a little late) still rings: a junk request then costs only the slot
+/// it took on chain too.
 const GIFT_REQUEST_INTERVAL: Duration = Duration::from_secs(9 * 60);
+/// Gift request pushes per pot and device within `GIFT_REQUEST_INTERVAL` (GIFT_REQUEST_PUSH.md:
+/// five, one per coin of K's pot).
+const GIFT_REQUESTS_PER_INTERVAL: usize = 5;
 /// Room bells and hidden senders: at most this many rooms each, this many hidden senders in all,
 /// and names this long (the indexed rooms are a short admin-set list; a sender is an address).
 const MAX_BROADCAST_CHANNELS: usize = 200;
@@ -3170,8 +3174,9 @@ pub struct PushDispatcher {
     /// Address Activity: per-device sliding-window timestamps used to cap funds pushes (a busy
     /// address must not spam a device). See `WATCH_ONLY_RATE_*`.
     watch_only_rate: HashMap<String, VecDeque<Instant>>,
-    /// Gift Requests: when each (device, pot) last got a request push.
-    gift_request_sent: HashMap<(String, AddressPayload), Instant>,
+    /// Gift Requests: when each (device, pot) got its request pushes within
+    /// `GIFT_REQUEST_INTERVAL`.
+    gift_request_sent: HashMap<(String, AddressPayload), VecDeque<Instant>>,
     /// When `prune_token_maps` last ran.
     token_maps_pruned_at: Instant,
 }
@@ -3829,8 +3834,9 @@ impl PushDispatcher {
 
     /// Gift Requests (GIFT_REQUEST_PUSH.md): an accepted tx asked a registered request pot for a
     /// gift. Each device that registered the pot gets one `gift_request` push with the payload
-    /// (K's extension opens the note and rings only for a request it can read), at most one per
-    /// pot every `GIFT_REQUEST_INTERVAL`; the extras are dropped (K reads them all when opened).
+    /// (K's extension opens the note and rings only for a request it can read), at most
+    /// `GIFT_REQUESTS_PER_INTERVAL` per pot within `GIFT_REQUEST_INTERVAL`; the extras are dropped
+    /// (K reads them all when opened).
     async fn handle_gift_request_event(&mut self, event: GiftRequestEvent) -> anyhow::Result<()> {
         let tx_hex = event.tx_id.to_hex();
         if !self.sent_cache.mark_seen(&format!("giftask:{tx_hex}")) {
@@ -3920,8 +3926,10 @@ impl PushDispatcher {
         });
         self.invalid_token_counts
             .retain(|_, (_, last)| now.duration_since(*last) <= INVALID_TOKEN_WINDOW);
-        self.gift_request_sent
-            .retain(|_, sent| now.duration_since(*sent) < GIFT_REQUEST_INTERVAL);
+        self.gift_request_sent.retain(|_, sent| {
+            sent.retain(|at| now.duration_since(*at) < GIFT_REQUEST_INTERVAL);
+            !sent.is_empty()
+        });
     }
 
     fn push_enabled(&self) -> bool {
@@ -5409,22 +5417,25 @@ fn normalize_gift_request_pots(
     }
 }
 
-/// Gift Requests: records and allows a push to this device about this pot unless it got one within
-/// `GIFT_REQUEST_INTERVAL`.
+/// Gift Requests: records and allows a push to this device about this pot unless it already got
+/// `GIFT_REQUESTS_PER_INTERVAL` within `GIFT_REQUEST_INTERVAL`.
 fn allow_gift_request(
-    sent: &mut HashMap<(String, AddressPayload), Instant>,
+    sent: &mut HashMap<(String, AddressPayload), VecDeque<Instant>>,
     token: &str,
     pot: AddressPayload,
     now: Instant,
 ) -> bool {
-    let key = (token.to_string(), pot);
-    if sent
-        .get(&key)
-        .is_some_and(|last| now.duration_since(*last) < GIFT_REQUEST_INTERVAL)
+    let recent = sent.entry((token.to_string(), pot)).or_default();
+    while recent
+        .front()
+        .is_some_and(|at| now.duration_since(*at) >= GIFT_REQUEST_INTERVAL)
     {
+        recent.pop_front();
+    }
+    if recent.len() >= GIFT_REQUESTS_PER_INTERVAL {
         return false;
     }
-    sent.insert(key, now);
+    recent.push_back(now);
     true
 }
 
@@ -7683,18 +7694,25 @@ mod claims_and_index_tests {
     }
 
     #[test]
-    fn a_pot_rings_a_device_once_per_request_slot() {
-        use super::{AddressPayload, GIFT_REQUEST_INTERVAL, allow_gift_request};
+    fn a_pot_rings_a_device_once_per_coin_and_request_slot() {
+        use super::{AddressPayload, GIFT_REQUEST_INTERVAL, GIFT_REQUESTS_PER_INTERVAL, allow_gift_request};
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
         let mut sent = HashMap::new();
         let pot = AddressPayload::default();
         let start = Instant::now();
-        assert!(allow_gift_request(&mut sent, "a", pot, start));
+        // K's five coins each take a request, back to back: five ring, a sixth doesn't.
+        for i in 0..GIFT_REQUESTS_PER_INTERVAL as u64 {
+            assert!(allow_gift_request(&mut sent, "a", pot, start + Duration::from_secs(i)));
+        }
+        assert!(!allow_gift_request(&mut sent, "a", pot, start + Duration::from_secs(10)));
         assert!(allow_gift_request(&mut sent, "b", pot, start), "each device has its own");
         assert!(!allow_gift_request(&mut sent, "a", pot, start + Duration::from_secs(539)));
-        assert!(allow_gift_request(&mut sent, "a", pot, start + GIFT_REQUEST_INTERVAL));
-        // The next request the pot's covenant allows, a little under ten minutes later, rings.
-        assert!(allow_gift_request(&mut sent, "a", pot, start + GIFT_REQUEST_INTERVAL + Duration::from_secs(580)));
+        // The next round the coins allow, a little under ten minutes later, rings again.
+        let next = start + GIFT_REQUEST_INTERVAL + Duration::from_secs(5);
+        for i in 0..GIFT_REQUESTS_PER_INTERVAL as u64 {
+            assert!(allow_gift_request(&mut sent, "a", pot, next + Duration::from_secs(i)));
+        }
+        assert!(!allow_gift_request(&mut sent, "a", pot, next + Duration::from_secs(10)));
     }
 }
