@@ -1,6 +1,6 @@
 # Push when someone asks for a gift through a request pot
 
-**For:** the indexer session (push service). **From:** K iOS, 2026-12-05. **Status:** done (f8f7844).
+**For:** the indexer session (push service). **From:** K iOS, 2026-12-05. **Status:** done (f8f7844); five per ten minutes done (a7cf9b6).
 
 Gift Requests: a K user puts a permanent link in their bio; someone new to K taps it, makes an account and asks them
 for a gift. The request is an on-chain transaction through the owner's **request pot**, a covenant
@@ -78,9 +78,11 @@ beyond the device wanting to hear of it. Don't log or expose the list, and don't
   `gift_opened`). Each device that registered the pot gets one `gift_request` push: `type`, `tx_id`, `address`,
   `payload` (hex), the alert above, `thread-id` "gift-requests", `mutable-content` 1, sound unless `notify_sound` is
   off, `apns-collapse-id` the tx id. Android gets the same fields as data only.
-- Once per tx, and at most one push per (device, pot) every nine minutes (since 2026-12-06; ten before): the extras are
-  dropped. The pot's covenant itself takes one request per coin every 6,000 DAA, about ten minutes, but DAA can run a
-  little fast and a push can go out a little late, so a ten-minute window could drop the next request the chain allows.
+- Once per tx, and at most five pushes per (device, pot) within nine minutes (five since a7cf9b6, one before; nine
+  minutes since 2026-12-06, ten before): the extras are dropped. Five requests on K's five coins ring back to back; a
+  sixth in the window doesn't. The pot's covenant takes one request per coin every 6,000 DAA, about ten minutes, but
+  DAA can run a little fast and a push can go out a little late, so a ten-minute window could drop the next round the
+  chain allows.
   Held requests survive a restart, like `gift_opened` (GIFT_OPENED_PUSH.md). K devices only, like
   `gift_opened`.
 - Not tried on a phone yet; live once the KaChat image is rebuilt.

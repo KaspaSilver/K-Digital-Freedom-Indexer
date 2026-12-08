@@ -5,6 +5,7 @@ without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilve
 
 > **From the K iOS app (2026-12-05), done (f8f7844):** `GIFT_REQUEST_PUSH.md` (a `gift_request` push when someone asks for a gift
 > through one of a device's `gift_request_pots`: the owner of a gift request link hears of a request while K is closed).
+> Changed 2026-12-07, done (a7cf9b6): up to five pushes per pot every ten minutes, since K keeps the pot as five coins.
 
 > **From the K iOS app (2026-12-05), done (51ddc7e):** `GIFT_OPENED_PUSH.md` (a `gift_opened` push when one of a
 > device's `gift_addresses`, its waiting Kaspa gift and invite links, is spent: the giver hears it while K is
