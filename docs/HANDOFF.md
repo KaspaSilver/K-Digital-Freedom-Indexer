@@ -3,6 +3,9 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
+> **From the K iOS app (2026-12-14), open:** `VAULT_SPENT_PUSH.md` (a `vault_spent` push when one of a device's
+> `vault_addresses` is spent from: K 5.6's Vault, whose withdrawals a separate Recovery Phrase can cancel while they wait).
+
 > **From the K iOS app (2026-12-05), done (f8f7844):** `GIFT_REQUEST_PUSH.md` (a `gift_request` push when someone asks for a gift
 > through one of a device's `gift_request_pots`: the owner of a gift request link hears of a request while K is closed).
 > Changed 2026-12-07, done (a7cf9b6): up to five pushes per pot every ten minutes, since K keeps the pot as five coins.
