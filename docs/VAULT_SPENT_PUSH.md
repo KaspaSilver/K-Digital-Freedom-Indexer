@@ -1,6 +1,6 @@
 # Push when Kaspa leaves a K vault
 
-**For:** the indexer session (push service). **From:** K iOS, 2026-12-14. **Status:** open.
+**For:** the indexer session (push service). **From:** K iOS, 2026-12-14. **Status:** done (f33a7f7).
 
 K 5.6 adds a **Vault** (Wallet > Covenants): Kaspa that can only leave through a waiting period
 (10 minutes to a week), during which a separate **Recovery Phrase** can cancel the withdrawal and
@@ -56,6 +56,21 @@ Rules:
   but a thief starting one must never be filtered out. One push per (transaction, device).
 - Dust sent *to* a vault address isn't a spend and sends nothing.
 - No rate limit beyond the usual per-device one: a burst of spends is exactly when it matters.
+
+## Done (f33a7f7)
+
+- `vault_addresses` on register and update: P2SH only, deduped, the first 24 kept, nothing
+  refused. Absent **or empty** keeps the stored list (this doc's "Missing or empty: nothing
+  changes"), so a list that goes missing never switches the alert off. Unregister forgets it.
+- The block processor watches vault addresses with the gift links (`gift_outpoints`, the same
+  held event until the spend is accepted, on mainnet and testnet-10). Coins paid before the device
+  registered are looked up in the node's UTXO index, like gift links, but up to 1,000 coins per
+  address (gift links: 50), so dust sent to a vault can't stop its coins being watched.
+- One `vault_spent` push per (tx, device), with `tx_id` and `address`, the alert and thread-id
+  above, `mutable-content: 1` and sound. No minimum amount, no self-send filter, and the address
+  stays listed. No collapse id, so the same tx's `gift_opened` push to that device can't replace it.
+  FCM gets the same fields as data, with a notification block so Android shows it with K closed.
+- The vault address is never logged.
 
 ## Done when
 
