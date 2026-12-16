@@ -469,6 +469,22 @@ pub fn has_kasanova_link(text: &str) -> bool {
     .is_match(text)
 }
 
+/// The `#KasanovaGames` tag Kasanova's games put on the results they post ("Chess ·
+/// computer-medium · loss … #KasanovaGames v1 · <id>"). Read case-insensitively; a longer tag
+/// (`#KasanovaGamesFan`) is another tag. Postgres reads the same pattern (`~*`) in the
+/// processor's cleanup.
+pub const KASANOVA_GAMES_TAG_PATTERN: &str = "#kasanovagames([^a-z0-9_]|$)";
+
+/// Whether a post's text carries the `#KasanovaGames` tag. Such posts are not stored
+/// (docs/KASANOVA_LINKS.md).
+pub fn has_kasanova_games_tag(text: &str) -> bool {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| {
+        regex::RegexBuilder::new(KASANOVA_GAMES_TAG_PATTERN).case_insensitive(true).build().expect("valid pattern")
+    })
+    .is_match(text)
+}
+
 /// Whether `c` is a "drawing" glyph used to build text-as-image art (see [`MIN_ART_GLYPHS`]).
 fn is_image_art_glyph(c: char) -> bool {
     matches!(c as u32,
@@ -1447,11 +1463,16 @@ impl KProtocolProcessor {
                 return Ok(());
             }
             // Posts, replies, quotes, edits and polls; a profile broadcast is not a post.
-            if !matches!(action_type, KActionType::Broadcast(_))
-                && action_texts(&action_type).iter().any(|t| has_kasanova_link(t))
-            {
-                info!("Post tx {} not stored: kasanova link", transaction_id);
-                return Ok(());
+            if !matches!(action_type, KActionType::Broadcast(_)) {
+                let texts = action_texts(&action_type);
+                if texts.iter().any(|t| has_kasanova_link(t)) {
+                    info!("Post tx {} not stored: kasanova link", transaction_id);
+                    return Ok(());
+                }
+                if texts.iter().any(|t| has_kasanova_games_tag(t)) {
+                    info!("Post tx {} not stored: #KasanovaGames", transaction_id);
+                    return Ok(());
+                }
             }
             match action_type {
                 KActionType::Broadcast(k_broadcast) => {
@@ -4878,6 +4899,27 @@ mod broadcast_channel_tests {
             "kasanova.",
         ] {
             assert!(!has_kasanova_link(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn kasanova_games_tags_are_found() {
+        for text in [
+            "\u{2060}Link Dots · moves · complete\n\nMoves 30 · Score 1570\n#KasanovaGames v1 · 33e959d8-8804-47b9-b4f0-8e012a36d93f",
+            "Chess · computer-medium · loss #kasanovagames",
+            "#KASANOVAGAMES",
+            "gg (#KasanovaGames)",
+        ] {
+            assert!(has_kasanova_games_tag(text), "{text}");
+        }
+        for text in [
+            "KasanovaGames v1 without the hash",
+            "#KasanovaGamesFan",
+            "#KasanovaGames_v2",
+            "#kasanova games",
+            "#kasanova Hey 👋",
+        ] {
+            assert!(!has_kasanova_games_tag(text), "{text}");
         }
     }
 

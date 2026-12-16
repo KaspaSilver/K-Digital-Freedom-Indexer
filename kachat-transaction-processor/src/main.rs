@@ -266,12 +266,12 @@ async fn clean_rooms(pool: &database::DbPool, after: i64) -> Result<(u64, u64), 
     Ok(removed)
 }
 
-/// Posts with `id > after` whose text links to kasanova, deleted and tombstoned so a reindex
-/// never stores them again. What hangs off them goes with them: polls, poll votes, votes and the
+/// Posts with `id > after` whose text links to kasanova or carries `#KasanovaGames`, deleted and
+/// tombstoned so a reindex never stores them again. What hangs off them goes with them: polls, poll votes, votes and the
 /// votes' "liked your post" rows, mentions, translations and edits. Returns the posts removed.
 async fn clean_kasanova_posts(pool: &database::DbPool, after: i64, now_ms: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "WITH gone AS (DELETE FROM k_contents WHERE id > $3 AND message_text ~* $1 RETURNING transaction_id), \
+        "WITH gone AS (DELETE FROM k_contents WHERE id > $3 AND (message_text ~* $1 OR message_text ~* $4) RETURNING transaction_id), \
          tombstones AS (INSERT INTO kachat_removed_txs (transaction_id, removed_at) \
            SELECT transaction_id, $2 FROM gone ON CONFLICT (transaction_id) DO NOTHING), \
          polls AS (DELETE FROM k_polls WHERE post_id IN (SELECT transaction_id FROM gone)), \
@@ -286,6 +286,7 @@ async fn clean_kasanova_posts(pool: &database::DbPool, after: i64, now_ms: i64) 
     .bind(k_protocol::KASANOVA_LINK_PATTERN)
     .bind(now_ms)
     .bind(after)
+    .bind(k_protocol::KASANOVA_GAMES_TAG_PATTERN)
     .fetch_one(pool)
     .await
 }
@@ -485,8 +486,8 @@ async fn main() -> Result<()> {
                     Err(e) => error!("Broadcast retention prune failed: {}", e),
                 }
             }
-            // Pictures and kasanova links stored before the gates refused them
-            // (docs/ROOM_IMAGES.md, docs/KASANOVA_LINKS.md). The gates refuse new ones, so the
+            // Pictures, kasanova links and #KasanovaGames posts stored before the gates refused
+            // them (docs/ROOM_IMAGES.md, docs/KASANOVA_LINKS.md). The gates refuse new ones, so the
             // first pass reads every stored row and later ones only the rows added since.
             let room_top = max_id(&prune_pool, "kachat_broadcasts").await;
             match clean_rooms(&prune_pool, rooms_after).await {
@@ -507,13 +508,13 @@ async fn main() -> Result<()> {
             match clean_kasanova_posts(&prune_pool, posts_after, now_ms).await {
                 Ok(n) => {
                     if n > 0 {
-                        info!("Kasanova links: removed {} stored post(s)", n);
+                        info!("Kasanova links and #KasanovaGames: removed {} stored post(s)", n);
                     }
                     if let Some(top) = post_top {
                         posts_after = (top - CLEANUP_ID_MARGIN).max(posts_after);
                     }
                 }
-                Err(e) => error!("Kasanova link cleanup failed: {}", e),
+                Err(e) => error!("Kasanova post cleanup failed: {}", e),
             }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
