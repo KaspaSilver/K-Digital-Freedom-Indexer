@@ -1,4 +1,4 @@
-# No kasanova links in posts or public rooms
+# No kasanova links in posts or public rooms, no #KasanovaGames posts
 
 The owner asked on 2026-12-03, after a post in K showed a bare `cdn.kasanova.io` picture link:
 "Never index and delete any public posts that contain links from kasanova", then "Do public
@@ -30,5 +30,24 @@ On the live data (2026-12-03) that is:
 - 16 of 3,750 posts, all with `cdn.kasanova.io` picture links. 7 more only name Kasanova and stay.
 - 2 replies in `#kaspa` quoting `https://kasanova.app`. 13 more room messages only name
   Kasanova and stay.
+
+## #KasanovaGames posts
+
+The owner asked on 2026-12-15, after K's Posts feed filled with game results ("Link Dots · moves
+· complete · Moves 30 · Score 1570 #KasanovaGames v1 · <id>"): "anything that has
+#KasanovaGames don't show it in posts".
+
+- **The rule:** a post, reply, quote, edit or poll whose text carries the `#KasanovaGames` tag is
+  never stored, the same way as a kasanova link, and no push goes out for it.
+- **The tag:** `#KasanovaGames` in any case, not a longer tag (`#KasanovaGamesFan`) and not the
+  words without the `#`. The pattern is `KASANOVA_GAMES_TAG_PATTERN` in
+  `kachat-transaction-processor/src/k_protocol.rs`.
+- **Already stored** posts are deleted and tombstoned by the same hourly prune, with the same
+  pattern in SQL.
+- **Status:** done (aed88b4).
+- Public rooms, profile broadcasts and chats are not covered; no room message carried the tag.
+- There is no switch.
+
+On the live data (2026-12-15): 9 posts, all from one address, and no room messages.
 
 The messages are still on the Kaspa chain: other indexers and apps can show them.
