@@ -221,6 +221,24 @@ pub fn change_gift_addresses(added: &[AddressPayload], removed: &[AddressPayload
     change_set(&GIFT_ADDRESSES, added, removed);
 }
 
+/// Union of every device's registered `vault_addresses` (VAULT_SPENT_PUSH.md). Watched exactly
+/// like gift addresses: their coins are recorded in `gift_outpoints`, and an accepted spend of one
+/// is a [`GiftOpenedEvent`] the push service turns into a `vault_spent` push.
+static VAULT_ADDRESSES: LazyLock<RwLock<HashSet<AddressPayload>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Replace the vault address set (called by the push registry at startup).
+pub fn set_vault_addresses(addrs: HashSet<AddressPayload>) {
+    if let Ok(mut guard) = VAULT_ADDRESSES.write() {
+        *guard = addrs;
+    }
+}
+
+/// Add and remove vault addresses (a registration change).
+pub fn change_vault_addresses(added: &[AddressPayload], removed: &[AddressPayload]) {
+    change_set(&VAULT_ADDRESSES, added, removed);
+}
+
 fn change_set(
     set: &RwLock<HashSet<AddressPayload>>,
     added: &[AddressPayload],
@@ -234,15 +252,23 @@ fn change_set(
     }
 }
 
+/// No gift address and no vault address is registered: the block processor does no gift work.
 pub fn gift_addresses_empty() -> bool {
     GIFT_ADDRESSES.read().map(|g| g.is_empty()).unwrap_or(true)
+        && VAULT_ADDRESSES.read().map(|g| g.is_empty()).unwrap_or(true)
 }
 
+/// Whether the block processor watches this address's coins: a registered gift address or
+/// vault address.
 pub fn gift_address_contains(addr: &AddressPayload) -> bool {
     GIFT_ADDRESSES
         .read()
         .map(|g| g.contains(addr))
         .unwrap_or(false)
+        || VAULT_ADDRESSES
+            .read()
+            .map(|g| g.contains(addr))
+            .unwrap_or(false)
 }
 
 /// A coin on a gift address: (funding tx id, output index, address, sompi).

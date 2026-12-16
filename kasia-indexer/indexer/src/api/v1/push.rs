@@ -188,6 +188,11 @@ pub struct PushRegistrationRequest {
     // Never logged. Kept out of the auth preimage.
     #[serde(default)]
     pub gift_request_pots: Option<Vec<String>>,
+    // The device's vault addresses (P2SH, VAULT_SPENT_PUSH.md): each vault's current address and
+    // the next. A `vault_spent` push when one is spent from. Replaces the stored list; absent or
+    // empty keeps it. Never logged. Kept out of the auth preimage.
+    #[serde(default)]
+    pub vault_addresses: Option<Vec<String>>,
     // Per-device APNs environment ("development"/"production"). Absent = unknown (server learns it
     // via BadDeviceToken fallback). Kept out of the auth preimage.
     #[serde(default)]
@@ -344,6 +349,11 @@ pub struct PushUpdateRequest {
     // Never logged. Kept out of the auth preimage.
     #[serde(default)]
     pub gift_request_pots: Option<Vec<String>>,
+    // The device's vault addresses (P2SH, VAULT_SPENT_PUSH.md): each vault's current address and
+    // the next. A `vault_spent` push when one is spent from. Replaces the stored list; absent or
+    // empty keeps it. Never logged. Kept out of the auth preimage.
+    #[serde(default)]
+    pub vault_addresses: Option<Vec<String>>,
     #[serde(default)]
     #[serde(rename = "apns_environment")]
     pub apns_environment: Option<String>,
@@ -966,9 +976,16 @@ async fn get_web_config() -> axum::response::Response {
 /// lookup). An address looked up in the last `GIFT_LOOKUP_INTERVAL` isn't queued again, so a
 /// heartbeat resending the same list costs nothing. A lookup the node refused leaves its addresses
 /// free to be asked at the next register. An address holding more than
-/// `MAX_GIFT_COINS_PER_ADDRESS` coins, or whose lookup timed out, is no gift link: it isn't asked
-/// again for `GIFT_LOOKUP_HEAVY_PAUSE`.
-fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<String>>) {
+/// `max_coins` coins, or whose lookup timed out, is no gift link: it isn't asked again for
+/// `GIFT_LOOKUP_HEAVY_PAUSE`.
+///
+/// Vault addresses (VAULT_SPENT_PUSH.md) are looked up the same way, as their own lookup, with a
+/// higher cap: dust sent to a vault must not keep its coins from being watched.
+fn find_gift_coins(
+    rpc_client: &KaspaRpcClient,
+    gift_addresses: Option<Vec<String>>,
+    max_coins: usize,
+) {
     let addresses: Vec<RpcAddress> = gift_addresses
         .unwrap_or_default()
         .iter()
@@ -987,6 +1004,7 @@ fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<Strin
     });
     if let Err(err) = lookups.try_send(GiftLookup {
         addresses,
+        max_coins,
         retry: false,
     }) {
         let lookup = match err {
@@ -1001,6 +1019,9 @@ fn find_gift_coins(rpc_client: &KaspaRpcClient, gift_addresses: Option<Vec<Strin
 /// Addresses to look up, and whether this is the lookup's retry.
 struct GiftLookup {
     addresses: Vec<RpcAddress>,
+    /// An address with more coins than this is skipped (`MAX_GIFT_COINS_PER_ADDRESS` or
+    /// `MAX_VAULT_COINS_PER_ADDRESS`).
+    max_coins: usize,
     retry: bool,
 }
 
@@ -1017,6 +1038,7 @@ const GIFT_LOOKUP_HEAVY_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// At most this many addresses are remembered; past it, lookups aren't deduped.
 const GIFT_LOOKUP_MEMORY: usize = 100_000;
 const MAX_GIFT_COINS_PER_ADDRESS: usize = 50;
+const MAX_VAULT_COINS_PER_ADDRESS: usize = 1_000;
 
 /// The `addresses` not queued or looked up lately, now marked until `GIFT_LOOKUP_INTERVAL` from
 /// `now`.
@@ -1073,7 +1095,7 @@ async fn gift_lookup_worker(
     tx: tokio::sync::mpsc::Sender<GiftLookup>,
 ) {
     while let Some(lookup) = rx.recv().await {
-        match lookup_gift_coins(&rpc_client, &lookup.addresses).await {
+        match lookup_gift_coins(&rpc_client, &lookup.addresses, lookup.max_coins).await {
             GiftLookupOutcome::Refused => {
                 if !lookup.retry {
                     release_gift_lookups(&lookup.addresses);
@@ -1086,6 +1108,7 @@ async fn gift_lookup_worker(
                     tokio::time::sleep(GIFT_LOOKUP_RETRY).await;
                     _ = tx.try_send(GiftLookup {
                         addresses: lookup.addresses,
+                        max_coins: lookup.max_coins,
                         retry: true,
                     });
                 });
@@ -1096,7 +1119,11 @@ async fn gift_lookup_worker(
 }
 
 /// Hands the block processor the coins on `addresses`.
-async fn lookup_gift_coins(rpc_client: &KaspaRpcClient, addresses: &[RpcAddress]) -> GiftLookupOutcome {
+async fn lookup_gift_coins(
+    rpc_client: &KaspaRpcClient,
+    addresses: &[RpcAddress],
+    max_coins: usize,
+) -> GiftLookupOutcome {
     let entries = match tokio::time::timeout(
         Duration::from_secs(10),
         rpc_client.get_utxos_by_addresses(addresses.to_vec()),
@@ -1130,14 +1157,14 @@ async fn lookup_gift_coins(rpc_client: &KaspaRpcClient, addresses: &[RpcAddress]
             AddressPayload::try_from(*address)
                 .ok()
                 .and_then(|payload| by_address.get(&payload))
-                .is_some_and(|coins| coins.len() > MAX_GIFT_COINS_PER_ADDRESS)
+                .is_some_and(|coins| coins.len() > max_coins)
         })
         .cloned()
         .collect();
     pause_gift_lookups(&heavy);
     let coins: Vec<indexer_actors::GiftCoinFound> = by_address
         .into_values()
-        .filter(|coins| coins.len() <= MAX_GIFT_COINS_PER_ADDRESS)
+        .filter(|coins| coins.len() <= max_coins)
         .flatten()
         .collect();
     indexer_actors::add_found_gift_coins(coins);
@@ -1164,7 +1191,7 @@ async fn register_device(
     let dt = &payload.device_token;
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     tracing::info!(
-        "[Push] register platform={} token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} apns_topic={:?} primary={} auth={}",
+        "[Push] register platform={} token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} apns_topic={:?} primary={} auth={}",
         payload.platform,
         token_suffix,
         payload.watched_addresses.len(),
@@ -1175,6 +1202,7 @@ async fn register_device(
         payload.watch_only_addresses.len(),
         payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.gift_request_pots.as_ref().map(Vec::len).unwrap_or(0),
+        payload.vault_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1227,6 +1255,7 @@ async fn register_device(
     };
 
     let gift_addresses = payload.gift_addresses.clone();
+    let vault_addresses = payload.vault_addresses.clone();
     let result = state
         .registry
         .register(
@@ -1258,6 +1287,7 @@ async fn register_device(
                 app: payload.app,
                 gift_addresses: gift_addresses.clone(),
                 gift_request_pots: payload.gift_request_pots,
+                vault_addresses: vault_addresses.clone(),
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,
@@ -1266,7 +1296,8 @@ async fn register_device(
 
     match result {
         Ok(()) => {
-            find_gift_coins(&state.rpc_client, gift_addresses);
+            find_gift_coins(&state.rpc_client, gift_addresses, MAX_GIFT_COINS_PER_ADDRESS);
+            find_gift_coins(&state.rpc_client, vault_addresses, MAX_VAULT_COINS_PER_ADDRESS);
             Ok(Json(PushResponse {
                 status: "ok".to_string(),
             }))
@@ -1299,7 +1330,7 @@ async fn update_registration(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     // apns_topic is the requested one; a topic not in APNS_ALLOWED_TOPICS is dropped on store.
     tracing::info!(
-        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} apns_topic={:?} primary={} auth={}",
+        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} apns_topic={:?} primary={} auth={}",
         token_suffix,
         payload.watched_addresses.len(),
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
@@ -1309,6 +1340,7 @@ async fn update_registration(
         payload.watch_only_addresses.len(),
         payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.gift_request_pots.as_ref().map(Vec::len).unwrap_or(0),
+        payload.vault_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1351,6 +1383,7 @@ async fn update_registration(
     };
 
     let gift_addresses = payload.gift_addresses.clone();
+    let vault_addresses = payload.vault_addresses.clone();
     let result = state
         .registry
         .update(
@@ -1381,6 +1414,7 @@ async fn update_registration(
                 app: payload.app,
                 gift_addresses: gift_addresses.clone(),
                 gift_request_pots: payload.gift_request_pots,
+                vault_addresses: vault_addresses.clone(),
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,
@@ -1389,7 +1423,8 @@ async fn update_registration(
 
     match result {
         Ok(()) => {
-            find_gift_coins(&state.rpc_client, gift_addresses);
+            find_gift_coins(&state.rpc_client, gift_addresses, MAX_GIFT_COINS_PER_ADDRESS);
+            find_gift_coins(&state.rpc_client, vault_addresses, MAX_VAULT_COINS_PER_ADDRESS);
             Ok(Json(PushResponse {
                 status: "ok".to_string(),
             }))

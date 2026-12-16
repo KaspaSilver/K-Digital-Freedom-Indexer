@@ -47,6 +47,8 @@ const GIFT_OPENED_MIN_SOMPI: u64 = 10_000_000;
 /// Bytes the `outputs` of a `gift_opened` push may take: the whole push must fit in 4 KB (APNs
 /// and FCM).
 const GIFT_OUTPUTS_BUDGET: usize = 2_500;
+/// Vault addresses per device (VAULT_SPENT_PUSH.md: K sends at most 24).
+const MAX_VAULT_ADDRESSES: usize = 24;
 /// Request pots per device (GIFT_REQUEST_PUSH.md: K sends at most one).
 const MAX_GIFT_REQUEST_POTS: usize = 4;
 /// At most `GIFT_REQUESTS_PER_INTERVAL` gift request pushes per pot within this window per device:
@@ -141,6 +143,8 @@ pub struct PushRegistry {
     gift_index: GiftIndex,
     /// Gift Requests (GIFT_REQUEST_PUSH.md): each registered request pot to its devices.
     gift_request_index: GiftIndex,
+    /// Vaults (VAULT_SPENT_PUSH.md): each registered vault address to its devices.
+    vault_index: GiftIndex,
     /// Room, KaPost, name, call and inbox pushes: each key to its devices. Kept like
     /// `watch_only_index`, so those pushes read only the matching devices' registrations.
     routing_index: RoutingIndex,
@@ -170,6 +174,7 @@ impl PushRegistry {
             watch_only_index: WatchOnlyIndex::default(),
             gift_index: GiftIndex::gifts(),
             gift_request_index: GiftIndex::request_pots(),
+            vault_index: GiftIndex::vaults(),
             routing_index: RoutingIndex::default(),
         };
         // The same mode the API authenticates with (main.rs reads it from the same config).
@@ -337,6 +342,8 @@ impl PushRegistry {
             normalize_gift_addresses(device_prefs.gift_addresses, existing.as_ref());
         let normalized_gift_request_pots =
             normalize_gift_request_pots(device_prefs.gift_request_pots, existing.as_ref());
+        let normalized_vault_addresses =
+            normalize_vault_addresses(device_prefs.vault_addresses, existing.as_ref());
         let effective_wallet_binding = resolve_wallet_binding(existing.as_ref(), wallet_binding)?;
         let effective_wallet_pubkey = effective_wallet_binding
             .as_ref()
@@ -420,6 +427,7 @@ impl PushRegistry {
                     && reg.app == normalized_app
                     && reg.gift_addresses == normalized_gift_addresses
                     && reg.gift_request_pots == normalized_gift_request_pots
+                    && reg.vault_addresses == normalized_vault_addresses
             })
             .unwrap_or(false);
         if addresses_unchanged
@@ -462,6 +470,7 @@ impl PushRegistry {
             watch_only_addresses: normalized_watch_only,
             gift_addresses: normalized_gift_addresses,
             gift_request_pots: normalized_gift_request_pots,
+            vault_addresses: normalized_vault_addresses,
             apns_environment: normalized_apns_environment,
             voip_token: normalized_voip_token,
             web_push: normalized_web_push,
@@ -712,6 +721,8 @@ impl PushRegistry {
             normalize_gift_addresses(device_prefs.gift_addresses, existing.as_ref());
         let normalized_gift_request_pots =
             normalize_gift_request_pots(device_prefs.gift_request_pots, existing.as_ref());
+        let normalized_vault_addresses =
+            normalize_vault_addresses(device_prefs.vault_addresses, existing.as_ref());
         let last_seen_refresh = existing
             .as_ref()
             .map(|reg| should_refresh_last_seen(&token, reg.last_seen, now))
@@ -772,6 +783,7 @@ impl PushRegistry {
                     && reg.app == normalized_app
                     && reg.gift_addresses == normalized_gift_addresses
                     && reg.gift_request_pots == normalized_gift_request_pots
+                    && reg.vault_addresses == normalized_vault_addresses
             })
             .unwrap_or(false);
         if addresses_unchanged
@@ -812,6 +824,7 @@ impl PushRegistry {
             watch_only_addresses: normalized_watch_only,
             gift_addresses: normalized_gift_addresses,
             gift_request_pots: normalized_gift_request_pots,
+            vault_addresses: normalized_vault_addresses,
             apns_environment: normalized_apns_environment,
             voip_token: normalized_voip_token,
             web_push: normalized_web_push,
@@ -1275,6 +1288,7 @@ impl PushRegistry {
         let mut index = WatchOnlyIndex::default();
         let mut gifts = GiftIndex::gifts();
         let mut pots = GiftIndex::request_pots();
+        let mut vaults = GiftIndex::vaults();
         let mut routing = RoutingIndex::default();
         let rtx = self.tx_keyspace.read_tx();
         for entry in self.device_partition.iter_values_rtx(&rtx) {
@@ -1285,14 +1299,17 @@ impl PushRegistry {
             index.set(&reg.device_token, Some(&reg));
             gifts.set(&reg.device_token, Some(&reg));
             pots.set(&reg.device_token, Some(&reg));
+            vaults.set(&reg.device_token, Some(&reg));
             routing.set(&reg.device_token, Some(&reg));
         }
         index.publish();
         gifts.publish();
         pots.publish();
+        vaults.publish();
         self.watch_only_index = index;
         self.gift_index = gifts;
         self.gift_request_index = pots;
+        self.vault_index = vaults;
         self.routing_index = routing;
     }
 
@@ -1304,6 +1321,7 @@ impl PushRegistry {
         self.watch_only_index.publish();
         self.gift_index.publish();
         self.gift_request_index.publish();
+        self.vault_index.publish();
     }
 
     /// Address Activity: after a registration was stored or removed, updates its index entry and
@@ -1316,6 +1334,8 @@ impl PushRegistry {
         self.gift_index.apply(gifts);
         let pots = self.gift_request_index.set(token, registration);
         self.gift_request_index.apply(pots);
+        let vaults = self.vault_index.set(token, registration);
+        self.vault_index.apply(vaults);
         self.routing_index.set(token, registration);
     }
 
@@ -1325,6 +1345,19 @@ impl PushRegistry {
             .gift_request_index
             .by_address
             .get(pot)
+            .map(|tokens| tokens.iter().cloned().collect())
+            .unwrap_or_default();
+        tokens.sort_unstable();
+        tokens
+    }
+
+    /// Vault spent (VAULT_SPENT_PUSH.md): the devices that registered `address` as a vault
+    /// address. Unlike a gift link, the address stays listed: K moves its list on itself.
+    pub fn vault_tokens(&self, address: &AddressPayload) -> Vec<String> {
+        let mut tokens: Vec<String> = self
+            .vault_index
+            .by_address
+            .get(address)
             .map(|tokens| tokens.iter().cloned().collect())
             .unwrap_or_default();
         tokens.sort_unstable();
@@ -1918,6 +1951,16 @@ impl GiftIndex {
         }
     }
 
+    fn vaults() -> Self {
+        Self {
+            list: |reg| &reg.vault_addresses,
+            publish_to: indexer_actors::set_vault_addresses,
+            change: indexer_actors::change_vault_addresses,
+            devices: HashMap::new(),
+            by_address: HashMap::new(),
+        }
+    }
+
     fn request_pots() -> Self {
         Self {
             list: |reg| &reg.gift_request_pots,
@@ -2201,6 +2244,10 @@ enum PushRegistryCommand {
     },
     GiftRequestTokens {
         pot: AddressPayload,
+        response: RegistryResponse<Vec<String>>,
+    },
+    VaultTokens {
+        address: AddressPayload,
         response: RegistryResponse<Vec<String>>,
     },
     ApnsEnvironmentForTokens {
@@ -2499,6 +2546,9 @@ impl PushRegistryActor {
             }
             PushRegistryCommand::GiftRequestTokens { pot, response } => {
                 let _ = response.send(Ok(registry.gift_request_tokens(&pot)));
+            }
+            PushRegistryCommand::VaultTokens { address, response } => {
+                let _ = response.send(Ok(registry.vault_tokens(&address)));
             }
             PushRegistryCommand::ApnsEnvironmentForTokens { tokens, response } => {
                 let result = registry.apns_environment_for_tokens(&tokens);
@@ -2850,6 +2900,12 @@ impl PushRegistryHandle {
             .await
     }
 
+    /// The devices that registered this vault address.
+    pub async fn vault_tokens(&self, address: AddressPayload) -> anyhow::Result<Vec<String>> {
+        self.request(|response| PushRegistryCommand::VaultTokens { address, response })
+            .await
+    }
+
     /// Map each token to its stored APNs environment ("sandbox"/"production"/None-if-unknown).
     pub async fn apns_environment_for_tokens(
         &self,
@@ -3008,6 +3064,9 @@ pub struct DevicePrefs {
     /// The device's Gift Request pot (P2SH, GIFT_REQUEST_PUSH.md). Replaces the stored list;
     /// absent or empty keeps it.
     pub gift_request_pots: Option<Vec<String>>,
+    /// The device's vault addresses (P2SH, VAULT_SPENT_PUSH.md). Replaces the stored list; absent
+    /// or empty keeps it.
+    pub vault_addresses: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3059,6 +3118,10 @@ pub struct DeviceRegistration {
     /// exposed.
     #[serde(default)]
     pub gift_request_pots: Vec<String>,
+    /// Addresses of this device's vaults, each one's current address and the next
+    /// (VAULT_SPENT_PUSH.md). Never logged or exposed.
+    #[serde(default)]
+    pub vault_addresses: Vec<String>,
     // Per-device APNs environment ("sandbox"/"production"). None = unknown; the dispatcher learns
     // and caches it via the BadDeviceToken host-fallback. Stored on the value only.
     #[serde(default)]
@@ -3758,7 +3821,8 @@ impl PushDispatcher {
     /// Gift opened (GIFT_OPENED_PUSH.md): an accepted tx spent a coin of a registered gift or
     /// invite link. Each device that gave the link gets one `gift_opened` push, when at least
     /// 0.1 KAS was taken, and drops the address (a later spend of specks sent there rings no one).
-    /// A take-back is sent too: K's extension words it, or silences it.
+    /// A take-back is sent too: K's extension words it, or silences it. A spend from a vault
+    /// address is a `vault_spent` push instead (`send_vault_spent`).
     async fn handle_gift_event(&mut self, event: GiftOpenedEvent) -> anyhow::Result<()> {
         let tx_hex = event.tx_id.to_hex();
         let network_type = self.network_type;
@@ -3768,6 +3832,7 @@ impl PushDispatcher {
                 .flatten()
                 .map(|a| a.to_string())
         };
+        self.send_vault_spent(&event, &tx_hex, address_string).await;
         let (outputs, outputs_cut) = gift_outputs(&event.outputs, address_string);
         // Two links of one device opened by one tx would share the tx id as collapse id, and only
         // the last would show: then none is set (the sent cache dedups retries).
@@ -3830,6 +3895,45 @@ impl PushDispatcher {
             self.deliver(tokens, &payload, &data, collapse_id, false).await;
         }
         Ok(())
+    }
+
+    /// Vault spent (VAULT_SPENT_PUSH.md): an accepted tx spent from a registered vault address.
+    /// Each device that listed it gets one `vault_spent` push per tx, whatever was taken and
+    /// whoever sent it (the owner's own withdrawal included: a thief's must never be filtered
+    /// out), and keeps the address. No collapse id: one tx can also open a gift of the same
+    /// device, and the alert must not replace or be replaced by that push.
+    async fn send_vault_spent(
+        &mut self,
+        event: &GiftOpenedEvent,
+        tx_hex: &str,
+        address_string: impl Fn(&AddressPayload) -> Option<String>,
+    ) {
+        let mut rung: HashSet<String> = HashSet::new();
+        for (address, _) in &event.taken {
+            let tokens = match self.registry.vault_tokens(*address).await {
+                Ok(tokens) => tokens,
+                Err(err) => {
+                    warn!("[Push] vault_spent tx {tx_hex}: devices not read: {err:#}");
+                    continue;
+                }
+            };
+            let tokens: Vec<String> = tokens.into_iter().filter(|t| !rung.contains(t)).collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            let Some(address_str) = address_string(address) else {
+                continue;
+            };
+            if !self.sent_cache.mark_seen(&format!("vault:{tx_hex}:{address_str}")) {
+                self.metrics.increment_push_dedup_dropped_total();
+                continue;
+            }
+            rung.extend(tokens.iter().cloned());
+            let (payload, data) = vault_spent_push(tx_hex, &address_str);
+            // The address is a device's vault: not logged.
+            info!("[Push] vault_spent tx {tx_hex} devices={}", tokens.len());
+            self.deliver(tokens, &payload, &data, None, true).await;
+        }
     }
 
     /// Gift Requests (GIFT_REQUEST_PUSH.md): an accepted tx asked a registered request pot for a
@@ -5417,6 +5521,21 @@ fn normalize_gift_request_pots(
     }
 }
 
+/// Vault addresses: P2SH addresses only, deduped, the first `MAX_VAULT_ADDRESSES` kept (none is
+/// refused), sorted. Absent or empty = the stored list: a vault alert is never switched off by a
+/// list that went missing (VAULT_SPENT_PUSH.md).
+fn normalize_vault_addresses(
+    addresses: Option<Vec<String>>,
+    existing: Option<&DeviceRegistration>,
+) -> Vec<String> {
+    match addresses {
+        Some(addresses) if !addresses.is_empty() => {
+            normalize_p2sh_addresses(addresses, MAX_VAULT_ADDRESSES)
+        }
+        _ => existing.map(|reg| reg.vault_addresses.clone()).unwrap_or_default(),
+    }
+}
+
 /// Gift Requests: records and allows a push to this device about this pot unless it already got
 /// `GIFT_REQUESTS_PER_INTERVAL` within `GIFT_REQUEST_INTERVAL`.
 fn allow_gift_request(
@@ -5617,6 +5736,34 @@ fn kaposts_pubkey_is_bound(reg: &DeviceRegistration, unsigned_may_claim: bool) -
 pub(crate) fn kaposts_key_matches_wallet(kaposts_pubkey: &str, wallet_pubkey: &str) -> bool {
     let wallet = wallet_pubkey.trim().to_ascii_lowercase();
     !wallet.is_empty() && kaposts_xonly(kaposts_pubkey) == wallet
+}
+
+/// A `vault_spent` push (VAULT_SPENT_PUSH.md): the APNs payload, with a plain alert that shows
+/// even when K's extension can't run (it rewrites the text in the user's language), and the
+/// FCM / Web Push data.
+fn vault_spent_push(tx_hex: &str, address: &str) -> (serde_json::Value, BTreeMap<String, String>) {
+    let title = "Vault Withdrawal Started";
+    let body = "Kaspa is leaving your vault. Not you? Cancel it with your Recovery Phrase in Wallet > Covenants.";
+    let thread_id = "money-rules";
+    let payload = serde_json::json!({
+        "aps": {
+            "alert": { "title": title, "body": body },
+            "sound": "default",
+            "thread-id": thread_id,
+            "mutable-content": 1,
+        },
+        "type": "vault_spent",
+        "tx_id": tx_hex,
+        "address": address,
+    });
+    let mut data = BTreeMap::new();
+    data.insert("type".to_string(), "vault_spent".to_string());
+    data.insert("tx_id".to_string(), tx_hex.to_string());
+    data.insert("address".to_string(), address.to_string());
+    data.insert("title".to_string(), title.to_string());
+    data.insert("body".to_string(), body.to_string());
+    data.insert("thread_id".to_string(), thread_id.to_string());
+    (payload, data)
 }
 
 /// The outputs a `gift_opened` push carries, as JSON, and whether some were left out. A push
@@ -6268,6 +6415,7 @@ mod tests {
             watch_only_addresses: vec![],
             gift_addresses: vec![],
             gift_request_pots: vec![],
+            vault_addresses: vec![],
             app_attest_key_id: None,
             app_attest_public_key_spki_b64: None,
             app_attest_sign_count: None,
@@ -6702,6 +6850,7 @@ mod kaposts_watch_tests {
             app: None,
             gift_addresses: None,
             gift_request_pots: None,
+            vault_addresses: None,
         };
         register(&mut registry, blocked, vec![troll.clone(), friend.clone()]).expect("registered");
         let reg = registry.get_registration(&token).unwrap().unwrap();
@@ -6719,7 +6868,7 @@ mod kaposts_watch_tests {
         assert_eq!(reg.kaposts_blocked_pubkeys, vec!["b".repeat(64)]);
         assert_eq!(reg.notify_sound, Some(false));
         // Unblocking everyone sends an empty list, and sound back on.
-        let cleared = DevicePrefs { kaposts_blocked_pubkeys: Some(vec![]), notify_sound: Some(true), app: None, gift_addresses: None, gift_request_pots: None };
+        let cleared = DevicePrefs { kaposts_blocked_pubkeys: Some(vec![]), notify_sound: Some(true), app: None, gift_addresses: None, gift_request_pots: None, vault_addresses: None };
         register(&mut registry, cleared, vec![]).expect("re-registered");
         assert_eq!(registry.tokens_for_kaposts(&me, &troll).unwrap(), vec![token.clone()]);
         assert!(registry.silent_tokens(&[token.clone()]).unwrap().is_empty());
@@ -7691,6 +7840,111 @@ mod claims_and_index_tests {
         // Unregistering forgets them.
         registry.unregister_inner(token.clone(), None, false).unwrap();
         assert!(registry.gift_request_index.by_address.is_empty());
+    }
+
+    #[test]
+    fn vault_addresses_are_replaced_kept_when_spent_or_empty_and_forgotten_on_unregister() {
+        let dir = tempfile::tempdir().expect("temporary database directory");
+        let ks = fjall::Config::new(dir.path())
+            .open_transactional()
+            .expect("transactional keyspace");
+        let mut registry = open(&ks);
+        let chat = Address::new(Prefix::Mainnet, Version::PubKey, &[1; 32]).to_string();
+        let p2sh = |b: u8| Address::new(Prefix::Mainnet, Version::ScriptHash, &[b; 32]).to_string();
+        let register = |registry: &mut PushRegistry, token: &str, prefs: DevicePrefs| {
+            registry
+                .register(
+                    token.to_string(),
+                    "ios".to_string(),
+                    vec![chat.clone()],
+                    vec![],
+                    vec![],
+                    None,
+                    vec![],
+                    vec![],
+                    Default::default(),
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    prefs,
+                    None,
+                    None,
+                )
+                .expect("registered")
+        };
+        let vaults = |list: Vec<String>| DevicePrefs { vault_addresses: Some(list), ..Default::default() };
+        let (owner, other) = ("ef".repeat(32), "fa".repeat(32));
+        let stored = |registry: &PushRegistry, token: &str| {
+            registry
+                .get_registration(token)
+                .unwrap()
+                .expect("stored")
+                .vault_addresses
+        };
+
+        // P2SH only, deduped; a vault address and a gift link of one device are kept apart.
+        register(
+            &mut registry,
+            &owner,
+            DevicePrefs {
+                vault_addresses: Some(vec![p2sh(1), chat.clone(), p2sh(1), p2sh(2)]),
+                gift_addresses: Some(vec![p2sh(9)]),
+                ..Default::default()
+            },
+        );
+        register(&mut registry, &other, vaults(vec![p2sh(2)]));
+        // Stored sorted.
+        let mut both = vec![p2sh(1), p2sh(2)];
+        both.sort();
+        assert_eq!(stored(&registry, &owner), both);
+        let one = address_to_payload(&p2sh(1)).unwrap();
+        let two = address_to_payload(&p2sh(2)).unwrap();
+        let gift = address_to_payload(&p2sh(9)).unwrap();
+        assert_eq!(registry.vault_tokens(&one), vec![owner.clone()]);
+        assert_eq!(registry.vault_tokens(&two), vec![owner.clone(), other.clone()]);
+        assert!(registry.vault_tokens(&gift).is_empty());
+        assert!(!registry.gift_index.by_address.contains_key(&one));
+
+        // A spend rings the devices without dropping the address: every later spend rings too.
+        assert_eq!(registry.vault_tokens(&one), vec![owner.clone()]);
+        assert_eq!(stored(&registry, &owner), both);
+
+        // Missing or empty: nothing changes.
+        register(&mut registry, &owner, DevicePrefs::default());
+        register(&mut registry, &owner, vaults(vec![]));
+        assert_eq!(stored(&registry, &owner), both);
+
+        // Replaced on every register, the first 24 kept, none refused.
+        register(&mut registry, &owner, vaults((10..40u8).map(p2sh).collect()));
+        assert_eq!(stored(&registry, &owner).len(), super::MAX_VAULT_ADDRESSES);
+        assert!(registry.vault_tokens(&one).is_empty());
+        assert_eq!(registry.vault_tokens(&two), vec![other.clone()]);
+
+        // Unregistering forgets them.
+        registry.unregister_inner(owner.clone(), None, false).unwrap();
+        registry.unregister_inner(other.clone(), None, false).unwrap();
+        assert!(registry.vault_index.by_address.is_empty());
+    }
+
+    #[test]
+    fn a_vault_spent_push_carries_the_tx_and_address_with_a_plain_alert() {
+        let (payload, data) = super::vault_spent_push("ab".repeat(32).as_str(), "kaspa:pq");
+        assert_eq!(payload["type"], "vault_spent");
+        assert_eq!(payload["tx_id"], "ab".repeat(32));
+        assert_eq!(payload["address"], "kaspa:pq");
+        assert_eq!(payload["aps"]["thread-id"], "money-rules");
+        assert_eq!(payload["aps"]["mutable-content"], 1);
+        assert_eq!(payload["aps"]["alert"]["title"], "Vault Withdrawal Started");
+        for key in ["type", "tx_id", "address", "title", "body", "thread_id"] {
+            assert!(data.contains_key(key), "{key}");
+        }
+        assert_eq!(data["type"], "vault_spent");
     }
 
     #[test]
