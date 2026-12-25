@@ -3,7 +3,7 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
-> **From the K iOS app (2026-12-25), open:** `ARCADE_BLOCKS.md` (check and rank `blocks` stamps, Arcade's third game) and
+> **From the K iOS app (2026-12-25), done (f152536):** `ARCADE_BLOCKS.md` (check and rank `blocks` stamps, Arcade's third game) and
 > `PUSH_TEXTS_5_6_1.md` (Posts pushes are titled "Posts", and `gift_opened`'s own text is neutral).
 
 > **From the K iOS app (2026-12-14), done (f33a7f7):** `VAULT_SPENT_PUSH.md` (a `vault_spent` push when one of a device's

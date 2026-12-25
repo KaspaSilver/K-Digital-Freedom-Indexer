@@ -1,6 +1,6 @@
 # Blocks, Arcade's third game
 
-**For:** the indexer session. **From:** K iOS 5.6.1, 2026-12-25. **Status:** open.
+**For:** the indexer session. **From:** K iOS 5.6.1, 2026-12-25. **Status:** done (f152536).
 
 K's Arcade has a third game beside Snake and 2048 (`KPLAY_ARCADE_LEADERBOARD.md`): Blocks. Its stamps are the same
 broadcast in the hidden room `#kplay-arcade`, with `"game":"blocks"`. Until this is served, K shows only the player's own
@@ -53,3 +53,9 @@ Falling pieces of four squares; a full row goes. Called Blocks, never by the wel
 - Test vector: seed `0000000000000157`, `m` = `"114I2AEHUX7BWWEYbXJ3HG3HBHbbAD1BHVFZ(CRDDDDDC)F24"` gives score 70, 4 rows,
   40 pieces, over.
 
+## Done (f152536)
+
+`replay_blocks` in `kachat-webserver/src/arcade.rs` checks every `blocks` stamp, and
+`GET /arcade/leaderboard?game=blocks&period=month|all&limit=100` serves the boards. The test vector replays to 70 points,
+4 rows, 40 pieces. The room is replayed from its history at each start, so stamps sent before this build count too
+(there were none on chain on 2026-12-25).
