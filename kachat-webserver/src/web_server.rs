@@ -2533,7 +2533,7 @@ struct ArcadeLeaderboardQuery {
     limit: Option<u32>,
 }
 
-/// GET /arcade/leaderboard?game=snake|2048&period=month|all&limit=100 — each address's best
+/// GET /arcade/leaderboard?game=snake|2048|blocks&period=month|all&limit=100 — each address's best
 /// checked score, highest first.
 async fn handle_arcade_leaderboard(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -2547,7 +2547,7 @@ async fn handle_arcade_leaderboard(
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
-                error: "game must be snake or 2048".to_string(),
+                error: "game must be snake, 2048 or blocks".to_string(),
                 code: "INVALID_GAME".to_string(),
             }),
         ));

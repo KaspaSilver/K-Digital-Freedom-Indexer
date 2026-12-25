@@ -1,5 +1,5 @@
-//! KaPlay Arcade leaderboards (docs/KPLAY_ARCADE_LEADERBOARD.md): each finished Snake or 2048
-//! game is stamped in the hidden `#kplay-arcade` room; a stamp counts only when replaying its
+//! KaPlay Arcade leaderboards (docs/KPLAY_ARCADE_LEADERBOARD.md, ARCADE_BLOCKS.md): each finished
+//! Snake, 2048 or Blocks game is stamped in the hidden `#kplay-arcade` room; a stamp counts only when replaying its
 //! seed and moves reaches its score. The boards rank each address's best checked score.
 
 use serde::Deserialize;
@@ -248,6 +248,225 @@ pub fn replay_2048(seed: u64, m: &str) -> Option<End2048> {
     Some(End2048 { score, tiles })
 }
 
+// ------------------------------------------------------------------ Blocks (§4b) ----
+
+const BLOCKS_W: i32 = 10;
+const BLOCKS_H: i32 = 18;
+/// A Blocks game whose moves reach this many characters is over (§4b).
+const BLOCKS_MAX_MOVES: usize = 12_000;
+/// The one-character drops: `turn * 10 + leftmost column`.
+const BLOCKS_DROPS: &[u8; 40] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd";
+/// Tried in order when a quarter turn doesn't fit where it is.
+const BLOCKS_KICKS: [(i32, i32); 5] = [(-1, 0), (1, 0), (0, -1), (-2, 0), (2, 0)];
+
+/// The seven shapes at turn 0: box size, squares (x,y) in the box, starting x.
+const BLOCKS_SHAPES: [(i32, [(i32, i32); 4], i32); 7] = [
+    (4, [(0, 1), (1, 1), (2, 1), (3, 1)], 3),
+    (2, [(0, 0), (1, 0), (0, 1), (1, 1)], 4),
+    (3, [(1, 0), (0, 1), (1, 1), (2, 1)], 3),
+    (3, [(1, 0), (2, 0), (0, 1), (1, 1)], 3),
+    (3, [(0, 0), (1, 0), (1, 1), (2, 1)], 3),
+    (3, [(0, 0), (0, 1), (1, 1), (2, 1)], 3),
+    (3, [(2, 0), (0, 1), (1, 1), (2, 1)], 3),
+];
+
+/// A shape's squares after `turn` quarter turns clockwise: (x,y) becomes (n-1-y, x) each time.
+fn blocks_squares(shape: usize, turn: u8) -> [(i32, i32); 4] {
+    let (n, mut squares, _) = BLOCKS_SHAPES[shape];
+    for _ in 0..turn % 4 {
+        for sq in squares.iter_mut() {
+            *sq = (n - 1 - sq.1, sq.0);
+        }
+    }
+    squares
+}
+
+/// The piece falling: its shape, turn and box's top left corner.
+#[derive(Clone, Copy)]
+struct Piece {
+    shape: usize,
+    turn: u8,
+    x: i32,
+    y: i32,
+}
+
+impl Piece {
+    fn start(shape: usize) -> Piece {
+        Piece { shape, turn: 0, x: BLOCKS_SHAPES[shape].2, y: 0 }
+    }
+
+    fn cells(self) -> impl Iterator<Item = (i32, i32)> {
+        blocks_squares(self.shape, self.turn).into_iter().map(move |(sx, sy)| (self.x + sx, self.y + sy))
+    }
+
+    fn moved(self, dx: i32, dy: i32) -> Piece {
+        Piece { x: self.x + dx, y: self.y + dy, ..self }
+    }
+}
+
+struct BlocksBoard {
+    cells: [bool; (BLOCKS_W * BLOCKS_H) as usize],
+}
+
+impl BlocksBoard {
+    /// Every square on the board and on an empty cell.
+    fn fits(&self, piece: Piece) -> bool {
+        piece.cells().all(|(x, y)| {
+            (0..BLOCKS_W).contains(&x) && (0..BLOCKS_H).contains(&y) && !self.cells[(y * BLOCKS_W + x) as usize]
+        })
+    }
+
+    /// Fills the piece's squares, then takes every full row at once. Returns the rows taken.
+    fn fix(&mut self, piece: Piece) -> u64 {
+        for (x, y) in piece.cells() {
+            self.cells[(y * BLOCKS_W + x) as usize] = true;
+        }
+        let mut kept: Vec<[bool; BLOCKS_W as usize]> = Vec::with_capacity(BLOCKS_H as usize);
+        for y in 0..BLOCKS_H {
+            let row: [bool; BLOCKS_W as usize] =
+                std::array::from_fn(|x| self.cells[(y * BLOCKS_W + x as i32) as usize]);
+            if !row.iter().all(|c| *c) {
+                kept.push(row);
+            }
+        }
+        let taken = BLOCKS_H as usize - kept.len();
+        self.cells = [false; (BLOCKS_W * BLOCKS_H) as usize];
+        // What was above comes down: the kept rows, in order, at the bottom.
+        for (i, row) in kept.iter().enumerate() {
+            let y = taken + i;
+            for (x, filled) in row.iter().enumerate() {
+                self.cells[y * BLOCKS_W as usize + x] = *filled;
+            }
+        }
+        taken as u64
+    }
+}
+
+/// The order pieces come in: bags of the seven, each shuffled, dealt from the front.
+struct BlocksBag {
+    rng: SplitMix64,
+    bag: Vec<usize>,
+}
+
+impl BlocksBag {
+    fn deal(&mut self) -> usize {
+        if self.bag.is_empty() {
+            let mut bag: Vec<usize> = (0..7).collect();
+            for i in (1..=6).rev() {
+                let j = self.rng.below(i as u64 + 1) as usize;
+                bag.swap(i, j);
+            }
+            bag.reverse(); // dealt from the front: popped from the back
+            self.bag = bag;
+        }
+        self.bag.pop().expect("a full bag")
+    }
+}
+
+/// How a Blocks game went.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BlocksEnd {
+    pub score: u64,
+    pub rows: u64,
+    pub pieces: u64,
+}
+
+/// One piece's moves: a straight drop, or moves from its start.
+enum BlocksMove {
+    Drop { turn: u8, column: i32 },
+    Moves(Vec<u8>),
+}
+
+/// The pieces of `m`, in order. None if malformed.
+fn blocks_moves(m: &str) -> Option<Vec<BlocksMove>> {
+    let bytes = m.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let close = bytes[i + 1..].iter().position(|b| *b == b')')? + i + 1;
+            let moves = bytes[i + 1..close].to_vec();
+            if !moves.iter().all(|b| matches!(b, b'L' | b'R' | b'D' | b'C')) {
+                return None;
+            }
+            out.push(BlocksMove::Moves(moves));
+            i = close + 1;
+        } else {
+            let index = BLOCKS_DROPS.iter().position(|b| *b == bytes[i])?;
+            out.push(BlocksMove::Drop { turn: (index / 10) as u8, column: (index % 10) as i32 });
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Replay a Blocks game. None if a move is malformed or impossible, a piece comes after the game
+/// is over, or the game isn't over at the end.
+pub fn replay_blocks(seed: u64, m: &str) -> Option<BlocksEnd> {
+    let moves = blocks_moves(m)?;
+    let mut bag = BlocksBag { rng: SplitMix64(seed), bag: Vec::new() };
+    let mut board = BlocksBoard { cells: [false; (BLOCKS_W * BLOCKS_H) as usize] };
+    let mut current = bag.deal();
+    let mut next = bag.deal();
+    let (mut score, mut rows, mut pieces) = (0u64, 0u64, 0u64);
+    let mut over = false;
+    // The game ends once its moves reach BLOCKS_MAX_MOVES characters; count as they are read.
+    let mut read = 0usize;
+    for mv in moves {
+        if over {
+            return None;
+        }
+        let piece = match mv {
+            BlocksMove::Drop { turn, column } => {
+                read += 1;
+                let left = blocks_squares(current, turn).iter().map(|sq| sq.0).min()?;
+                let mut piece = Piece { shape: current, turn, x: column - left, y: 0 };
+                if !board.fits(piece) {
+                    return None;
+                }
+                while board.fits(piece.moved(0, 1)) {
+                    piece = piece.moved(0, 1);
+                }
+                piece
+            }
+            BlocksMove::Moves(steps) => {
+                read += steps.len() + 2;
+                let mut piece = Piece::start(current);
+                for step in steps {
+                    piece = match step {
+                        b'L' => Some(piece.moved(-1, 0)).filter(|p| board.fits(*p))?,
+                        b'R' => Some(piece.moved(1, 0)).filter(|p| board.fits(*p))?,
+                        b'D' => Some(piece.moved(0, 1)).filter(|p| board.fits(*p))?,
+                        _ => {
+                            let turned = Piece { turn: (piece.turn + 1) % 4, ..piece };
+                            std::iter::once((0, 0))
+                                .chain(BLOCKS_KICKS)
+                                .map(|(dx, dy)| turned.moved(dx, dy))
+                                .find(|p| board.fits(*p))?
+                        }
+                    };
+                }
+                // It must be resting: nothing under it to fall into.
+                if board.fits(piece.moved(0, 1)) {
+                    return None;
+                }
+                piece
+            }
+        };
+        let level = 1 + rows / 10;
+        let taken = board.fix(piece);
+        score += [0, 10, 30, 60, 100][taken as usize] * level;
+        rows += taken;
+        pieces += 1;
+        current = next;
+        next = bag.deal();
+        if !board.fits(Piece::start(current)) || read >= BLOCKS_MAX_MOVES {
+            over = true;
+        }
+    }
+    over.then_some(BlocksEnd { score, rows, pieces })
+}
+
 // ------------------------------------------------------------------ stamps (§1) ----
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +507,7 @@ fn check_stamp(content: &str) -> Option<(&'static str, String, u64)> {
     let (game, score) = match stamp.game.as_str() {
         "snake" => ("snake", replay_snake(seed, &stamp.m)?.score),
         "2048" => ("2048", replay_2048(seed, &stamp.m)?.score),
+        "blocks" => ("blocks", replay_blocks(seed, &stamp.m)?.score),
         _ => return None,
     };
     (score == stamp.score).then_some((game, stamp.g, score))
@@ -311,18 +531,19 @@ pub struct ArcadeBoard {
     pub players: Vec<ArcadeRow>,
 }
 
-/// Both games' boards for both periods, from one replay of the room.
+/// Every game's boards for both periods, from one replay of the room.
 #[derive(Debug, Clone, Default)]
 pub struct ArcadeSnapshot {
     boards: HashMap<(&'static str, &'static str), ArcadeBoard>,
 }
 
 impl ArcadeSnapshot {
-    /// The board for `game` (`snake` or `2048`) and `period` (`month`, else all time).
+    /// The board for `game` (`snake`, `2048` or `blocks`) and `period` (`month`, else all time).
     pub fn board(&self, game: &str, period: Option<&str>) -> Option<(ArcadeBoard, &'static str, &'static str)> {
         let game = match game.trim() {
             "snake" => "snake",
             "2048" => "2048",
+            "blocks" => "blocks",
             _ => return None,
         };
         let period = match period.map(|p| p.trim().to_lowercase()).as_deref() {
@@ -359,7 +580,7 @@ pub fn compute(rows: Vec<ArenaRow>, now_ms: i64) -> ArcadeSnapshot {
     snapshot(checked.iter().map(|(tx, s)| (tx.as_str(), s)), now_ms)
 }
 
-/// The cheap half: both games' boards for both periods from the checked stamps, as
+/// The cheap half: every game's boards for both periods from the checked stamps, as
 /// (tx id, stamp), in any order.
 pub fn snapshot<'a>(checked: impl Iterator<Item = (&'a str, &'a CheckedStamp)>, now_ms: i64) -> ArcadeSnapshot {
     let mut checked: Vec<(&str, &CheckedStamp)> = checked.collect();
@@ -374,7 +595,7 @@ pub fn snapshot<'a>(checked: impl Iterator<Item = (&'a str, &'a CheckedStamp)>, 
     }
     let mut boards = HashMap::new();
     for (period, since) in [("all", period_since_ms(false, now_ms)), ("month", period_since_ms(true, now_ms))] {
-        for game in ["snake", "2048"] {
+        for game in ["snake", "2048", "blocks"] {
             boards.insert((game, period), board(&games, game, since));
         }
     }
@@ -558,5 +779,59 @@ mod tests {
         };
         assert_eq!(players(&incremental), players(&full));
         assert_eq!(players(&full).1, vec![("kaspa:alice".to_string(), "t1".to_string()), ("kaspa:bob".to_string(), "t3".to_string())]);
+    }
+
+    const BLOCKS_VECTOR: &str = "114I2AEHUX7BWWEYbXJ3HG3HBHbbAD1BHVFZ(CRDDDDDC)F24";
+
+    #[test]
+    fn blocks_matches_the_test_vector() {
+        let end = replay_blocks(0x157, BLOCKS_VECTOR).expect("valid");
+        assert_eq!(end, BlocksEnd { score: 70, rows: 4, pieces: 40 });
+    }
+
+    #[test]
+    fn blocks_turns_a_square_clockwise_and_back() {
+        // The long piece turned once stands in column 2 of its box of 4.
+        assert_eq!(blocks_squares(0, 1), [(2, 0), (2, 1), (2, 2), (2, 3)]);
+        for shape in 0..7 {
+            assert_eq!(blocks_squares(shape, 4), blocks_squares(shape, 0));
+        }
+    }
+
+    #[test]
+    fn blocks_refuses_bad_or_unfinished_games() {
+        // Not over at the end.
+        assert!(replay_blocks(0x157, &BLOCKS_VECTOR[..10]).is_none());
+        // A piece after the game is over.
+        assert!(replay_blocks(0x157, &format!("{BLOCKS_VECTOR}0")).is_none());
+        // Not a move, an unclosed bracket, a bracket move that leaves it in the air.
+        assert!(replay_blocks(0x157, "e").is_none());
+        assert!(replay_blocks(0x157, "(LL").is_none());
+        assert!(replay_blocks(0x157, "(L)").is_none());
+        // Off the board: column 9 for a piece wider than one.
+        assert!(replay_blocks(0x157, "9").is_none());
+        assert!(replay_blocks(0x157, "").is_none());
+    }
+
+    #[test]
+    fn blocks_stamps_reach_the_board() {
+        let g = |n: u8| format!("{:08x}-0000-4000-8000-{:012x}", n, n);
+        let row = |tx: &str, sender: &str, at: i64, content: String| ArenaRow {
+            tx_id: tx.into(),
+            sender: sender.into(),
+            block_time: at,
+            content,
+        };
+        let at = 1_900_000_000_000;
+        let good = stamp("blocks", &g(1), "0000000000000157", 70, BLOCKS_VECTOR);
+        let rows = vec![
+            row("b1", "kaspa:alice", at, good),
+            row("b2", "kaspa:bob", at, stamp("blocks", &g(2), "0000000000000157", 71, BLOCKS_VECTOR)),
+        ];
+        let snap = compute(rows, at + 1000);
+        let (board, game, _) = snap.board("blocks", Some("all")).unwrap();
+        assert_eq!(game, "blocks");
+        assert_eq!(board.players.len(), 1);
+        assert_eq!((board.players[0].address.as_str(), board.players[0].score), ("kaspa:alice", 70));
     }
 }

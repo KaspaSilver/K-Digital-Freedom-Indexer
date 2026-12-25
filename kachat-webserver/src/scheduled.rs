@@ -689,7 +689,7 @@ async fn schedule_post(
             .await
             .map_err(storage_error)?;
         if !seen {
-            return Err(bad_request("a key with no KaPosts yet may schedule at most 48 hours ahead"));
+            return Err(bad_request("a key with no posts yet may schedule at most 48 hours ahead"));
         }
     }
 

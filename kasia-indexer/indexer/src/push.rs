@@ -3501,7 +3501,7 @@ impl PushDispatcher {
                 let payload = ExtensionPayload {
                     aps: ExtensionAps {
                         alert: ExtensionAlert {
-                            title: "KaPosts".to_string(),
+                            title: POSTS_PUSH_TITLE.to_string(),
                             subtitle: Some(subtitle.clone()),
                             body: body.clone(),
                         },
@@ -3518,7 +3518,7 @@ impl PushDispatcher {
                 };
                 let mut data = BTreeMap::new();
                 data.insert("type".to_string(), "kaposts".to_string());
-                data.insert("title".to_string(), "KaPosts".to_string());
+                data.insert("title".to_string(), POSTS_PUSH_TITLE.to_string());
                 data.insert("subtitle".to_string(), subtitle);
                 data.insert("body".to_string(), body);
                 data.insert("thread_id".to_string(), "kaposts".to_string());
@@ -3565,7 +3565,7 @@ impl PushDispatcher {
                 let payload = ExtensionPayload {
                     aps: ExtensionAps {
                         alert: ExtensionAlert {
-                            title: "KaPosts".to_string(),
+                            title: POSTS_PUSH_TITLE.to_string(),
                             subtitle: Some(subtitle.clone()),
                             body: body.clone(),
                         },
@@ -3582,7 +3582,7 @@ impl PushDispatcher {
                 };
                 let mut data = BTreeMap::new();
                 data.insert("type".to_string(), "kaposts".to_string());
-                data.insert("title".to_string(), "KaPosts".to_string());
+                data.insert("title".to_string(), POSTS_PUSH_TITLE.to_string());
                 data.insert("subtitle".to_string(), subtitle);
                 data.insert("body".to_string(), body);
                 data.insert("thread_id".to_string(), "kaposts".to_string());
@@ -3858,8 +3858,10 @@ impl PushDispatcher {
                 continue;
             }
             tokens.sort_unstable();
-            let title = "Kaspa gift";
-            let body = "Your gift was opened.";
+            // Also sent when the giver takes a gift or invite back, so it says nothing of who
+            // took it (PUSH_TEXTS_5_6_1.md); K words it itself whenever its extension runs.
+            let title = GIFT_OPENED_TITLE;
+            let body = GIFT_OPENED_BODY;
             let thread_id = "gifts";
             let payload = serde_json::json!({
                 "aps": {
@@ -6028,6 +6030,14 @@ const WALLET_PUSH_TYPES: &[&str] = &["address_activity", "name_event"];
 /// KaPosts (docs/KAPOSTS_PUSH_KINDS.md): its devices get only KaPosts and Public Chats pushes. It
 /// has no notification service extension either, and its primary address would otherwise match
 /// handshake and inbox pushes. iPhone topic, then Android.
+/// What a Posts push is titled (PUSH_TEXTS_5_6_1.md): "Posts", never the old KaPost names. The
+/// thread id and the field names keep `kaposts`.
+const POSTS_PUSH_TITLE: &str = "Posts";
+/// `gift_opened`'s own text (PUSH_TEXTS_5_6_1.md): neutral, since a giver taking a gift or invite
+/// back sends it too.
+const GIFT_OPENED_TITLE: &str = "K";
+const GIFT_OPENED_BODY: &str = "There's news about one of your links.";
+
 const KAPOSTS_APNS_TOPICS: &[&str] = &["com.kachat.kaposts", "kapost.kachat.app"];
 const KAPOSTS_PUSH_TYPES: &[&str] = &["kaposts", "broadcast"];
 
@@ -7945,6 +7955,14 @@ mod claims_and_index_tests {
             assert!(data.contains_key(key), "{key}");
         }
         assert_eq!(data["type"], "vault_spent");
+    }
+
+    #[test]
+    fn posts_and_gift_opened_pushes_use_the_5_6_1_texts() {
+        // PUSH_TEXTS_5_6_1.md: no KaPost wording people see, and a neutral gift_opened.
+        assert_eq!(super::POSTS_PUSH_TITLE, "Posts");
+        assert_eq!(super::GIFT_OPENED_TITLE, "K");
+        assert_eq!(super::GIFT_OPENED_BODY, "There's news about one of your links.");
     }
 
     #[test]
