@@ -51,3 +51,15 @@ The owner asked on 2026-12-15, after K's Posts feed filled with game results ("L
 On the live data (2026-12-15): 9 posts, all from one address, and no room messages.
 
 The messages are still on the Kaspa chain: other indexers and apps can show them.
+
+### v2 results, without the tag (2026-12-25)
+
+KasanovaGames v2 posts its results without the `#`, signed "KasanovaGames v2 · <game id>" ("Link Dots · level-9 ·
+complete · Moves 5 · Points 5750 · Score 760 · KasanovaGames v2 · a07a7265-e25a-404f-93d7-3d406830e142"). The owner, on
+2026-12-25: "These posts need to be filtered out cause they just clog up the feed".
+
+- **The rule:** the same as for the tag. `KASANOVA_GAMES_TAG_PATTERN` now also matches the signature: `KasanovaGames`, a
+  version (`v2`), then a full game id. The name in an ordinary sentence ("KasanovaGames v2 is out") is not matched.
+- **Already stored:** 7 posts, all from one address (Link Dots, Minesweeper, 2048), deleted and tombstoned by the hourly
+  prune. Its first run after a restart scans every post.
+- **Status:** done (6f88cd9).
