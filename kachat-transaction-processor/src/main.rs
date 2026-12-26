@@ -266,7 +266,7 @@ async fn clean_rooms(pool: &database::DbPool, after: i64) -> Result<(u64, u64), 
     Ok(removed)
 }
 
-/// Posts with `id > after` whose text links to kasanova or carries `#KasanovaGames`, deleted and
+/// Posts with `id > after` whose text links to kasanova or is a KasanovaGames result (the tag or the v2 signature), deleted and
 /// tombstoned so a reindex never stores them again. What hangs off them goes with them: polls, poll votes, votes and the
 /// votes' "liked your post" rows, mentions, translations and edits. Returns the posts removed.
 async fn clean_kasanova_posts(pool: &database::DbPool, after: i64, now_ms: i64) -> Result<i64, sqlx::Error> {
@@ -508,7 +508,7 @@ async fn main() -> Result<()> {
             match clean_kasanova_posts(&prune_pool, posts_after, now_ms).await {
                 Ok(n) => {
                     if n > 0 {
-                        info!("Kasanova links and #KasanovaGames: removed {} stored post(s)", n);
+                        info!("Kasanova links and KasanovaGames results: removed {} stored post(s)", n);
                     }
                     if let Some(top) = post_top {
                         posts_after = (top - CLEANUP_ID_MARGIN).max(posts_after);

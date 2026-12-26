@@ -469,14 +469,17 @@ pub fn has_kasanova_link(text: &str) -> bool {
     .is_match(text)
 }
 
-/// The `#KasanovaGames` tag Kasanova's games put on the results they post ("Chess ·
-/// computer-medium · loss … #KasanovaGames v1 · <id>"). Read case-insensitively; a longer tag
-/// (`#KasanovaGamesFan`) is another tag. Postgres reads the same pattern (`~*`) in the
+/// What Kasanova's games put on the results they post. v1 tags them `#KasanovaGames` ("Chess ·
+/// computer-medium · loss … #KasanovaGames v1 · <id>"); v2 drops the hash and signs them
+/// "KasanovaGames v2 · <game id>" ("Link Dots · level-9 · complete … KasanovaGames v2 ·
+/// a07a7265-e25a-404f-93d7-3d406830e142"). The tag anywhere, or that signature with its full
+/// game id; a longer tag (`#KasanovaGamesFan`) is another tag, and the name alone in a sentence
+/// is not a result. Read case-insensitively; Postgres reads the same pattern (`~*`) in the
 /// processor's cleanup.
-pub const KASANOVA_GAMES_TAG_PATTERN: &str = "#kasanovagames([^a-z0-9_]|$)";
+pub const KASANOVA_GAMES_TAG_PATTERN: &str = "#kasanovagames([^a-z0-9_]|$)|kasanovagames v[0-9]+[^a-z0-9]+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 
-/// Whether a post's text carries the `#KasanovaGames` tag. Such posts are not stored
-/// (docs/KASANOVA_LINKS.md).
+/// Whether a post is a Kasanova games result: the `#KasanovaGames` tag, or the v2 signature.
+/// Such posts are not stored (docs/KASANOVA_LINKS.md).
 pub fn has_kasanova_games_tag(text: &str) -> bool {
     static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     TAG.get_or_init(|| {
@@ -1470,7 +1473,7 @@ impl KProtocolProcessor {
                     return Ok(());
                 }
                 if texts.iter().any(|t| has_kasanova_games_tag(t)) {
-                    info!("Post tx {} not stored: #KasanovaGames", transaction_id);
+                    info!("Post tx {} not stored: KasanovaGames result", transaction_id);
                     return Ok(());
                 }
             }
@@ -4909,11 +4912,17 @@ mod broadcast_channel_tests {
             "Chess · computer-medium · loss #kasanovagames",
             "#KASANOVAGAMES",
             "gg (#KasanovaGames)",
+            // v2: no hash, signed with the game id.
+            "\u{2060}Link Dots · level-9 · complete\n\nMoves 5 · Points 5750 · Score 760\nKasanovaGames v2 · a07a7265-e25a-404f-93d7-3d406830e142",
+            "\u{2060}Minesweeper · run · complete\n\nPoints 1241\nKasanovaGames v2 · b4e1d8c9-eb95-43a0-86a1-04aaef52b757",
+            "2048 · classic · game-over\nkasanovagames V12 · 30760236-C2CE-4755-9367-1230BF5A8B94",
         ] {
             assert!(has_kasanova_games_tag(text), "{text}");
         }
         for text in [
             "KasanovaGames v1 without the hash",
+            "KasanovaGames v2 is out, try it",
+            "KasanovaGames v2 · not-a-game-id",
             "#KasanovaGamesFan",
             "#KasanovaGames_v2",
             "#kasanova games",
