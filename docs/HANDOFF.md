@@ -3,6 +3,9 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
+> **From the K iOS app (2026-12-27), open:** `SILENT_SENDERS.md` (leave out 1:1 pushes and group invites from people the phone
+> blocked or keeps silent: iOS can't drop a push, so K has to show a "Quiet update" for each. K sends the lists once this is built).
+
 > **From the K iOS app (2026-12-25), done (f152536):** `ARCADE_BLOCKS.md` (check and rank `blocks` stamps, Arcade's third game) and
 > `PUSH_TEXTS_5_6_1.md` (Posts pushes are titled "Posts", and `gift_opened`'s own text is neutral).
 
