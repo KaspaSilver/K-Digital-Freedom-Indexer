@@ -193,6 +193,13 @@ pub struct PushRegistrationRequest {
     // empty keeps it. Never logged. Kept out of the auth preimage.
     #[serde(default)]
     pub vault_addresses: Option<Vec<String>>,
+    // People this account blocked, and people K shows without ringing (SILENT_SENDERS.md):
+    // addresses. Each replaces the stored list; absent keeps it, empty clears it. Never logged
+    // (counts only). Kept out of the auth preimage.
+    #[serde(default)]
+    pub blocked_senders: Option<Vec<String>>,
+    #[serde(default)]
+    pub silent_senders: Option<Vec<String>>,
     // Per-device APNs environment ("development"/"production"). Absent = unknown (server learns it
     // via BadDeviceToken fallback). Kept out of the auth preimage.
     #[serde(default)]
@@ -354,6 +361,13 @@ pub struct PushUpdateRequest {
     // empty keeps it. Never logged. Kept out of the auth preimage.
     #[serde(default)]
     pub vault_addresses: Option<Vec<String>>,
+    // People this account blocked, and people K shows without ringing (SILENT_SENDERS.md):
+    // addresses. Each replaces the stored list; absent keeps it, empty clears it. Never logged
+    // (counts only). Kept out of the auth preimage.
+    #[serde(default)]
+    pub blocked_senders: Option<Vec<String>>,
+    #[serde(default)]
+    pub silent_senders: Option<Vec<String>>,
     #[serde(default)]
     #[serde(rename = "apns_environment")]
     pub apns_environment: Option<String>,
@@ -1191,7 +1205,7 @@ async fn register_device(
     let dt = &payload.device_token;
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     tracing::info!(
-        "[Push] register platform={} token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} apns_topic={:?} primary={} auth={}",
+        "[Push] register platform={} token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} blocked={} silent={} apns_topic={:?} primary={} auth={}",
         payload.platform,
         token_suffix,
         payload.watched_addresses.len(),
@@ -1203,6 +1217,8 @@ async fn register_device(
         payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.gift_request_pots.as_ref().map(Vec::len).unwrap_or(0),
         payload.vault_addresses.as_ref().map(Vec::len).unwrap_or(0),
+        payload.blocked_senders.as_ref().map(Vec::len).unwrap_or(0),
+        payload.silent_senders.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1288,6 +1304,8 @@ async fn register_device(
                 gift_addresses: gift_addresses.clone(),
                 gift_request_pots: payload.gift_request_pots,
                 vault_addresses: vault_addresses.clone(),
+                blocked_senders: payload.blocked_senders,
+                silent_senders: payload.silent_senders,
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,
@@ -1330,7 +1348,7 @@ async fn update_registration(
     let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
     // apns_topic is the requested one; a topic not in APNS_ALLOWED_TOPICS is dropped on store.
     tracing::info!(
-        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} apns_topic={:?} primary={} auth={}",
+        "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} blocked={} silent={} apns_topic={:?} primary={} auth={}",
         token_suffix,
         payload.watched_addresses.len(),
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
@@ -1341,6 +1359,8 @@ async fn update_registration(
         payload.gift_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.gift_request_pots.as_ref().map(Vec::len).unwrap_or(0),
         payload.vault_addresses.as_ref().map(Vec::len).unwrap_or(0),
+        payload.blocked_senders.as_ref().map(Vec::len).unwrap_or(0),
+        payload.silent_senders.as_ref().map(Vec::len).unwrap_or(0),
         payload.apns_topic,
         payload.primary_address.is_some(),
         payload.auth.is_some(),
@@ -1415,6 +1435,8 @@ async fn update_registration(
                 gift_addresses: gift_addresses.clone(),
                 gift_request_pots: payload.gift_request_pots,
                 vault_addresses: vault_addresses.clone(),
+                blocked_senders: payload.blocked_senders,
+                silent_senders: payload.silent_senders,
             },
             verified_auth.wallet_binding,
             verified_auth.device_binding,

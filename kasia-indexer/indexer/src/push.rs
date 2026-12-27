@@ -344,6 +344,10 @@ impl PushRegistry {
             normalize_gift_request_pots(device_prefs.gift_request_pots, existing.as_ref());
         let normalized_vault_addresses =
             normalize_vault_addresses(device_prefs.vault_addresses, existing.as_ref());
+        let normalized_blocked_senders =
+            normalize_quiet_senders(device_prefs.blocked_senders, existing.as_ref(), |reg| &reg.blocked_senders);
+        let normalized_silent_senders =
+            normalize_quiet_senders(device_prefs.silent_senders, existing.as_ref(), |reg| &reg.silent_senders);
         let effective_wallet_binding = resolve_wallet_binding(existing.as_ref(), wallet_binding)?;
         let effective_wallet_pubkey = effective_wallet_binding
             .as_ref()
@@ -428,6 +432,8 @@ impl PushRegistry {
                     && reg.gift_addresses == normalized_gift_addresses
                     && reg.gift_request_pots == normalized_gift_request_pots
                     && reg.vault_addresses == normalized_vault_addresses
+                    && reg.blocked_senders == normalized_blocked_senders
+                    && reg.silent_senders == normalized_silent_senders
             })
             .unwrap_or(false);
         if addresses_unchanged
@@ -471,6 +477,8 @@ impl PushRegistry {
             gift_addresses: normalized_gift_addresses,
             gift_request_pots: normalized_gift_request_pots,
             vault_addresses: normalized_vault_addresses,
+            blocked_senders: normalized_blocked_senders,
+            silent_senders: normalized_silent_senders,
             apns_environment: normalized_apns_environment,
             voip_token: normalized_voip_token,
             web_push: normalized_web_push,
@@ -723,6 +731,10 @@ impl PushRegistry {
             normalize_gift_request_pots(device_prefs.gift_request_pots, existing.as_ref());
         let normalized_vault_addresses =
             normalize_vault_addresses(device_prefs.vault_addresses, existing.as_ref());
+        let normalized_blocked_senders =
+            normalize_quiet_senders(device_prefs.blocked_senders, existing.as_ref(), |reg| &reg.blocked_senders);
+        let normalized_silent_senders =
+            normalize_quiet_senders(device_prefs.silent_senders, existing.as_ref(), |reg| &reg.silent_senders);
         let last_seen_refresh = existing
             .as_ref()
             .map(|reg| should_refresh_last_seen(&token, reg.last_seen, now))
@@ -784,6 +796,8 @@ impl PushRegistry {
                     && reg.gift_addresses == normalized_gift_addresses
                     && reg.gift_request_pots == normalized_gift_request_pots
                     && reg.vault_addresses == normalized_vault_addresses
+                    && reg.blocked_senders == normalized_blocked_senders
+                    && reg.silent_senders == normalized_silent_senders
             })
             .unwrap_or(false);
         if addresses_unchanged
@@ -825,6 +839,8 @@ impl PushRegistry {
             gift_addresses: normalized_gift_addresses,
             gift_request_pots: normalized_gift_request_pots,
             vault_addresses: normalized_vault_addresses,
+            blocked_senders: normalized_blocked_senders,
+            silent_senders: normalized_silent_senders,
             apns_environment: normalized_apns_environment,
             voip_token: normalized_voip_token,
             web_push: normalized_web_push,
@@ -1512,6 +1528,25 @@ impl PushRegistry {
             }
         }
         Ok(map)
+    }
+
+    /// The tokens whose device keeps `sender` quiet (SILENT_SENDERS.md): it is on their
+    /// `blocked_senders`, or with `include_silent` on their `silent_senders` too.
+    fn quiet_tokens_for_sender(
+        &self,
+        tokens: &[String],
+        sender: &str,
+        include_silent: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let mut quiet = HashSet::new();
+        for token in tokens {
+            if let Some(registration) = self.get_registration(token)?
+                && keeps_sender_quiet(&registration, sender, include_silent)
+            {
+                quiet.insert(token.clone());
+            }
+        }
+        Ok(quiet)
     }
 
     /// Each token's KaPosts per-type toggle prefs, skipping tokens that stored none (they default
@@ -2229,6 +2264,12 @@ enum PushRegistryCommand {
         tokens: Vec<String>,
         response: RegistryResponse<HashMap<String, String>>,
     },
+    QuietTokensForSender {
+        tokens: Vec<String>,
+        sender: String,
+        include_silent: bool,
+        response: RegistryResponse<HashSet<String>>,
+    },
     KaPostsNotifyForTokens {
         tokens: Vec<String>,
         response: RegistryResponse<HashMap<String, KaPostsNotify>>,
@@ -2526,6 +2567,10 @@ impl PushRegistryActor {
             }
             PushRegistryCommand::PrimaryAddressesForTokens { tokens, response } => {
                 let result = registry.primary_addresses_for_tokens(&tokens);
+                let _ = response.send(result);
+            }
+            PushRegistryCommand::QuietTokensForSender { tokens, sender, include_silent, response } => {
+                let result = registry.quiet_tokens_for_sender(&tokens, &sender, include_silent);
                 let _ = response.send(result);
             }
             PushRegistryCommand::KaPostsNotifyForTokens { tokens, response } => {
@@ -2865,6 +2910,17 @@ impl PushRegistryHandle {
             .await
     }
 
+    /// The tokens whose device keeps `sender` quiet (SILENT_SENDERS.md).
+    pub async fn quiet_tokens_for_sender(
+        &self,
+        tokens: Vec<String>,
+        sender: String,
+        include_silent: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        self.request(|response| PushRegistryCommand::QuietTokensForSender { tokens, sender, include_silent, response })
+            .await
+    }
+
     /// Map each token to its stored KaPosts per-type toggle prefs (tokens with none are omitted).
     pub async fn kaposts_notify_for_tokens(
         &self,
@@ -3067,6 +3123,11 @@ pub struct DevicePrefs {
     /// The device's vault addresses (P2SH, VAULT_SPENT_PUSH.md). Replaces the stored list; absent
     /// or empty keeps it.
     pub vault_addresses: Option<Vec<String>>,
+    /// People this account blocked (SILENT_SENDERS.md). Replaces the stored list; absent keeps it,
+    /// empty clears it.
+    pub blocked_senders: Option<Vec<String>>,
+    /// People K shows without ringing (SILENT_SENDERS.md). As `blocked_senders`.
+    pub silent_senders: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3122,6 +3183,15 @@ pub struct DeviceRegistration {
     /// (VAULT_SPENT_PUSH.md). Never logged or exposed.
     #[serde(default)]
     pub vault_addresses: Vec<String>,
+    /// People this account blocked, as this network's addresses (SILENT_SENDERS.md): no 1:1
+    /// message, handshake, payment or group invite from them rings this device. Never logged or
+    /// exposed, and used for nothing else.
+    #[serde(default)]
+    pub blocked_senders: Vec<String>,
+    /// People K shows without ringing (SILENT_SENDERS.md): no 1:1 message or handshake from them
+    /// rings this device. Never logged or exposed, and used for nothing else.
+    #[serde(default)]
+    pub silent_senders: Vec<String>,
     // Per-device APNs environment ("sandbox"/"production"). None = unknown; the dispatcher learns
     // and caches it via the BadDeviceToken host-fallback. Stored on the value only.
     #[serde(default)]
@@ -4435,6 +4505,24 @@ impl PushDispatcher {
             return Ok(());
         }
 
+        // People a device blocked or keeps silent (SILENT_SENDERS.md): iOS can't drop a push, so
+        // one K would only hide is not sent to that device. Per device: everyone else still gets it.
+        if let Some(include_silent) = quiet_rule(event.kind) {
+            let quiet = self
+                .registry
+                .quiet_tokens_for_sender(tokens.clone(), sender.clone(), include_silent)
+                .await
+                .unwrap_or_default();
+            if !quiet.is_empty() {
+                tokens.retain(|token| !quiet.contains(token));
+                // Counts only: who is kept quiet is never logged.
+                info!("[Push] {kind_label}: {} device(s) keep the sender quiet", quiet.len());
+                if tokens.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+
         let tx_id = event.tx_id.to_hex();
         // A `dm` yields two pushes for one tx — the sender-side contextual (watched_address = sender,
         // for the writer's own devices) and this recipient-side inbox push — so they dedup under
@@ -5538,6 +5626,69 @@ fn normalize_vault_addresses(
     }
 }
 
+/// Which lists a chat push from a quiet sender is left out by (SILENT_SENDERS.md, Rules):
+/// `Some(true)` both, `Some(false)` `blocked_senders` only, `None` neither.
+fn quiet_rule(kind: PushEventKind) -> Option<bool> {
+    match kind {
+        // 1:1 messages (inbox-tag ones too) and handshakes.
+        PushEventKind::Contextual | PushEventKind::Handshake => Some(true),
+        // Group invites and payments still ring from someone K only keeps silent.
+        PushEventKind::GroupControl | PushEventKind::Payment => Some(false),
+        // Group messages follow the group's own silencing; a self-stash is the device's own.
+        PushEventKind::GroupMessage | PushEventKind::SelfStash => None,
+    }
+}
+
+/// Whether this device keeps `sender` quiet: on its `blocked_senders`, or with `include_silent`
+/// on its `silent_senders` (both sorted).
+fn keeps_sender_quiet(registration: &DeviceRegistration, sender: &str, include_silent: bool) -> bool {
+    let on = |list: &Vec<String>| list.binary_search_by(|entry| entry.as_str().cmp(sender)).is_ok();
+    on(&registration.blocked_senders) || (include_silent && on(&registration.silent_senders))
+}
+
+/// How many addresses each of `blocked_senders` and `silent_senders` keeps (SILENT_SENDERS.md).
+const MAX_QUIET_SENDERS: usize = 1_000;
+
+/// The address prefix of the network this indexer runs on, when its config can be read (it can
+/// in the service; tests may not set it, and then any network's address is kept).
+fn indexer_address_prefix() -> Option<kaspa_addresses::Prefix> {
+    static PREFIX: std::sync::OnceLock<Option<kaspa_addresses::Prefix>> = std::sync::OnceLock::new();
+    *PREFIX.get_or_init(|| crate::config::get_indexer_config().ok().map(|config| config.network_type.into()))
+}
+
+/// `blocked_senders` / `silent_senders` (SILENT_SENDERS.md): valid addresses of this network,
+/// lowercase, deduped, the first `MAX_QUIET_SENDERS` kept (none is refused), sorted. Absent = the
+/// stored list (`stored`); empty clears it.
+fn normalize_quiet_senders(
+    senders: Option<Vec<String>>,
+    existing: Option<&DeviceRegistration>,
+    stored: impl Fn(&DeviceRegistration) -> &Vec<String>,
+) -> Vec<String> {
+    let Some(senders) = senders else {
+        return existing.map(|reg| stored(reg).clone()).unwrap_or_default();
+    };
+    let prefix = indexer_address_prefix();
+    let mut kept: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for sender in senders {
+        let Ok(rpc) = RpcAddress::try_from(sender.trim().to_lowercase().as_str()) else {
+            continue;
+        };
+        if prefix.is_some_and(|prefix| rpc.prefix != prefix) {
+            continue;
+        }
+        let address = rpc.to_string();
+        if seen.insert(address.clone()) {
+            kept.push(address);
+        }
+        if kept.len() >= MAX_QUIET_SENDERS {
+            break;
+        }
+    }
+    kept.sort();
+    kept
+}
+
 /// Gift Requests: records and allows a push to this device about this pot unless it already got
 /// `GIFT_REQUESTS_PER_INTERVAL` within `GIFT_REQUEST_INTERVAL`.
 fn allow_gift_request(
@@ -6426,6 +6577,8 @@ mod tests {
             gift_addresses: vec![],
             gift_request_pots: vec![],
             vault_addresses: vec![],
+            blocked_senders: vec![],
+            silent_senders: vec![],
             app_attest_key_id: None,
             app_attest_public_key_spki_b64: None,
             app_attest_sign_count: None,
@@ -6861,6 +7014,8 @@ mod kaposts_watch_tests {
             gift_addresses: None,
             gift_request_pots: None,
             vault_addresses: None,
+            blocked_senders: None,
+            silent_senders: None,
         };
         register(&mut registry, blocked, vec![troll.clone(), friend.clone()]).expect("registered");
         let reg = registry.get_registration(&token).unwrap().unwrap();
@@ -6878,7 +7033,7 @@ mod kaposts_watch_tests {
         assert_eq!(reg.kaposts_blocked_pubkeys, vec!["b".repeat(64)]);
         assert_eq!(reg.notify_sound, Some(false));
         // Unblocking everyone sends an empty list, and sound back on.
-        let cleared = DevicePrefs { kaposts_blocked_pubkeys: Some(vec![]), notify_sound: Some(true), app: None, gift_addresses: None, gift_request_pots: None, vault_addresses: None };
+        let cleared = DevicePrefs { kaposts_blocked_pubkeys: Some(vec![]), notify_sound: Some(true), app: None, gift_addresses: None, gift_request_pots: None, vault_addresses: None, blocked_senders: None, silent_senders: None };
         register(&mut registry, cleared, vec![]).expect("re-registered");
         assert_eq!(registry.tokens_for_kaposts(&me, &troll).unwrap(), vec![token.clone()]);
         assert!(registry.silent_tokens(&[token.clone()]).unwrap().is_empty());
@@ -7940,6 +8095,121 @@ mod claims_and_index_tests {
         registry.unregister_inner(owner.clone(), None, false).unwrap();
         registry.unregister_inner(other.clone(), None, false).unwrap();
         assert!(registry.vault_index.by_address.is_empty());
+    }
+
+    #[test]
+    fn blocked_and_silent_senders_keep_pushes_off_only_that_device() {
+        use std::collections::HashSet;
+        let dir = tempfile::tempdir().expect("temporary database directory");
+        let ks = fjall::Config::new(dir.path())
+            .open_transactional()
+            .expect("transactional keyspace");
+        let mut registry = open(&ks);
+        let addr = |b: u8| Address::new(Prefix::Mainnet, Version::PubKey, &[b; 32]).to_string();
+        let chat = addr(1);
+        let register = |registry: &mut PushRegistry, token: &str, prefs: DevicePrefs| {
+            registry
+                .register(
+                    token.to_string(),
+                    "ios".to_string(),
+                    vec![chat.clone()],
+                    vec![],
+                    vec![],
+                    None,
+                    vec![],
+                    vec![],
+                    Default::default(),
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    prefs,
+                    None,
+                    None,
+                )
+                .expect("registered")
+        };
+        let lists = |blocked: Vec<String>, silent: Vec<String>| DevicePrefs {
+            blocked_senders: Some(blocked),
+            silent_senders: Some(silent),
+            ..Default::default()
+        };
+        let (owner, other) = ("ab".repeat(32), "cd".repeat(32));
+        let (troll, request, newcomer) = (addr(2), addr(3), addr(4));
+        let stored = |registry: &PushRegistry, token: &str| {
+            let reg = registry.get_registration(token).unwrap().expect("stored");
+            (reg.blocked_senders, reg.silent_senders)
+        };
+
+        // Lowercase, deduped, invalid ones skipped (never refused), sorted.
+        register(
+            &mut registry,
+            &owner,
+            lists(vec![troll.to_uppercase(), troll.clone(), "not an address".into()], vec![request.clone()]),
+        );
+        register(&mut registry, &other, DevicePrefs::default());
+        assert_eq!(stored(&registry, &owner), (vec![troll.clone()], vec![request.clone()]));
+        assert_eq!(stored(&registry, &other), (vec![], vec![]));
+
+        // Only the device that keeps them quiet; silent ones only where the rule says so.
+        let both = vec![owner.clone(), other.clone()];
+        let quiet = |registry: &PushRegistry, sender: &str, include_silent: bool| {
+            registry.quiet_tokens_for_sender(&both, sender, include_silent).unwrap()
+        };
+        assert_eq!(quiet(&registry, &troll, false), HashSet::from([owner.clone()]));
+        assert_eq!(quiet(&registry, &troll, true), HashSet::from([owner.clone()]));
+        assert!(quiet(&registry, &request, false).is_empty(), "a payment from a silent sender rings");
+        assert_eq!(quiet(&registry, &request, true), HashSet::from([owner.clone()]));
+        assert!(quiet(&registry, &newcomer, true).is_empty(), "someone new still rings");
+
+        // Absent keeps both lists; a change counts as a change (not answered as unchanged).
+        register(&mut registry, &owner, DevicePrefs::default());
+        assert_eq!(stored(&registry, &owner), (vec![troll.clone()], vec![request.clone()]));
+        register(&mut registry, &owner, lists(vec![], vec![request.clone()]));
+        assert_eq!(stored(&registry, &owner), (vec![], vec![request.clone()]), "an unblock arrives as a shorter list");
+        assert!(quiet(&registry, &troll, true).is_empty());
+
+        // The first 1,000 of each kept.
+        let many: Vec<String> = (0..1_100u32)
+            .map(|n| {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&n.to_be_bytes());
+                Address::new(Prefix::Mainnet, Version::PubKey, &key).to_string()
+            })
+            .collect();
+        register(&mut registry, &owner, lists(many.clone(), vec![]));
+        assert_eq!(stored(&registry, &owner).0.len(), super::MAX_QUIET_SENDERS);
+
+        // Another network's address is dropped when the indexer's network is known.
+        if super::indexer_address_prefix() == Some(Prefix::Mainnet) {
+            let testnet = Address::new(Prefix::Testnet, Version::PubKey, &[5; 32]).to_string();
+            register(&mut registry, &owner, lists(vec![testnet], vec![]));
+            assert!(stored(&registry, &owner).0.is_empty());
+        }
+
+        // Unregistering forgets them.
+        register(&mut registry, &owner, lists(vec![troll.clone()], vec![]));
+        registry.unregister_inner(owner.clone(), None, false).unwrap();
+        assert!(quiet(&registry, &troll, true).is_empty());
+    }
+
+    #[test]
+    fn quiet_senders_follow_the_rules_table() {
+        use super::{PushEventKind, quiet_rule};
+        // Both lists: 1:1 messages (inbox ones are contextual too) and handshakes.
+        assert_eq!(quiet_rule(PushEventKind::Contextual), Some(true));
+        assert_eq!(quiet_rule(PushEventKind::Handshake), Some(true));
+        // Blocked only: group invites and payments.
+        assert_eq!(quiet_rule(PushEventKind::GroupControl), Some(false));
+        assert_eq!(quiet_rule(PushEventKind::Payment), Some(false));
+        // Neither: group messages, and a device's own self-stash.
+        assert_eq!(quiet_rule(PushEventKind::GroupMessage), None);
+        assert_eq!(quiet_rule(PushEventKind::SelfStash), None);
     }
 
     #[test]
