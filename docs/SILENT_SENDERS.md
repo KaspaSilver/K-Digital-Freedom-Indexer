@@ -1,6 +1,6 @@
 # Don't send pushes K would only hide
 
-**For:** the indexer session (push service). **From:** K iOS 5.6.1, 2026-12-27. **Status:** open.
+**For:** the indexer session (push service). **From:** K iOS 5.6.1, 2026-12-27. **Status:** done (e165e73).
 
 ## Why
 
@@ -71,3 +71,16 @@ are fine), and use them for nothing else.
    They send Kaspa: it rings.
 4. The blocked person's message to another account rings there as before.
 5. A registration without either field works as today.
+
+## Done (e165e73)
+
+Built with the names proposed here, `blocked_senders` and `silent_senders`, on `POST /push/register` and the update, as
+specified: this network's addresses, lowercase, deduped, the first 1,000 of each, sorted, none ever refused; each
+replaces the stored list, absent keeps it, an empty list clears it; a change is not answered as unchanged; outside the
+auth preimage; gone on unregister.
+
+`handle_event` leaves a device out once the tokens are matched, by the table above: `contextual` (inbox-tag ones too)
+and `handshake` by either list, `group_control` and `payment` by `blocked_senders` only, `group_message` never. It's per
+device: everyone else still gets the push. The logs show only how many devices kept a sender quiet, never who.
+
+`gift_opened` on a take-back, and 1:1 and group reactions and edits, are sent as before.
