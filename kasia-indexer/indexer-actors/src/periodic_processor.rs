@@ -55,6 +55,46 @@ pub struct PeriodicProcessor {
     /// Where each sweep of the sender-resolution state resumes.
     #[builder(default)]
     sweep: RefCell<SweepState>,
+    /// Where block pruning resumes, and the compaction still owed after a full scan.
+    #[builder(default)]
+    prune_state: RefCell<PruneState>,
+}
+
+/// How many blocks one write transaction of block pruning removes.
+const PRUNE_BATCH: usize = 10_000;
+/// How far (in DAA score, about a day at 10 BPS) the pruning threshold moves between full scans
+/// of the DAA index. Every other run reads only the scores the threshold passed since the last
+/// one; a full scan also prunes a block written late with a score below that (a gap filler, a
+/// sync after downtime), and is followed by a compaction of the block partitions, which drops
+/// the tombstones of everything pruned since the last.
+const FULL_PRUNE_EVERY_DAA: u64 = 864_000;
+/// How many jobs a compaction skipped by fjall (a background compaction held the partition) is
+/// tried again before it waits for the next full scan.
+const COMPACT_TRIES: u8 = 3;
+
+/// Where block pruning resumes.
+#[derive(Default)]
+struct PruneState {
+    /// Every block with a DAA score below this was pruned (none before the first full scan).
+    floor: Option<u64>,
+    /// The threshold of the last full scan.
+    last_full: Option<u64>,
+    /// Block partitions still to compact after the last full scan.
+    compact: Vec<BlockPartition>,
+    /// Jobs left to try them.
+    compact_tries: u8,
+}
+
+/// The partitions block pruning removes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockPartition {
+    DaaIndex,
+    CompactHeaders,
+    AcceptingBlockTxs,
+}
+
+impl BlockPartition {
+    const ALL: [Self; 3] = [Self::DaaIndex, Self::CompactHeaders, Self::AcceptingBlockTxs];
 }
 
 /// How many keys of each partition one sweep of the sender-resolution state looks at.
@@ -151,6 +191,7 @@ impl PeriodicProcessor {
         debug!("Starting periodic maintenance job");
         self.compact_metadata()?;
         let pruned_count = self.prune()?;
+        self.compact_block_partitions()?;
         // A failed sweep leaves its state for the next job; the blocks above are pruned anyway.
         match self.prune_sender_state(sender_state) {
             Ok(counts) if counts != SweepCounts::default() => {
@@ -171,31 +212,130 @@ impl PeriodicProcessor {
         Ok(())
     }
 
+    /// Prune the blocks with a DAA score below the pruning depth from the DAA index, the compact
+    /// headers and the accepted txs by block. Reads from where the last run stopped (from the
+    /// start on a full scan, see `FULL_PRUNE_EVERY_DAA`) and removes a batch per write.
     fn prune(&self) -> anyhow::Result<u64> {
         let current_daa = self.virtual_daa.load(Ordering::Relaxed);
-        let prune_threshold = current_daa.saturating_sub(self.pruning_depth);
-        debug!(current_daa, prune_threshold, "Starting block pruning");
-
-        let read_tx = self.tx_keyspace.read_tx();
-        let mut pruned = 0;
-        for r in self.daa_index_partition.iter_lt(&read_tx, prune_threshold) {
-            let DaaIndexKey {
-                daa_score,
-                blue_work,
-                block_hash,
-            } = r?;
-            trace!(hash = %block_hash.to_hex_64(), %daa_score, "Pruning block");
-            self.block_compact_header_partition.remove(&block_hash)?;
-            self.daa_index_partition
-                .delete(daa_score.get(), block_hash, blue_work)?;
-            self.accepting_block_to_tx_id_partition
-                .remove(&block_hash)?;
-            pruned += 1;
+        let threshold = current_daa.saturating_sub(self.pruning_depth);
+        if threshold == 0 {
+            // The virtual DAA is not known yet (or the chain is younger than the depth).
+            return Ok(0);
+        }
+        let mut state = self.prune_state.borrow_mut();
+        let full = state
+            .last_full
+            .is_none_or(|last| threshold >= last.saturating_add(FULL_PRUNE_EVERY_DAA));
+        let from = if full { 0 } else { state.floor.unwrap_or(0) };
+        debug!(current_daa, from, threshold, full, "Starting block pruning");
+        let pruned = if from < threshold {
+            self.prune_range(from, threshold)?
+        } else {
+            0
+        };
+        state.floor = Some(state.floor.map_or(threshold, |floor| floor.max(threshold)));
+        if full {
+            state.last_full = Some(threshold);
+            state.compact = BlockPartition::ALL.to_vec();
+            state.compact_tries = COMPACT_TRIES;
+            info!(pruned_blocks = pruned, threshold, "Full block pruning scan completed");
         }
         if pruned > 0 {
             debug!(pruned_blocks = pruned, "Block pruning completed");
         }
         Ok(pruned)
+    }
+
+    /// Remove the blocks with a DAA score in `from..to`, a batch per write transaction. The
+    /// removals are blind (nothing read through the write), so they never conflict.
+    fn prune_range(&self, mut from: u64, to: u64) -> anyhow::Result<u64> {
+        let mut pruned = 0;
+        loop {
+            let batch = {
+                let rtx = self.tx_keyspace.read_tx();
+                self.daa_index_partition
+                    .iter_range(&rtx, from, to)
+                    .take(PRUNE_BATCH)
+                    .collect::<anyhow::Result<Vec<DaaIndexKey>>>()?
+            };
+            let Some(last) = batch.last() else {
+                return Ok(pruned);
+            };
+            // The next batch starts at the last score seen: blocks of that score left over are
+            // still there, the ones removed below are not.
+            from = last.daa_score.get();
+            let mut wtx = self.tx_keyspace.write_tx()?;
+            for key in &batch {
+                trace!(hash = %key.block_hash.to_hex_64(), daa_score = %key.daa_score, "Pruning block");
+                self.block_compact_header_partition
+                    .delete_wtx(&mut wtx, &key.block_hash);
+                self.accepting_block_to_tx_id_partition
+                    .delete_wtx(&mut wtx, &key.block_hash);
+                self.daa_index_partition.delete_wtx(&mut wtx, key);
+            }
+            if wtx.commit()?.is_err() {
+                anyhow::bail!("blind removal of pruned blocks conflicted");
+            }
+            pruned += batch.len() as u64;
+            if batch.len() < PRUNE_BATCH {
+                return Ok(pruned);
+            }
+        }
+    }
+
+    /// Compact the block partitions still owed a compaction after a full scan (see
+    /// `indexer_db::major_compact`). One fjall skipped is tried again at the next jobs.
+    fn compact_block_partitions(&self) -> anyhow::Result<()> {
+        let mut state = self.prune_state.borrow_mut();
+        if state.compact.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut state.compact);
+        for partition in pending {
+            let started = std::time::Instant::now();
+            let disk_before = self.block_partition_disk_space(partition);
+            let done = match partition {
+                BlockPartition::DaaIndex => self.daa_index_partition.major_compact()?,
+                BlockPartition::CompactHeaders => {
+                    self.block_compact_header_partition.major_compact()?
+                }
+                BlockPartition::AcceptingBlockTxs => {
+                    self.accepting_block_to_tx_id_partition.major_compact()?
+                }
+            };
+            let disk_after = self.block_partition_disk_space(partition);
+            if done {
+                info!(
+                    ?partition,
+                    disk_before_mb = disk_before / (1024 * 1024),
+                    disk_after_mb = disk_after / (1024 * 1024),
+                    secs = started.elapsed().as_secs(),
+                    "Compacted block partition"
+                );
+            } else {
+                state.compact.push(partition);
+            }
+        }
+        if !state.compact.is_empty() {
+            state.compact_tries = state.compact_tries.saturating_sub(1);
+            if state.compact_tries == 0 {
+                warn!(partitions = ?state.compact, "Compaction of block partitions skipped, waiting for the next full scan");
+                state.compact.clear();
+            } else {
+                debug!(partitions = ?state.compact, "Compaction of block partitions skipped, trying again next job");
+            }
+        }
+        Ok(())
+    }
+
+    fn block_partition_disk_space(&self, partition: BlockPartition) -> u64 {
+        match partition {
+            BlockPartition::DaaIndex => self.daa_index_partition.disk_space(),
+            BlockPartition::CompactHeaders => self.block_compact_header_partition.disk_space(),
+            BlockPartition::AcceptingBlockTxs => {
+                self.accepting_block_to_tx_id_partition.disk_space()
+            }
+        }
     }
 
     /// Prune what sender resolution keeps per tx, which grew with every chat tx on the network:
@@ -573,5 +713,157 @@ mod sweep_tests {
             .map(|r| r.key.tx_id[0])
             .collect();
         assert_eq!(left, vec![stored, recent, waits]);
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    const DEPTH: u64 = 1_000;
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        ks: TxKeyspace,
+        virtual_daa: Arc<AtomicU64>,
+        processor: PeriodicProcessor,
+    }
+
+    fn setup() -> Setup {
+        let dir = tempfile::tempdir().expect("temporary database directory");
+        let ks = fjall::Config::new(dir.path())
+            .open_transactional()
+            .expect("keyspace");
+        let (_trigger_tx, trigger_rx) = workflow_core::channel::bounded(1);
+        let (resp_tx, _resp_rx) = workflow_core::channel::bounded(4);
+        let virtual_daa = Arc::new(AtomicU64::new(0));
+        let processor = PeriodicProcessor::builder()
+            .pruning_depth(DEPTH)
+            .job_trigger_rx(trigger_rx)
+            .resp_tx(resp_tx)
+            .metrics(crate::metrics::create_shared_metrics())
+            .virtual_daa(virtual_daa.clone())
+            .tx_keyspace(ks.clone())
+            .daa_index_partition(DaaIndexPartition::new(&ks).unwrap())
+            .block_compact_header_partition(BlockCompactHeaderPartition::new(&ks).unwrap())
+            .accepting_block_to_tx_id_partition(AcceptingBlockToTxIDPartition::new(&ks).unwrap())
+            .metadata_partition(MetadataPartition::new(&ks).unwrap())
+            .tx_id_to_handshake_partition(TxIdToHandshakePartition::new(&ks).unwrap())
+            .tx_id_to_payment_partition(TxIdToPaymentPartition::new(&ks).unwrap())
+            .payment_by_sender_partition(PaymentBySenderPartition::new(&ks).unwrap())
+            .contextual_message_by_sender_partition(
+                ContextualMessageBySenderPartition::new(&ks).unwrap(),
+            )
+            .handshake_by_sender_partition(HandshakeBySenderPartition::new(&ks).unwrap())
+            .build();
+        Setup {
+            _dir: dir,
+            ks,
+            virtual_daa,
+            processor,
+        }
+    }
+
+    fn hash(n: u32) -> [u8; 32] {
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        hash
+    }
+
+    impl Setup {
+        fn add_block(&self, n: u32, daa: u64) {
+            let p = &self.processor;
+            let mut wtx = self.ks.write_tx().unwrap();
+            p.block_compact_header_partition
+                .insert_compact_header_wtx(&mut wtx, &hash(n), [0; 24], daa)
+                .unwrap();
+            p.accepting_block_to_tx_id_partition
+                .insert_wtx(&mut wtx, &hash(n), &[[n as u8; 32]]);
+            wtx.commit().unwrap().unwrap();
+            p.daa_index_partition.insert(daa, hash(n), [0; 24]).unwrap();
+        }
+
+        fn has_block(&self, n: u32) -> bool {
+            let p = &self.processor;
+            let header = p
+                .block_compact_header_partition
+                .get_compact_header(&hash(n))
+                .unwrap()
+                .is_some();
+            let mut wtx = self.ks.write_tx().unwrap();
+            let txs = p
+                .accepting_block_to_tx_id_partition
+                .remove_wtx(&mut wtx, &hash(n))
+                .unwrap()
+                .is_some();
+            wtx.rollback();
+            let rtx = self.ks.read_tx();
+            let indexed = p
+                .daa_index_partition
+                .iter_lt(&rtx, u64::MAX)
+                .any(|k| k.unwrap().block_hash == hash(n));
+            assert_eq!((header, txs), (indexed, indexed), "block {n} partly pruned");
+            indexed
+        }
+
+        fn run(&self, virtual_daa: u64) -> u64 {
+            self.virtual_daa.store(virtual_daa, Ordering::Relaxed);
+            let pruned = self.processor.prune().unwrap();
+            self.processor.compact_block_partitions().unwrap();
+            pruned
+        }
+    }
+
+    #[test]
+    fn prunes_from_where_the_last_run_stopped_and_rescans_daily() {
+        let s = setup();
+        // Unknown virtual DAA: nothing happens, and no full scan is spent on it.
+        assert_eq!(s.run(0), 0);
+        assert!(s.processor.prune_state.borrow().last_full.is_none());
+
+        s.add_block(1, 10);
+        s.add_block(2, 500);
+        s.add_block(3, 1_500);
+        // First run: a full scan up to the threshold, then the compaction.
+        assert_eq!(s.run(2_000), 2);
+        assert!(!s.has_block(1) && !s.has_block(2) && s.has_block(3));
+        {
+            let state = s.processor.prune_state.borrow();
+            assert_eq!((state.floor, state.last_full), (Some(1_000), Some(1_000)));
+            assert!(state.compact.is_empty(), "the compaction ran");
+        }
+
+        // A block written late with a score below the floor is left to the next full scan.
+        s.add_block(4, 20);
+        assert_eq!(s.run(2_600), 1);
+        assert!(!s.has_block(3) && s.has_block(4));
+        assert_eq!(s.processor.prune_state.borrow().floor, Some(1_600));
+        // A virtual DAA moving back does not lower the floor.
+        assert_eq!(s.run(2_100), 0);
+        assert_eq!(s.processor.prune_state.borrow().floor, Some(1_600));
+
+        // A day of DAA after the last full scan the next one prunes it.
+        assert_eq!(s.run(1_000 + FULL_PRUNE_EVERY_DAA + DEPTH - 1), 0);
+        assert!(s.has_block(4));
+        assert_eq!(s.run(1_000 + FULL_PRUNE_EVERY_DAA + DEPTH), 1);
+        assert!(!s.has_block(4));
+        assert_eq!(
+            s.processor.prune_state.borrow().last_full,
+            Some(1_000 + FULL_PRUNE_EVERY_DAA)
+        );
+    }
+
+    #[test]
+    fn prunes_more_than_a_batch_in_several_writes() {
+        let s = setup();
+        let count = PRUNE_BATCH as u32 * 2 + 7;
+        // Several blocks per score, so batches end inside a score.
+        for n in 0..count {
+            s.add_block(n, 1 + u64::from(n / 3));
+        }
+        s.add_block(count, 10_000_000);
+        assert_eq!(s.run(10_000_000 + DEPTH), u64::from(count));
+        assert_eq!(s.processor.daa_index_partition.len().unwrap(), 1);
+        assert!(s.has_block(count));
     }
 }

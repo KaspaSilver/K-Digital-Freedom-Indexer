@@ -108,6 +108,20 @@ impl BlockCompactHeaderPartition {
         self.0.remove(block_hash.as_bytes())?;
         Ok(())
     }
+
+    /// Removes the header inside `wtx`, without reading it (so the removal never conflicts).
+    pub fn delete_wtx(&self, wtx: &mut WriteTransaction, block_hash: &[u8; 32]) {
+        wtx.remove(&self.0, block_hash.as_bytes());
+    }
+
+    pub fn disk_space(&self) -> u64 {
+        self.0.inner().disk_space()
+    }
+
+    /// See [`crate::major_compact`].
+    pub fn major_compact(&self) -> Result<bool> {
+        crate::major_compact(&self.0)
+    }
 }
 
 type AlreadyExist = bool;

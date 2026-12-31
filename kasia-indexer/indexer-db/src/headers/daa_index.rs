@@ -1,6 +1,6 @@
 use crate::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use anyhow::{Result, bail};
-use fjall::{PartitionCreateOptions, ReadTransaction};
+use fjall::{PartitionCreateOptions, ReadTransaction, WriteTransaction};
 use zerocopy::TryFromBytes;
 
 /// Secondary index partition for compact headers, indexed by DAA score, blue work, and block hash
@@ -65,6 +65,11 @@ impl DaaIndexPartition {
         Ok(())
     }
 
+    /// Removes the key inside `wtx`, without reading it (so the removal never conflicts).
+    pub fn delete_wtx(&self, wtx: &mut WriteTransaction, key: &DaaIndexKey) {
+        wtx.remove(&self.0, key.as_bytes());
+    }
+
     /// Returns an iterator over (daa_score, blue_work, block_hash) where daa_score < max_daa.
     /// Keys are ordered first by DAA score, then by blue work (both in big-endian), then by block hash.
     pub fn iter_lt<'a>(
@@ -72,8 +77,20 @@ impl DaaIndexPartition {
         rtx: &'a ReadTransaction,
         max_daa: u64,
     ) -> impl DoubleEndedIterator<Item = Result<DaaIndexKey>> + 'a {
-        let max_prefix = max_daa.to_be_bytes();
-        rtx.range(&self.0, ..max_prefix).map(move |res| {
+        self.iter_range(rtx, 0, max_daa)
+    }
+
+    /// Like `iter_lt`, from `min_daa` (inclusive) to `max_daa` (exclusive). Starting past keys
+    /// pruned already matters: their tombstones stay until compaction, and a scan from the start
+    /// of the keyspace read every one of them (14 GB on mainnet, every run of the pruning job).
+    pub fn iter_range<'a>(
+        &'a self,
+        rtx: &'a ReadTransaction,
+        min_daa: u64,
+        max_daa: u64,
+    ) -> impl DoubleEndedIterator<Item = Result<DaaIndexKey>> + 'a {
+        let (min_prefix, max_prefix) = (min_daa.to_be_bytes(), max_daa.to_be_bytes());
+        rtx.range(&self.0, min_prefix..max_prefix).map(move |res| {
             let (key, value) = res?;
             if !value.is_empty() {
                 bail!("Unexpected non-empty value");
@@ -81,6 +98,15 @@ impl DaaIndexPartition {
             DaaIndexKey::try_read_from_bytes(key.as_bytes())
                 .map_err(|_| anyhow::anyhow!("db corrupted, failed to read daa index key"))
         })
+    }
+
+    pub fn disk_space(&self) -> u64 {
+        self.0.inner().disk_space()
+    }
+
+    /// See [`crate::major_compact`].
+    pub fn major_compact(&self) -> Result<bool> {
+        crate::major_compact(&self.0)
     }
 
     pub fn len(&self) -> Result<usize> {

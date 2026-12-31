@@ -33,4 +33,19 @@ impl AcceptingBlockToTxIDPartition {
     pub fn remove(&self, accepted_by_block_hash: &[u8; 32]) -> anyhow::Result<()> {
         Ok(self.0.inner().remove(accepted_by_block_hash)?)
     }
+
+    /// Removes the entry inside `wtx`, without reading it (so the removal never conflicts).
+    pub fn delete_wtx(&self, wtx: &mut WriteTransaction, accepted_by_block_hash: &[u8; 32]) {
+        wtx.remove(&self.0, accepted_by_block_hash);
+    }
+
+    pub fn disk_space(&self) -> u64 {
+        self.0.inner().disk_space()
+    }
+
+    /// See [`crate::major_compact`]. The values are small enough to stay inline (no blob files
+    /// on mainnet), so compacting the index frees the space.
+    pub fn major_compact(&self) -> anyhow::Result<bool> {
+        crate::major_compact(&self.0)
+    }
 }

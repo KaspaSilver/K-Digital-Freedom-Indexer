@@ -16,6 +16,24 @@ pub mod migration;
 pub mod processing;
 pub mod push;
 
+/// Compacts the whole partition into its last level, the only compaction that drops tombstones
+/// (any other level must keep them, or older values beneath would come back). A partition whose
+/// keys are deleted as fast as they are written (the block headers pruned past the pruning depth)
+/// otherwise keeps every tombstone with the value it hides: 40 GB of the three block partitions
+/// on mainnet held well under 1 GB of live data.
+///
+/// Returns false when it did nothing: fjall skips a major compaction while a background one
+/// holds any of the partition's segments, and the caller tries again later. Done means no
+/// segment left between level 0 (where new flushes land meanwhile) and the last level.
+pub fn major_compact(partition: &fjall::TxPartition) -> anyhow::Result<bool> {
+    use fjall::AbstractTree;
+    let handle = partition.inner();
+    handle.major_compact()?;
+    let tree = &handle.tree;
+    let levels = (0..).take_while(|&idx| tree.level_segment_count(idx).is_some()).count();
+    Ok((1..levels.saturating_sub(1)).all(|idx| tree.level_segment_count(idx) == Some(0)))
+}
+
 pub const EMPTY_VERSION: u8 = 0; // used when we don't know address at all
 
 #[repr(C)]
@@ -189,4 +207,47 @@ pub enum PartitionId {
     // handshake. Sender is the value (resolved like HandshakeByReceiver), so deferred resolution
     // uses Action::UpdateValueSender. See NO_HANDSHAKE_MESSAGING.md §5.2.
     ContextualMessageByInbox = 24,
+}
+
+#[cfg(test)]
+mod major_compact_tests {
+    use crate::headers::daa_index::DaaIndexPartition;
+
+    #[test]
+    fn major_compaction_drops_the_tombstones_of_pruned_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let ks = fjall::Config::new(dir.path()).open_transactional().unwrap();
+        let index = DaaIndexPartition::new(&ks).unwrap();
+        for daa in 0..50_000u64 {
+            index.insert(daa, [daa as u8; 32], [0; 24]).unwrap();
+        }
+        index.0.inner().rotate_memtable_and_wait().unwrap();
+        let rtx = ks.read_tx();
+        let keys: Vec<_> = index.iter_lt(&rtx, 49_990).map(|k| k.unwrap()).collect();
+        drop(rtx);
+        let mut wtx = ks.write_tx().unwrap();
+        for key in &keys {
+            index.delete_wtx(&mut wtx, key);
+        }
+        wtx.commit().unwrap().unwrap();
+        index.0.inner().rotate_memtable_and_wait().unwrap();
+        let before = index.disk_space();
+        // The GC watermark moves past a seqno only once snapshots opened after it close (fjall
+        // collects every 50 closes, 50 seqnos behind). A value newer than the watermark is kept
+        // beside its tombstone, and dropping the tombstone in the last level brings it back:
+        // what the indexer's snapshot held from startup did. Here, as on a running indexer,
+        // later writes and short reads move it on.
+        for daa in 100_000..100_200u64 {
+            index.insert(daa, [0; 32], [0; 24]).unwrap();
+            drop(ks.read_tx());
+        }
+
+        assert!(index.major_compact().unwrap());
+        assert!(index.disk_space() * 10 < before, "{} of {before} bytes left", index.disk_space());
+        let rtx = ks.read_tx();
+        let left: Vec<u64> = index.iter_range(&rtx, 0, u64::MAX).map(|k| k.unwrap().daa_score.get()).collect();
+        assert_eq!(left, (49_990..50_000).chain(100_000..100_200).collect::<Vec<_>>());
+        let ranged: Vec<u64> = index.iter_range(&rtx, 49_995, 49_997).map(|k| k.unwrap().daa_score.get()).collect();
+        assert_eq!(ranged, vec![49_995, 49_996]);
+    }
 }

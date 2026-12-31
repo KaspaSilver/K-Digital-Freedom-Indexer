@@ -538,6 +538,10 @@ async fn main() -> anyhow::Result<()> {
         sender_lookup_rx,
     );
     info!("start filling processed block cache");
+    // The snapshot is dropped as soon as the cache is filled. Held for the whole run (as it
+    // was), it pinned fjall's GC watermark at startup: compactions kept every version written
+    // since, and one into the last level dropped a tombstone while keeping the value beneath it,
+    // bringing deleted keys back.
     let rtx = tx_keyspace.read_tx();
     let processed_blocks = block_daa_index_partition
         .iter_lt(&rtx, u64::MAX)
@@ -551,6 +555,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .take(3_000_000)
         .collect::<Result<Vec<_>, _>>()?;
+    drop(rtx);
     // Watchdog: a processor thread that ends while the indexer runs (an error, a panic) used to
     // go unnoticed until shutdown, leaving the process up and indexing nothing.
     let (thread_exit_tx, mut thread_exit_rx) = tokio::sync::mpsc::unbounded_channel();
