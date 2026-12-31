@@ -222,6 +222,11 @@ Group push payload types are `group_message` and `group_control`. `group_message
 `blinded_group_id`; both types may include the encrypted payload when it fits the APNs payload cap.
 Always use `tx_id` for deduplication and run the same validation/decryption path as catch-up sync.
 
+Polling `/since` (and recent cursor pages) can return a row again: the server looks 10 seconds back
+for rows indexed late, and when a reply is cut at `limit` inside one block time it sends the rest of
+that block time too, so `latest_block_time` is a clean cut point. Dedupe on `tx_id` (AUDIT_2026-12-31
+#6).
+
 ## Operational note
 
 Update the VictoriaMetrics scrape target from `/metrics` to `/metrics/prometheus` when deploying

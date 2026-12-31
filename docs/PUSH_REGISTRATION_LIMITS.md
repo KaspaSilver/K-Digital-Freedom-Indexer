@@ -50,3 +50,14 @@ add a Status note here with the commit.
 - **Register and update logs** show how many rooms have the bell on, not the list.
 - **A room with over 512 bells on:** each push starts the cut at a place picked by its tx, so it
   isn't always the same devices that are left out.
+
+## Totals (2026-12-31 audit, 9fa9e6f)
+
+Per-token limits let a script register without end, so there are now limits on the whole:
+- At most 200,000 stored registrations (`KACHAT_PUSH_MAX_REGISTRATIONS` to change it). Only a new
+  token is refused, with 503 "push registry is full"; a stored device always keeps registering.
+- 30 new device tokens per client address an hour (429). A stored token is never counted. The client
+  is the last `X-Forwarded-For` hop, which the proxy sets from `CF-Connecting-IP`; IPv6 counts by /64.
+- `/challenge`: 20 per client a minute, and a full nonce store refuses (503) instead of evicting other
+  users' nonces.
+
