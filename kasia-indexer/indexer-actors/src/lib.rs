@@ -168,6 +168,11 @@ pub fn set_watch_only_addresses(addrs: HashSet<AddressPayload>) {
     }
 }
 
+/// Add and remove watch-only addresses (a registration change), without copying the whole set.
+pub fn change_watch_only_addresses(added: &[AddressPayload], removed: &[AddressPayload]) {
+    change_set(&WATCH_ONLY_ADDRESSES, added, removed);
+}
+
 /// Whether no device is watching any owned address — the block processor skips all funds work then.
 pub fn watch_only_is_empty() -> bool {
     WATCH_ONLY_ADDRESSES.read().map(|g| g.is_empty()).unwrap_or(true)
@@ -193,6 +198,11 @@ pub fn set_self_send_addresses(addrs: HashSet<AddressPayload>) {
     if let Ok(mut guard) = SELF_SEND_ADDRESSES.write() {
         *guard = addrs;
     }
+}
+
+/// Add and remove self-send addresses (a registration change), without copying the whole set.
+pub fn change_self_send_addresses(added: &[AddressPayload], removed: &[AddressPayload]) {
+    change_set(&SELF_SEND_ADDRESSES, added, removed);
 }
 
 /// Whether `addr` is a chatting address of a device that watches owned addresses.

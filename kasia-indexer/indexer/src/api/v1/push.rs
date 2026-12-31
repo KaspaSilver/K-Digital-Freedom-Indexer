@@ -59,6 +59,12 @@ pub struct PushApi {
     ring_limiter: Arc<StdMutex<RingLimiter>>,
     /// Registers and updates per device token (`RegistrationLimiter`).
     registration_limiter: Arc<StdMutex<RegistrationLimiter>>,
+    /// New device tokens per client address (`NEW_DEVICES_PER_CLIENT`).
+    new_device_limiter: Arc<StdMutex<RegistrationLimiter>>,
+    /// Challenges per client address (`CHALLENGES_PER_CLIENT`).
+    challenge_limiter: Arc<StdMutex<RegistrationLimiter>>,
+    /// One `/v1/push/stats` count at a time, and its answer for a minute (`get_push_stats`).
+    stats_cache: Arc<tokio::sync::Mutex<Option<(Instant, serde_json::Value)>>>,
     /// Optional shared secret guarding the internal endpoints (env INTERNAL_PUSH_SECRET).
     internal_secret: Option<String>,
     /// §5.10: the node client used to broadcast scheduled posts (the webserver's scheduler relays
@@ -94,6 +100,15 @@ impl PushApi {
             ring_push_tx,
             ring_limiter: Arc::new(StdMutex::new(RingLimiter::default())),
             registration_limiter: Arc::new(StdMutex::new(RegistrationLimiter::default())),
+            new_device_limiter: Arc::new(StdMutex::new(RegistrationLimiter::new(
+                NEW_DEVICES_WINDOW_MS,
+                NEW_DEVICES_PER_CLIENT,
+            ))),
+            challenge_limiter: Arc::new(StdMutex::new(RegistrationLimiter::new(
+                CHALLENGE_WINDOW_MS,
+                CHALLENGES_PER_CLIENT,
+            ))),
+            stats_cache: Arc::new(tokio::sync::Mutex::new(None)),
             internal_secret,
             rpc_client,
         }
@@ -567,15 +582,33 @@ async fn internal_broadcast_push(
     if !state.internal_authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let _ = state.ext_push_tx.try_send(ExtensionPushEvent::Broadcast {
-        channel: payload.channel,
-        sender_address: payload.sender_address,
-        subtitle: payload.subtitle,
-        body: payload.body,
-        tx_id: payload.tx_id,
-        mentioned_addresses: payload.mentioned_addresses,
-    });
-    (StatusCode::OK, "ok")
+    queue_extension_push(
+        &state,
+        ExtensionPushEvent::Broadcast {
+            channel: payload.channel,
+            sender_address: payload.sender_address,
+            subtitle: payload.subtitle,
+            body: payload.body,
+            tx_id: payload.tx_id,
+            mentioned_addresses: payload.mentioned_addresses,
+        },
+    )
+}
+
+/// Hands an internal push to the dispatcher: 200 once queued, 503 when the queue is full (or the
+/// dispatcher is gone), as `ring_call` does, so the caller knows to retry instead of taking a
+/// dropped push for a sent one.
+fn queue_extension_push(state: &PushApi, event: ExtensionPushEvent) -> (StatusCode, &'static str) {
+    match state.ext_push_tx.try_send(event) {
+        Ok(()) => (StatusCode::OK, "ok"),
+        Err(flume::TrySendError::Full(_)) => {
+            warn!("[Push] internal push queue is full; refusing a push");
+            (StatusCode::SERVICE_UNAVAILABLE, "push queue is full, try again")
+        }
+        Err(flume::TrySendError::Disconnected(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "push service is not running")
+        }
+    }
 }
 
 // §5.10: internal relay — the webserver's scheduler POSTs a due, phone-signed transaction here at
@@ -787,18 +820,20 @@ async fn internal_names_push(
     if !state.internal_authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let _ = state.ext_push_tx.try_send(ExtensionPushEvent::Name {
-        to_address: payload.to_address,
-        event: payload.event,
-        name: payload.name,
-        tx_id: payload.tx_id,
-        amount: payload.amount,
-        days: payload.days,
-        title: payload.title,
-        body: payload.body,
-        dedup: payload.dedup,
-    });
-    (StatusCode::OK, "ok")
+    queue_extension_push(
+        &state,
+        ExtensionPushEvent::Name {
+            to_address: payload.to_address,
+            event: payload.event,
+            name: payload.name,
+            tx_id: payload.tx_id,
+            amount: payload.amount,
+            days: payload.days,
+            title: payload.title,
+            body: payload.body,
+            dedup: payload.dedup,
+        },
+    )
 }
 
 async fn internal_kaposts_push(
@@ -809,17 +844,19 @@ async fn internal_kaposts_push(
     if !state.internal_authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let _ = state.ext_push_tx.try_send(ExtensionPushEvent::KaPosts {
-        target_pubkey: payload.target_pubkey,
-        actor_pubkey: payload.actor_pubkey,
-        action: payload.action,
-        kaposts_kind: payload.kaposts_kind,
-        subtitle: payload.subtitle,
-        body: payload.body,
-        post_id: payload.post_id,
-        tx_id: payload.tx_id,
-    });
-    (StatusCode::OK, "ok")
+    queue_extension_push(
+        &state,
+        ExtensionPushEvent::KaPosts {
+            target_pubkey: payload.target_pubkey,
+            actor_pubkey: payload.actor_pubkey,
+            action: payload.action,
+            kaposts_kind: payload.kaposts_kind,
+            subtitle: payload.subtitle,
+            body: payload.body,
+            post_id: payload.post_id,
+            tx_id: payload.tx_id,
+        },
+    )
 }
 
 async fn internal_kaposts_new_post_push(
@@ -844,14 +881,16 @@ async fn internal_kaposts_new_post_push(
     } else {
         payload.tx_id
     };
-    let _ = state.ext_push_tx.try_send(ExtensionPushEvent::KaPostsNewPost {
-        author_pubkey: payload.author_pubkey,
-        subtitle,
-        body: payload.body,
-        post_id,
-        tx_id,
-    });
-    (StatusCode::OK, "ok")
+    queue_extension_push(
+        &state,
+        ExtensionPushEvent::KaPostsNewPost {
+            author_pubkey: payload.author_pubkey,
+            subtitle,
+            body: payload.body,
+            post_id,
+            tx_id,
+        },
+    )
 }
 
 #[derive(Debug, Deserialize, ToSchema, Clone)]
@@ -900,8 +939,20 @@ pub struct ErrorResponse {
 )]
 async fn create_challenge(
     State(state): State<PushApi>,
+    headers: HeaderMap,
 ) -> Result<Json<PushChallengeResponse>, (StatusCode, Json<ErrorResponse>)> {
     let now = unix_time_ms();
+    // Unauthenticated, so bounded per client: one address can hold only a few live nonces, and
+    // a full store refuses new ones instead of evicting nonces other users are about to sign.
+    let client = client_key(&headers);
+    let allowed = state
+        .challenge_limiter
+        .lock()
+        .map(|mut limiter| limiter.allow(&client, now))
+        .unwrap_or(false);
+    if !allowed {
+        return Err(PushApiError::too_many_requests("too many challenges, try again shortly").into_response());
+    }
     let mut nonces = match state.nonces.lock() {
         Ok(guard) => guard,
         Err(_) => {
@@ -914,7 +965,10 @@ async fn create_challenge(
         }
     };
 
-    let (nonce, expires_at_ms) = nonces.issue(now);
+    let Some((nonce, expires_at_ms)) = nonces.issue(now) else {
+        warn!("[Push] nonce store is full; refusing a challenge");
+        return Err(PushApiError::unavailable("too many challenges outstanding, try again shortly").into_response());
+    };
     Ok(Json(PushChallengeResponse {
         nonce,
         issued_at_ms: now,
@@ -1200,13 +1254,14 @@ const GIFT_LOOKUP_RETRY: Duration = Duration::from_secs(30);
 )]
 async fn register_device(
     State(state): State<PushApi>,
+    headers: HeaderMap,
     Json(payload): Json<PushRegistrationRequest>,
 ) -> impl IntoResponse {
-    let dt = &payload.device_token;
-    let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
+    // Nothing here is validated yet: free-form fields are logged cut short and escaped.
+    let token_suffix = token_tail_for_log(&payload.device_token);
     tracing::info!(
         "[Push] register platform={} token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} blocked={} silent={} apns_topic={:?} primary={} auth={}",
-        payload.platform,
+        log_field(&payload.platform, MAX_LOGGED_FIELD_CHARS),
         token_suffix,
         payload.watched_addresses.len(),
         payload.watched_group_ids.as_ref().map(|g| g.len()).unwrap_or(0),
@@ -1219,7 +1274,7 @@ async fn register_device(
         payload.vault_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.blocked_senders.as_ref().map(Vec::len).unwrap_or(0),
         payload.silent_senders.as_ref().map(Vec::len).unwrap_or(0),
-        payload.apns_topic,
+        payload.apns_topic.as_deref().map(|topic| log_field(topic, MAX_LOGGED_FIELD_CHARS)),
         payload.primary_address.is_some(),
         payload.auth.is_some(),
     );
@@ -1244,6 +1299,9 @@ async fn register_device(
             return Err(err.into_response());
         }
     };
+    if let Err(err) = check_new_device_rate(&state, &headers, &payload.device_token).await {
+        return Err(err.into_response());
+    }
 
     let kaposts_notify = resolve_kaposts_notify(
         payload.kaposts_notify,
@@ -1342,10 +1400,10 @@ async fn register_device(
 )]
 async fn update_registration(
     State(state): State<PushApi>,
+    headers: HeaderMap,
     Json(payload): Json<PushUpdateRequest>,
 ) -> impl IntoResponse {
-    let dt = &payload.device_token;
-    let token_suffix = dt.get(dt.len().saturating_sub(10)..).unwrap_or(dt.as_str());
+    let token_suffix = token_tail_for_log(&payload.device_token);
     // apns_topic is the requested one; a topic not in APNS_ALLOWED_TOPICS is dropped on store.
     tracing::info!(
         "[Push] update token=...{} watched={} groups={} bcast_channels={} kaposts_pubkey={} kaposts_watch_authors={} watch_only={} gifts={} pots={} vaults={} blocked={} silent={} apns_topic={:?} primary={} auth={}",
@@ -1361,7 +1419,7 @@ async fn update_registration(
         payload.vault_addresses.as_ref().map(Vec::len).unwrap_or(0),
         payload.blocked_senders.as_ref().map(Vec::len).unwrap_or(0),
         payload.silent_senders.as_ref().map(Vec::len).unwrap_or(0),
-        payload.apns_topic,
+        payload.apns_topic.as_deref().map(|topic| log_field(topic, MAX_LOGGED_FIELD_CHARS)),
         payload.primary_address.is_some(),
         payload.auth.is_some(),
     );
@@ -1386,6 +1444,9 @@ async fn update_registration(
             return Err(err.into_response());
         }
     };
+    if let Err(err) = check_new_device_rate(&state, &headers, &payload.device_token).await {
+        return Err(err.into_response());
+    }
 
     let kaposts_notify = resolve_kaposts_notify(
         payload.kaposts_notify,
@@ -2437,23 +2498,51 @@ impl RingLimiter {
 
 /// Registers and updates per device token in a sliding minute. An app registers on launch and
 /// updates when a setting changes; this is well above that and bounds what one token can make
-/// the single registry thread do. (Not per client IP: this router is served without the peer
-/// address, and a forwarded header is whatever the caller wrote.)
+/// the single registry thread do.
 const REGISTRATION_WINDOW_MS: u64 = 60_000;
 const MAX_REGISTRATIONS_PER_TOKEN: usize = 30;
+/// New device tokens (a token with no stored registration) per client address in a sliding
+/// hour. The per-token limit gives every fresh random token its own allowance; this one does not.
+/// A phone registers a new token on install or when its push service rotates it, so even many
+/// people behind one carrier address stay well under it.
+const NEW_DEVICES_WINDOW_MS: u64 = 60 * 60 * 1000;
+const NEW_DEVICES_PER_CLIENT: usize = 30;
+/// Challenges per client address in a sliding nonce lifetime: a few sign-ins at once, not a
+/// flood that fills the nonce store.
+const CHALLENGE_WINDOW_MS: u64 = NONCE_TTL_MS;
+const CHALLENGES_PER_CLIENT: usize = 20;
 
-#[derive(Default)]
+/// Calls per key in a sliding window (`window_ms`, at most `max`): per device token, or per
+/// client address (`client_key`).
 struct RegistrationLimiter {
     by_token: HashMap<String, VecDeque<u64>>,
     pruned_at_ms: u64,
+    window_ms: u64,
+    max: usize,
+}
+
+impl Default for RegistrationLimiter {
+    /// The per-token register and update limit.
+    fn default() -> Self {
+        Self::new(REGISTRATION_WINDOW_MS, MAX_REGISTRATIONS_PER_TOKEN)
+    }
 }
 
 impl RegistrationLimiter {
-    /// Counts the call and returns true, or returns false (and counts nothing) when the token is
-    /// at its limit. Once a window, tokens with no call left in it are forgotten.
+    fn new(window_ms: u64, max: usize) -> Self {
+        Self {
+            by_token: HashMap::new(),
+            pruned_at_ms: 0,
+            window_ms,
+            max,
+        }
+    }
+
+    /// Counts the call and returns true, or returns false (and counts nothing) when the key is
+    /// at its limit. Once a window, keys with no call left in it are forgotten.
     fn allow(&mut self, token: &str, now_ms: u64) -> bool {
-        let cutoff = now_ms.saturating_sub(REGISTRATION_WINDOW_MS);
-        if now_ms.saturating_sub(self.pruned_at_ms) >= REGISTRATION_WINDOW_MS {
+        let cutoff = now_ms.saturating_sub(self.window_ms);
+        if now_ms.saturating_sub(self.pruned_at_ms) >= self.window_ms {
             self.by_token
                 .retain(|_, times| times.back().is_some_and(|&t| t > cutoff));
             self.pruned_at_ms = now_ms;
@@ -2462,12 +2551,95 @@ impl RegistrationLimiter {
         while times.front().is_some_and(|&t| t <= cutoff) {
             times.pop_front();
         }
-        if times.len() >= MAX_REGISTRATIONS_PER_TOKEN {
+        if times.len() >= self.max {
             return false;
         }
         times.push_back(now_ms);
         true
     }
+}
+
+/// The client a request is counted against. The service sits behind nginx, which takes the real
+/// client address from Cloudflare (`real_ip_header CF-Connecting-IP`) and appends it to
+/// X-Forwarded-For, so the LAST hop is the client; earlier hops are whatever the caller wrote and
+/// are never used. X-Real-IP (also set by nginx) only when there is no X-Forwarded-For. IPv6 is
+/// counted by its /64, the block one subscriber is usually given. A request with neither header
+/// did not come through the proxy; all such requests share one key.
+fn client_key(headers: &HeaderMap) -> String {
+    let last_hop = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .last()
+        .and_then(|value| value.split(',').next_back())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        });
+    let Some(ip) = last_hop.and_then(|hop| hop.trim().parse::<std::net::IpAddr>().ok()) else {
+        return "unproxied".to_string();
+    };
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => {
+            std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1)).to_string()
+        }
+        v4 => v4.to_string(),
+    }
+}
+
+/// A new device token is counted against its client (`NEW_DEVICES_PER_CLIENT`); a stored one,
+/// re-registering or updating, is not, so existing devices are never held back by it.
+async fn check_new_device_rate(
+    state: &PushApi,
+    headers: &HeaderMap,
+    device_token: &str,
+) -> Result<(), PushApiError> {
+    let Ok(token) = normalize_device_token(device_token) else {
+        return Ok(());
+    };
+    let stored = state
+        .registry
+        .is_registered(token)
+        .await
+        .map_err(|_| PushApiError::internal("failed to look up device registration"))?;
+    if stored {
+        return Ok(());
+    }
+    let allowed = state
+        .new_device_limiter
+        .lock()
+        .map_err(|_| PushApiError::internal("failed to lock registration limiter"))?
+        .allow(&client_key(headers), unix_time_ms());
+    if allowed {
+        Ok(())
+    } else {
+        Err(PushApiError::too_many_requests(
+            "too many new devices registered from this network, try again later",
+        ))
+    }
+}
+
+/// Free-form request fields (`platform`, `apns_topic`) are logged at most this long.
+const MAX_LOGGED_FIELD_CHARS: usize = 64;
+
+/// The last 10 characters of a device token as sent, for a log line (escaped like `log_field`).
+fn token_tail_for_log(token: &str) -> String {
+    let count = token.chars().count();
+    let tail: String = token.chars().skip(count.saturating_sub(10)).collect();
+    log_field(&tail, 10)
+}
+
+/// A request field for a log line: at most `max` characters, control characters (newlines)
+/// escaped, so an unvalidated field can neither flood the log nor forge a line in it.
+fn log_field(value: &str, max: usize) -> String {
+    let mut out: String = value.chars().take(max).flat_map(char::escape_debug).collect();
+    if value.chars().nth(max).is_some() {
+        out.push('…');
+    }
+    out
 }
 
 #[derive(Default)]
@@ -2477,8 +2649,13 @@ struct NonceStore {
 }
 
 impl NonceStore {
-    fn issue(&mut self, now_ms: u64) -> (String, u64) {
+    /// A new nonce and its expiry, or None when `MAX_NONCE_STORE_ENTRIES` live ones are held.
+    /// The oldest are not evicted to make room: they belong to users signing right now.
+    fn issue(&mut self, now_ms: u64) -> Option<(String, u64)> {
         self.prune_expired(now_ms);
+        if self.expiries_by_nonce.len() >= MAX_NONCE_STORE_ENTRIES {
+            return None;
+        }
 
         let expires_at_ms = now_ms.saturating_add(NONCE_TTL_MS);
         let mut nonce = random_nonce_hex();
@@ -2489,14 +2666,7 @@ impl NonceStore {
         self.expiries_by_nonce.insert(nonce.clone(), expires_at_ms);
         self.expiry_order.push_back((expires_at_ms, nonce.clone()));
 
-        while self.expiries_by_nonce.len() > MAX_NONCE_STORE_ENTRIES {
-            let Some((_expiry, oldest_nonce)) = self.expiry_order.pop_front() else {
-                break;
-            };
-            self.expiries_by_nonce.remove(&oldest_nonce);
-        }
-
-        (nonce, expires_at_ms)
+        Some((nonce, expires_at_ms))
     }
 
     fn consume(&mut self, nonce: &str, now_ms: u64) -> Result<u64, PushApiError> {
@@ -2553,6 +2723,8 @@ fn status_code_for_push_error(err: &anyhow::Error) -> StatusCode {
         StatusCode::UNAUTHORIZED
     } else if message.contains("push registry actor") {
         StatusCode::INTERNAL_SERVER_ERROR
+    } else if message.contains("push registry is full") {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_REQUEST
     }
@@ -2567,23 +2739,17 @@ fn status_code_for_push_error(err: &anyhow::Error) -> StatusCode {
 /// the answer is kept for a minute and that walk happens at most once a minute however often the
 /// route is called.
 async fn get_push_stats(State(state): State<PushApi>) -> impl IntoResponse {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>> =
-        std::sync::OnceLock::new();
-    const TTL: std::time::Duration = std::time::Duration::from_secs(60);
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some(v) = cache
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().filter(|(at, _)| at.elapsed() < TTL).map(|(_, v)| v.clone()))
-    {
-        return (StatusCode::OK, Json(v)).into_response();
+    const TTL: Duration = Duration::from_secs(60);
+    // Held across the count: while one request counts, the others wait here and then read its
+    // answer, instead of each running its own walk of the registry (single flight).
+    let mut cache = state.stats_cache.lock().await;
+    if let Some((_, v)) = cache.as_ref().filter(|(at, _)| at.elapsed() < TTL) {
+        return (StatusCode::OK, Json(v.clone())).into_response();
     }
     match state.registry.stats().await {
         Ok(stats) => {
             let v = serde_json::to_value(&stats).unwrap_or(serde_json::Value::Null);
-            if let Ok(mut g) = cache.lock() {
-                *g = Some((std::time::Instant::now(), v.clone()));
-            }
+            *cache = Some((Instant::now(), v.clone()));
             (StatusCode::OK, Json(v)).into_response()
         }
         Err(err) => (
@@ -2836,7 +3002,7 @@ mod tests {
     fn nonce_store_enforces_single_use_and_ttl() {
         let mut store = NonceStore::default();
         let now = 1_000;
-        let (nonce, expires_at_ms) = store.issue(now);
+        let (nonce, expires_at_ms) = store.issue(now).expect("room for a nonce");
 
         assert_eq!(
             store
@@ -2846,12 +3012,94 @@ mod tests {
         );
         assert!(store.consume(&nonce, now + 2).is_err());
 
-        let (expired_nonce, _) = store.issue(now);
+        let (expired_nonce, _) = store.issue(now).expect("room for a nonce");
         assert!(
             store
                 .consume(&expired_nonce, now + NONCE_TTL_MS + 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_full_nonce_store_refuses_new_nonces_and_keeps_the_issued_ones() {
+        let mut store = NonceStore::default();
+        let now = 5_000;
+        let (first, _) = store.issue(now).expect("room for a nonce");
+        for _ in 1..MAX_NONCE_STORE_ENTRIES {
+            store.issue(now).expect("room for a nonce");
+        }
+        // A flood can no longer push out a nonce someone is about to sign with.
+        assert!(store.issue(now + 1).is_none());
+        assert!(store.consume(&first, now + 2).is_ok());
+        // Using one makes room again, and expiry frees the rest.
+        assert!(store.issue(now + 3).is_some());
+        assert!(store.issue(now + NONCE_TTL_MS + 1).is_some());
+        // Only the two issued after the flood are still live.
+        assert_eq!(store.expiries_by_nonce.len(), 2);
+    }
+
+    #[test]
+    fn the_client_is_the_last_forwarded_hop() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.append(*name, value.parse().unwrap());
+            }
+            map
+        };
+        // nginx appends the real client (from CF-Connecting-IP) last; earlier hops are forged.
+        assert_eq!(client_key(&headers(&[("x-forwarded-for", "6.6.6.6, 203.0.113.7")])), "203.0.113.7");
+        assert_eq!(
+            client_key(&headers(&[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", "203.0.113.8")])),
+            "203.0.113.8"
+        );
+        assert_eq!(
+            client_key(&headers(&[("x-real-ip", "6.6.6.6"), ("x-forwarded-for", "203.0.113.9")])),
+            "203.0.113.9"
+        );
+        assert_eq!(client_key(&headers(&[("x-real-ip", "198.51.100.4")])), "198.51.100.4");
+        // One IPv6 subscriber is one /64; a mapped IPv4 address is that address.
+        assert_eq!(
+            client_key(&headers(&[("x-forwarded-for", "2001:db8:1:2:aaaa::1")])),
+            client_key(&headers(&[("x-forwarded-for", "2001:db8:1:2:bbbb::9")]))
+        );
+        assert_eq!(client_key(&headers(&[("x-forwarded-for", "::ffff:192.0.2.1")])), "192.0.2.1");
+        assert_eq!(client_key(&headers(&[])), "unproxied");
+        assert_eq!(client_key(&headers(&[("x-forwarded-for", "junk")])), "unproxied");
+    }
+
+    #[test]
+    fn new_devices_and_challenges_are_limited_per_client() {
+        let mut limiter = RegistrationLimiter::new(NEW_DEVICES_WINDOW_MS, NEW_DEVICES_PER_CLIENT);
+        let start = 10_000_000;
+        for i in 0..NEW_DEVICES_PER_CLIENT {
+            assert!(limiter.allow("203.0.113.7", start + i as u64));
+        }
+        assert!(!limiter.allow("203.0.113.7", start + 1_000));
+        assert!(limiter.allow("203.0.113.8", start + 1_000));
+        assert!(limiter.allow("203.0.113.7", start + NEW_DEVICES_WINDOW_MS + 1));
+
+        let mut challenges = RegistrationLimiter::new(CHALLENGE_WINDOW_MS, CHALLENGES_PER_CLIENT);
+        for _ in 0..CHALLENGES_PER_CLIENT {
+            assert!(challenges.allow("203.0.113.7", start));
+        }
+        assert!(!challenges.allow("203.0.113.7", start + 1));
+    }
+
+    #[test]
+    fn logged_fields_are_cut_and_escaped() {
+        assert_eq!(log_field("ios", 64), "ios");
+        // A newline can't start a forged line.
+        assert_eq!(log_field("ios\n[Push] forged", 64), "ios\\n[Push] forged");
+        let long = "a".repeat(512 * 1024);
+        assert_eq!(log_field(&long, 64), format!("{}…", "a".repeat(64)));
+        assert_eq!(token_tail_for_log(&format!("{}\nzz", "é".repeat(20))), "ééééééé\\nzz");
+    }
+
+    #[test]
+    fn a_full_registry_is_a_503() {
+        let err = anyhow::anyhow!("push registry is full: no new device can be registered now, try again later");
+        assert_eq!(status_code_for_push_error(&err), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

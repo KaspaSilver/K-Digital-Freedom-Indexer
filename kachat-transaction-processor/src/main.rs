@@ -5,6 +5,7 @@ mod bcast_sender;
 mod config;
 mod database;
 mod hashtag_extractor;
+mod health;
 mod k_protocol;
 mod listener;
 mod push_notify;
@@ -13,6 +14,7 @@ mod reindex;
 mod tips;
 mod word_filter;
 mod transaction_reindex_service;
+mod tx_retry;
 mod worker;
 
 use anyhow::Result;
@@ -24,7 +26,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use config::AppConfig;
 use database::{KDbClient, create_pool};
 use listener::NotificationListener;
-use queue::NotificationQueue;
+use queue::SharedQueue;
 use worker::WorkerPool;
 
 #[derive(Parser, Debug)]
@@ -232,39 +234,56 @@ async fn max_id(pool: &database::DbPool, table: &str) -> Option<i64> {
 /// only picks candidates with cheap tests on the text as stored; the room gates' own tests
 /// (`carries_image`, `has_kasanova_link` on `gate_texts`), which read a JSON message's strings
 /// decoded, decide, so the cleanup removes what the gates refuse and a JSON escape doesn't hide
-/// a link from it. KaPlay's rooms are left alone. Returns (pictures, links) removed.
+/// a link from it. KaPlay's rooms are left alone. Read a page of `CLEAN_ROOMS_PAGE` candidates
+/// at a time, by id: the first pass of a start reads every stored row, and fetching every
+/// candidate at once (voice notes up to 1 MB each) held them all in memory. Returns (pictures,
+/// links) removed.
 async fn clean_rooms(pool: &database::DbPool, after: i64) -> Result<(u64, u64), sqlx::Error> {
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, content FROM kachat_broadcasts \
-         WHERE id > $1 AND channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
-           AND (content ILIKE '%image%' OR content ILIKE '%kasanova%' OR strpos(content, $2) > 0 \
-                OR replace(content, '\\/', '/') ~ $3)",
-    )
-    .bind(after)
-    .bind("\\u")
-    .bind(k_protocol::IMAGE_MARKER_PATTERN)
-    .fetch_all(pool)
-    .await?;
-    let (mut pictures, mut links) = (Vec::new(), Vec::new());
-    for (id, content) in rows {
-        if k_protocol::carries_image(&content) {
-            pictures.push(id);
-        } else if k_protocol::gate_texts(&content).iter().any(|text| k_protocol::has_kasanova_link(text)) {
-            links.push(id);
-        }
-    }
     let mut removed = (0, 0);
-    for (ids, count) in [(&pictures, &mut removed.0), (&links, &mut removed.1)] {
-        if !ids.is_empty() {
-            *count = sqlx::query("DELETE FROM kachat_broadcasts WHERE id = ANY($1)")
-                .bind(ids)
-                .execute(pool)
-                .await?
-                .rows_affected();
+    let mut from = after;
+    loop {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, content FROM kachat_broadcasts \
+             WHERE id > $1 AND channel NOT IN ('chess-arena', 'chess-bots', 'kplay-arcade') \
+               AND (content ILIKE '%image%' OR content ILIKE '%kasanova%' OR strpos(content, $2) > 0 \
+                    OR replace(content, '\\/', '/') ~ $3) \
+             ORDER BY id LIMIT $4",
+        )
+        .bind(from)
+        .bind("\\u")
+        .bind(k_protocol::IMAGE_MARKER_PATTERN)
+        .bind(CLEAN_ROOMS_PAGE)
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = rows.last().map(|(id, _)| *id) else { break };
+        let full_page = rows.len() as i64 == CLEAN_ROOMS_PAGE;
+        let (mut pictures, mut links) = (Vec::new(), Vec::new());
+        for (id, content) in rows {
+            if k_protocol::carries_image(&content) {
+                pictures.push(id);
+            } else if k_protocol::gate_texts(&content).iter().any(|text| k_protocol::has_kasanova_link(text)) {
+                links.push(id);
+            }
         }
+        for (ids, count) in [(&pictures, &mut removed.0), (&links, &mut removed.1)] {
+            if !ids.is_empty() {
+                *count += sqlx::query("DELETE FROM kachat_broadcasts WHERE id = ANY($1)")
+                    .bind(ids)
+                    .execute(pool)
+                    .await?
+                    .rows_affected();
+            }
+        }
+        if !full_page {
+            break;
+        }
+        from = last;
     }
     Ok(removed)
 }
+
+/// Candidate room messages `clean_rooms` reads at a time.
+const CLEAN_ROOMS_PAGE: i64 = 200;
 
 /// Posts with `id > after` whose text links to kasanova or is a KasanovaGames result (the tag or the v2 signature), deleted and
 /// tombstoned so a reindex never stores them again. What hangs off them goes with them: polls, poll votes, votes and the
@@ -310,7 +329,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     // Load configuration from CLI arguments only
-    let config = AppConfig::from_args(&args);
+    let config = AppConfig::from_args(&args)?;
     crate::push_notify::set_network(&config.network);
     crate::bcast_sender::init(args.node_url.clone());
     info!(
@@ -336,7 +355,7 @@ async fn main() -> Result<()> {
     );
 
     // Initialize database following Simply Kaspa Indexer pattern
-    let database = KDbClient::new(db_pool);
+    let database = KDbClient::new(db_pool).with_channel(&config.processing.channel_name);
 
     if args.initialize_db {
         info!("Initializing database");
@@ -355,14 +374,14 @@ async fn main() -> Result<()> {
 
     let (notification_sender, notification_receiver) = mpsc::unbounded_channel();
 
-    let (mut notification_queue, worker_receivers) =
-        NotificationQueue::new(notification_receiver, config.workers.count);
-
-    // The startup catch-up feeds the same queue the LISTEN channel does.
+    // One queue every worker takes from (queue.rs). The catch-ups, the reindex and the retries
+    // feed the same queue the LISTEN channel does.
+    let work_queue = SharedQueue::new(notification_receiver);
     let catch_up_sender = notification_sender.clone();
-    let notification_listener = NotificationListener::new(config.clone(), notification_sender);
-
-    let worker_pool = WorkerPool::new(worker_receivers, database.pool().clone(), config.clone());
+    let retry_sender = notification_sender.clone();
+    let worker_pool = WorkerPool::new(work_queue, notification_sender.clone(), database.pool().clone(), config.clone());
+    let notification_listener =
+        NotificationListener::new(config.clone(), notification_sender, database.pool().clone());
 
     info!("Starting all components...");
 
@@ -374,21 +393,32 @@ async fn main() -> Result<()> {
     });
 
     // Liveness heartbeat: write the current time to k_vars every 30s so the admin dashboard
-    // can show per-service health for the processor (which it can't probe over HTTP).
+    // can show per-service health for the processor (which it can't probe over HTTP). Written
+    // only while the listener hears its own ping and no worker is stuck (health.rs): a wedged
+    // processor shows as down instead of healthy.
+    health::started(bcast_pending::now_ms());
     let heartbeat_pool = database.pool().clone();
+    let heartbeat_channel = config.processing.channel_name.clone();
     let _heartbeat_handle = tokio::spawn(async move {
         loop {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let _ = sqlx::query(
-                "INSERT INTO k_vars (key, value) VALUES ('processor_heartbeat', $1) \
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            )
-            .bind(now_ms.to_string())
-            .execute(&heartbeat_pool)
-            .await;
+            let _ = sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(&heartbeat_channel)
+                .bind(health::PING)
+                .execute(&heartbeat_pool)
+                .await;
+            let now_ms = bcast_pending::now_ms();
+            match health::problem(now_ms) {
+                None => {
+                    let _ = sqlx::query(
+                        "INSERT INTO k_vars (key, value) VALUES ('processor_heartbeat', $1) \
+                         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    )
+                    .bind(now_ms.to_string())
+                    .execute(&heartbeat_pool)
+                    .await;
+                }
+                Some(problem) => warn!("Heartbeat not written: {problem}"),
+            }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
@@ -424,14 +454,24 @@ async fn main() -> Result<()> {
     let pending_pool = database.pool().clone();
     let _bcast_pending_handle = tokio::spawn(bcast_pending::run(pending_pool));
 
-    // Missed KaPosts: a reindex of the node's blocks on request (the panel's Indexer tab), and
-    // once at start whatever landed in the last hour while nothing was listening (reindex.rs).
+    // Missed KaPosts: a reindex of the node's blocks on request (the panel's Indexer tab). What
+    // landed while nothing was listening is caught up by the listener each time LISTEN is active
+    // (listener.rs), and every few minutes here, for a notification lost any other way
+    // (reindex.rs `catch_up`).
     let reindex_sender = catch_up_sender.clone();
     let _reindex_handle = tokio::spawn(reindex::run(database.pool().clone(), reindex_sender));
     let catch_up_pool = database.pool().clone();
     let _catch_up_handle = tokio::spawn(async move {
-        reindex::startup_catch_up(&catch_up_pool, catch_up_sender).await;
+        loop {
+            tokio::time::sleep(reindex::PERIODIC_EVERY).await;
+            reindex::prune_seen(bcast_pending::now_ms());
+            reindex::catch_up(&catch_up_pool, catch_up_sender.clone(), reindex::CatchUp::Periodic).await;
+        }
     });
+
+    // Transactions parked for a later try: a database error, or a vote, edit, poll vote or tip
+    // that came before its target (tx_retry.rs).
+    let _retry_handle = tokio::spawn(tx_retry::run(database.pool().clone(), retry_sender));
 
     // Room clean-up, at start and then hourly. Detached: it loops forever and only stops at
     // process exit. Room messages are kept for good, like posts (ROOM_HISTORY_FOREVER.md);
@@ -526,10 +566,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    let queue_handle = tokio::spawn(async move {
-        notification_queue.start().await;
-    });
-
     let worker_handle = tokio::spawn(async move {
         worker_pool.start().await;
     });
@@ -546,9 +582,6 @@ async fn main() -> Result<()> {
         }
         _ = listener_handle => {
             error!("Notification listener stopped unexpectedly");
-        }
-        _ = queue_handle => {
-            error!("Notification queue stopped unexpectedly");
         }
         _ = worker_handle => {
             error!("Worker pool stopped unexpectedly");

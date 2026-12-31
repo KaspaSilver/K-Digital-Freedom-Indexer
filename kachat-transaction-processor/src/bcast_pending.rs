@@ -4,8 +4,11 @@
 //! `process_broadcast` asks the node who spent input 0 (bcast_sender.rs). When that stays
 //! `Unknown` (tx not accepted yet, node restarting, wRPC reconnecting, processor just
 //! started), the broadcast is parked in `kachat_bcast_pending` instead of being dropped.
-//! One background task retries it with backoff, and only while the node is connected, so an
-//! outage does not use up attempts. A broadcast is given up only after at least
+//! The worker asks the node once and parks it at once: it used to retry inline for up to 12 s
+//! (a tip up to 10 s), holding the worker. One background task retries it, every second for the
+//! first `FAST_ATTEMPTS` tries (a tx is usually accepted a few seconds after the block holding
+//! it), then with backoff, several rows at a time (`PARALLEL`) so one slow lookup does not hold up
+//! the rest, and only while the node is connected, so an outage does not use up attempts. A broadcast is given up only after at least
 //! `RETRY_FOR_MS` (the ingest's 1 h retention) and `MIN_ATTEMPTS` connected lookups; that
 //! final drop is logged at WARN with a running count. `Forged` stays final at once.
 //!
@@ -20,6 +23,7 @@
 use crate::database::{DbPool, Transaction};
 use crate::k_protocol::{BcastOutcome, KProtocolProcessor};
 use anyhow::Result;
+use futures::StreamExt;
 use sqlx::Row;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -27,11 +31,20 @@ use tracing::{debug, error, info, warn};
 
 /// Keep retrying for at least this long after a broadcast is first queued (ms).
 pub const RETRY_FOR_MS: i64 = 3_600_000;
+/// The first tries come this soon after one another: a just-included tx is usually accepted
+/// within seconds, and a room message should not wait longer than that.
+const FAST_ATTEMPTS: i32 = 12;
+const FAST_BACKOFF_MS: i64 = 1_000;
 /// ...and for at least this many connected lookups, so a long outage still gets real tries.
-const MIN_ATTEMPTS: i32 = 10;
-/// First retry delay; doubles per attempt up to `MAX_BACKOFF_MS`.
+const MIN_ATTEMPTS: i32 = FAST_ATTEMPTS + 10;
+/// The retry delay after the fast tries; doubles per attempt up to `MAX_BACKOFF_MS`.
 const FIRST_BACKOFF_MS: i64 = 5_000;
 const MAX_BACKOFF_MS: i64 = 300_000;
+/// Rows looked up at the same time.
+const PARALLEL: usize = 8;
+
+/// Wakes the retry loop when a row is parked, so its first retry is not late.
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// A retry that saves a broadcast older than this sends no push (it is history by then).
 pub const PUSH_MAX_AGE_MS: i64 = 300_000;
 /// Rows taken per pass.
@@ -51,7 +64,10 @@ pub fn now_ms() -> i64 {
 
 /// Delay before the next try after `attempts` failed ones.
 fn backoff_ms(attempts: i32) -> i64 {
-    (FIRST_BACKOFF_MS << attempts.clamp(0, 16)).min(MAX_BACKOFF_MS)
+    if attempts < FAST_ATTEMPTS {
+        return FAST_BACKOFF_MS;
+    }
+    (FIRST_BACKOFF_MS << (attempts - FAST_ATTEMPTS).clamp(0, 16)).min(MAX_BACKOFF_MS)
 }
 
 /// Give up only when both the time and the attempt floor are reached.
@@ -85,9 +101,10 @@ pub async fn enqueue(
     .bind(block_hash)
     .bind(block_time)
     .bind(now)
-    .bind(now + FIRST_BACKOFF_MS)
+    .bind(now + FAST_BACKOFF_MS)
     .execute(pool)
     .await?;
+    WAKE.notify_one();
     Ok(())
 }
 
@@ -146,9 +163,9 @@ pub async fn run(pool: DbPool) {
         Ok(n) => info!("Pending retry: queued {n} unstored broadcast(s) and tip(s) from the last hour"),
         Err(e) => error!("Broadcast sender retry: startup sweep failed: {e}"),
     }
-    // Let the feature-flag / channel-list refresher (main.rs, every 15 s) load once first, so a
-    // retry is judged against the configured channels rather than the defaults.
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    // No wait for the feature-flag / channel-list refresher: main.rs runs its first refresh to
+    // completion before this starts, so a retry is judged against the configured channels. (It
+    // waited 20 s here, which held back every room message parked at a start.)
 
     let processor = KProtocolProcessor::new(pool.clone());
     loop {
@@ -174,71 +191,77 @@ pub async fn run(pool: DbPool) {
             }
         };
         if rows.is_empty() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), WAKE.notified()).await;
             continue;
         }
-        for row in rows {
-            let id: Vec<u8> = row.get("transaction_id");
-            let payload: Vec<u8> = row.get("payload");
-            let block_hash: Vec<u8> = row.get("block_hash");
-            let first_seen: i64 = row.get("first_seen");
-            let attempts: i32 = row.get("attempts");
-            let tx = Transaction {
-                transaction_id: hex::encode(&id),
-                payload: Some(hex::encode(&payload)),
-                block_time: Some(row.get("block_time")),
-                recovered: false,
-            };
-            let is_tip = payload.starts_with(TIP_PREFIX);
-            let outcome = if is_tip {
-                processor.retry_tip(&tx, &block_hash).await
-            } else {
-                processor.retry_broadcast(&tx, &block_hash).await
-            };
-            if let Err(e) = &outcome {
-                debug!("Broadcast {} retry failed: {e}", tx.transaction_id);
-            }
-            if matches!(outcome, Ok(BcastOutcome::Done)) {
-                let _ = sqlx::query("DELETE FROM kachat_bcast_pending WHERE transaction_id = $1")
-                    .bind(&id)
-                    .execute(&pool)
-                    .await;
-                continue;
-            }
-            // Lost the node mid-lookup: not a real attempt; leave the row and wait.
-            if !crate::bcast_sender::is_connected() {
-                break;
-            }
-            let attempts = attempts + 1;
-            let now = now_ms();
-            if exhausted(first_seen, attempts, now) {
-                if is_tip {
-                    let n = FINAL_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
-                    error!(
-                        "Tip {} dropped for good: outputs not read after {attempts} lookups over an hour ({n} final drop(s) since start)",
-                        tx.transaction_id
-                    );
-                } else {
-                    note_final_drop(
-                        &tx.transaction_id,
-                        &format!("input 0's address not resolved after {attempts} lookups over an hour"),
-                    );
-                }
-                let _ = sqlx::query("DELETE FROM kachat_bcast_pending WHERE transaction_id = $1")
-                    .bind(&id)
-                    .execute(&pool)
-                    .await;
-            } else {
-                let _ = sqlx::query(
-                    "UPDATE kachat_bcast_pending SET attempts = $2, next_at = $3 WHERE transaction_id = $1",
-                )
-                .bind(&id)
-                .bind(attempts)
-                .bind(now + backoff_ms(attempts))
-                .execute(&pool)
-                .await;
-            }
+        futures::stream::iter(rows)
+            .for_each_concurrent(PARALLEL, |row| retry_row(&pool, &processor, row))
+            .await;
+    }
+}
+
+/// One pending row: looked up, then removed (done or given up) or scheduled again.
+async fn retry_row(pool: &DbPool, processor: &KProtocolProcessor, row: sqlx::postgres::PgRow) {
+    let id: Vec<u8> = row.get("transaction_id");
+    let payload: Vec<u8> = row.get("payload");
+    let block_hash: Vec<u8> = row.get("block_hash");
+    let first_seen: i64 = row.get("first_seen");
+    let attempts: i32 = row.get("attempts");
+    let tx = Transaction {
+        transaction_id: hex::encode(&id),
+        payload: Some(hex::encode(&payload)),
+        block_time: Some(row.get("block_time")),
+        block_hash: Some(block_hash.clone()),
+        ..Default::default()
+    };
+    let is_tip = payload.starts_with(TIP_PREFIX);
+    let outcome = if is_tip {
+        processor.retry_tip(&tx, &block_hash).await
+    } else {
+        processor.retry_broadcast(&tx, &block_hash).await
+    };
+    if let Err(e) = &outcome {
+        debug!("Broadcast {} retry failed: {e}", tx.transaction_id);
+    }
+    if matches!(outcome, Ok(BcastOutcome::Done)) {
+        let _ = sqlx::query("DELETE FROM kachat_bcast_pending WHERE transaction_id = $1")
+            .bind(&id)
+            .execute(pool)
+            .await;
+        return;
+    }
+    // Lost the node mid-lookup: not a real attempt; leave the row and wait.
+    if !crate::bcast_sender::is_connected() {
+        return;
+    }
+    let attempts = attempts + 1;
+    let now = now_ms();
+    if exhausted(first_seen, attempts, now) {
+        if is_tip {
+            let n = FINAL_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+            error!(
+                "Tip {} dropped for good: not accepted (or its outputs not read) after {attempts} lookups over an hour ({n} final drop(s) since start)",
+                tx.transaction_id
+            );
+        } else {
+            note_final_drop(
+                &tx.transaction_id,
+                &format!("input 0's address not resolved after {attempts} lookups over an hour"),
+            );
         }
+        let _ = sqlx::query("DELETE FROM kachat_bcast_pending WHERE transaction_id = $1")
+            .bind(&id)
+            .execute(pool)
+            .await;
+    } else {
+        let _ = sqlx::query(
+            "UPDATE kachat_bcast_pending SET attempts = $2, next_at = $3 WHERE transaction_id = $1",
+        )
+        .bind(&id)
+        .bind(attempts)
+        .bind(now + backoff_ms(attempts))
+        .execute(pool)
+        .await;
     }
 }
 
@@ -247,12 +270,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_doubles_then_caps() {
-        assert_eq!(backoff_ms(0), 5_000);
-        assert_eq!(backoff_ms(1), 10_000);
-        assert_eq!(backoff_ms(5), 160_000);
-        assert_eq!(backoff_ms(6), MAX_BACKOFF_MS);
-        assert_eq!(backoff_ms(40), MAX_BACKOFF_MS);
+    fn backoff_is_fast_first_then_doubles_then_caps() {
+        assert_eq!(backoff_ms(0), 1_000);
+        assert_eq!(backoff_ms(FAST_ATTEMPTS - 1), 1_000);
+        assert_eq!(backoff_ms(FAST_ATTEMPTS), 5_000);
+        assert_eq!(backoff_ms(FAST_ATTEMPTS + 1), 10_000);
+        assert_eq!(backoff_ms(FAST_ATTEMPTS + 5), 160_000);
+        assert_eq!(backoff_ms(FAST_ATTEMPTS + 6), MAX_BACKOFF_MS);
+        assert_eq!(backoff_ms(400), MAX_BACKOFF_MS);
     }
 
     #[test]

@@ -338,6 +338,74 @@ impl TxIDToAcceptancePartition {
         Ok(())
     }
 
+    /// Up to `limit` records after `after` (from the start when None), committed state, in key
+    /// order: what the periodic processor's sweep looks at.
+    pub fn records_after(
+        &self,
+        after: Option<&AcceptanceKey>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AcceptanceRecord>> {
+        use std::ops::Bound;
+        let start = match after {
+            Some(after) => Bound::Excluded(after.as_bytes().to_vec()),
+            None => Bound::Unbounded,
+        };
+        let mut out = Vec::new();
+        for kv in self
+            .0
+            .inner()
+            .range::<Vec<u8>, _>((start, Bound::Unbounded))
+            .take(limit)
+        {
+            let (k, v) = kv?;
+            let key = AcceptanceKey::read_from_bytes(k.as_ref())
+                .map_err(|_| anyhow::anyhow!("db corrupted, failed to read acceptance key"))?;
+            let (header, rest) = AcceptanceValueHeader::read_from_prefix(v.as_ref())
+                .map_err(|_| anyhow::anyhow!("db corrupted, failed to read acceptance value"))?;
+            out.push(AcceptanceRecord {
+                key,
+                header,
+                has_entries: !rest.is_empty(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remove the record if it is still as `record` saw it with no entries waiting, read through
+    /// the write transaction so a concurrent change to it makes the commit conflict. Returns
+    /// whether it was removed.
+    pub fn remove_unchanged_wtx(
+        &self,
+        wtx: &mut WriteTransaction,
+        record: &AcceptanceRecord,
+    ) -> anyhow::Result<bool> {
+        let Some(value) = wtx.get(&self.0, record.key.as_bytes())? else {
+            return Ok(false);
+        };
+        let unchanged = value.len() == size_of::<AcceptanceValueHeader>()
+            && AcceptanceValueHeader::read_from_prefix(value.as_ref())
+                .is_ok_and(|(header, _)| header == record.header);
+        if unchanged {
+            wtx.remove(&self.0, record.key.as_bytes());
+        }
+        Ok(unchanged)
+    }
+
+    /// Whether `tx_id` has a record and entries wait on its sender, read through the write
+    /// transaction. (has a record, has entries)
+    pub fn state_by_tx_id_wtx(
+        &self,
+        wtx: &mut WriteTransaction,
+        tx_id: &[u8; 32],
+    ) -> anyhow::Result<(bool, bool)> {
+        let mut iter = wtx.prefix(&self.0, tx_id);
+        let first = iter.next().transpose()?;
+        Ok(match first {
+            None => (false, false),
+            Some((_, v)) => (true, v.len() > size_of::<AcceptanceValueHeader>()),
+        })
+    }
+
     pub fn acceptance_by_tx_id_rtx(
         &self,
         rtx: &ReadTransaction,
@@ -375,6 +443,22 @@ fn warn_if_duplicate(tx_id: &[u8; 32], duplicate: bool) {
 }
 
 type KeyExists = bool;
+
+/// A record as the periodic sweep sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct AcceptanceRecord {
+    pub key: AcceptanceKey,
+    pub header: AcceptanceValueHeader,
+    /// Entries still wait on the sender.
+    pub has_entries: bool,
+}
+
+impl AcceptanceRecord {
+    /// Accepted by a chain block: a non-zero accepting block.
+    pub fn is_accepted(&self) -> bool {
+        self.header.accepting_block_hash != [0u8; 32]
+    }
+}
 
 /// An acceptance record as it was before entries were appended to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,5 +593,46 @@ mod tests {
             .expect("record");
         assert_eq!(first.receiver, change);
         assert!(acceptance.acceptance_by_tx_id_rtx(&rtx, &[9; 32]).is_ok());
+    }
+
+    #[test]
+    fn the_sweep_removes_a_record_only_if_it_is_unchanged() {
+        let dir = tempfile::tempdir().expect("temporary database directory");
+        let keyspace = fjall::Config::new(dir.path())
+            .open_transactional()
+            .expect("transactional keyspace");
+        let acceptance = TxIDToAcceptancePartition::new(&keyspace).expect("partition");
+        let receiver = AddressPayload::from_xonly_pubkey([1; 32]);
+        let key = |byte: u8| AcceptanceKey {
+            tx_id: [byte; 32],
+            receiver,
+        };
+        let mut wtx = keyspace.write_tx().expect("wtx");
+        acceptance.insert_wtx(&mut wtx, &key(1), &[]).unwrap();
+        acceptance
+            .insert_wtx(&mut wtx, &key(2), &[entry(PartitionId::HandshakeByReceiver, &[7; 4])])
+            .unwrap();
+        acceptance.insert_wtx(&mut wtx, &key(3), &[]).unwrap();
+        acceptance.update_acceptance_wtx(&mut wtx, &key(3), [5; 32], 77).unwrap();
+        wtx.commit().expect("commit").expect("no conflict");
+
+        let records = acceptance.records_after(None, 10).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records.iter().map(|r| (r.is_accepted(), r.has_entries)).collect::<Vec<_>>(),
+            vec![(false, false), (false, true), (true, false)]
+        );
+        assert_eq!(acceptance.records_after(Some(&key(1)), 1).unwrap()[0].key.tx_id, [2; 32]);
+
+        let mut wtx = keyspace.write_tx().expect("wtx");
+        assert!(acceptance.state_by_tx_id_wtx(&mut wtx, &[2; 32]).unwrap() == (true, true));
+        assert!(!acceptance.remove_unchanged_wtx(&mut wtx, &records[1]).unwrap(), "waits");
+        // Accepted since the sweep read it: kept.
+        acceptance.update_acceptance_wtx(&mut wtx, &key(1), [6; 32], 80).unwrap();
+        assert!(!acceptance.remove_unchanged_wtx(&mut wtx, &records[0]).unwrap());
+        assert!(acceptance.remove_unchanged_wtx(&mut wtx, &records[2]).unwrap());
+        assert_eq!(acceptance.state_by_tx_id_wtx(&mut wtx, &[3; 32]).unwrap(), (false, false));
+        wtx.commit().expect("commit").expect("no conflict");
+        assert_eq!(acceptance.records_after(None, 10).unwrap().len(), 2);
     }
 }

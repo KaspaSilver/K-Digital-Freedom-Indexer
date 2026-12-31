@@ -38,6 +38,20 @@ impl BlockGapsPartition {
         wtx.insert(&self.0, to, from)
     }
 
+    /// The stored gap ending at `to`, if it is not filled yet.
+    pub fn get_gap(&self, to: &[u8; 32]) -> Result<Option<BlockGap>> {
+        let Some(from) = self.0.inner().get(to)? else {
+            return Ok(None);
+        };
+        if from.len() != 32 {
+            anyhow::bail!("Invalid value length in block_gaps partition");
+        }
+        Ok(Some(BlockGap {
+            from: *array_ref![from, 0, 32],
+            to: *to,
+        }))
+    }
+
     /// Get all block gaps that need to be filled
     pub fn get_all_gaps_rtx(
         &self,

@@ -127,33 +127,6 @@ impl PostgresDbManager {
         hex::encode(bytes)
     }
 
-    /// Every row of the chess rooms whose content names `kind` (`"chess_t"`), for a replay, as
-    /// (tx_id_hex, sender_address, block_time, content). The engines sort into chain order and
-    /// check the type themselves; the LIKE only spares reading `#kplay-arcade`'s other rows.
-    async fn chess_channel_rows(&self, channels: &[&str], kind: &str) -> DatabaseResult<Vec<(String, String, i64, String)>> {
-        let rows = sqlx::query(
-            "SELECT encode(transaction_id, 'hex') AS tx, sender_address, block_time, content \
-             FROM kachat_broadcasts WHERE channel = ANY($1) AND content LIKE $2",
-        )
-        .bind(channels)
-        .bind(format!("%\"{kind}\"%"))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| DatabaseError::QueryError(format!("Failed to fetch {}: {}", channels.join(", "), e)))?;
-
-        Ok(rows
-            .iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("tx"),
-                    row.get::<String, _>("sender_address"),
-                    row.get::<i64, _>("block_time"),
-                    row.get::<String, _>("content"),
-                )
-            })
-            .collect())
-    }
-
     /// One `kachat_broadcasts` row (id, tx, sender_address, block_time, content) as (id, row).
     fn channel_row(row: &sqlx::postgres::PgRow) -> (i64, crate::chess::ArenaRow) {
         (
@@ -167,13 +140,50 @@ impl PostgresDbManager {
         )
     }
 
+    /// Check a page request's cursors and orient the query for `after`. An empty cursor is no
+    /// cursor (as it always was); a malformed one is an error, where it used to be dropped
+    /// silently and the first page served instead. With only `after` on a newest-first list the
+    /// query has to run oldest-first, so that LIMIT keeps the rows right after the cursor: run
+    /// newest-first, it kept the newest ones and any rows between them and the cursor were never
+    /// returned. The `true` it returns asks the caller to reverse the page back to newest-first
+    /// before building its pagination, so the response order is unchanged.
+    fn orient_cursors(mut options: QueryOptions) -> DatabaseResult<(QueryOptions, bool)> {
+        for cursor in [&mut options.before, &mut options.after] {
+            if cursor.as_deref().is_some_and(|c| c.trim().is_empty()) {
+                *cursor = None;
+            }
+            if let Some(c) = cursor.as_deref() {
+                Self::parse_compound_cursor(c)?;
+            }
+        }
+        let reversed = options.sort_descending && options.after.is_some() && options.before.is_none();
+        if reversed {
+            options.sort_descending = false;
+        }
+        Ok((options, reversed))
+    }
+
+    /// Whether `cursor` is a cursor the feeds accept ("<timestamp>_<id>" or a bare timestamp).
+    pub fn is_valid_cursor(cursor: &str) -> bool {
+        Self::parse_compound_cursor(cursor).is_ok()
+    }
+
     fn parse_compound_cursor(cursor: &str) -> DatabaseResult<(u64, i64)> {
+        // The timestamp is bound as BIGINT; a larger one would wrap to a negative time.
+        let in_range = |t: u64| -> DatabaseResult<u64> {
+            if t > i64::MAX as u64 {
+                Err(DatabaseError::InvalidInput("Invalid timestamp in cursor".to_string()))
+            } else {
+                Ok(t)
+            }
+        };
         if cursor.contains('_') {
             let parts: Vec<&str> = cursor.split('_').collect();
             if parts.len() == 2 {
                 let timestamp = parts[0].parse::<u64>().map_err(|_| {
                     DatabaseError::InvalidInput("Invalid timestamp in cursor".to_string())
                 })?;
+                let timestamp = in_range(timestamp)?;
                 let id = parts[1]
                     .parse::<i64>()
                     .map_err(|_| DatabaseError::InvalidInput("Invalid ID in cursor".to_string()))?;
@@ -184,6 +194,7 @@ impl PostgresDbManager {
         let timestamp = cursor
             .parse::<u64>()
             .map_err(|_| DatabaseError::InvalidInput("Invalid cursor format".to_string()))?;
+        let timestamp = in_range(timestamp)?;
         Ok((timestamp, i64::MAX)) // Use MAX to include all records with same timestamp
     }
 
@@ -209,6 +220,7 @@ impl PostgresDbManager {
         content_search: Option<&str>,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KPostRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1; // Get one extra to check if there are more
@@ -435,6 +447,10 @@ impl PostgresDbManager {
         let _ = self.enrich_tips_count(&mut posts).await;
         // §5.9: attach poll data + content_type="poll" for any poll rows on this page.
         let _ = self.enrich_polls(&mut posts, &requester_pubkey_bytes).await;
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            posts.reverse();
+        }
         let pagination = self.create_compound_pagination_metadata(&posts, limit as u32, has_more);
 
         Ok(PaginatedResult {
@@ -845,6 +861,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool, bool)>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1;
@@ -954,6 +971,10 @@ impl DatabaseInterface for PostgresDbManager {
             broadcasts_with_block_status.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            broadcasts_with_block_status.reverse();
+        }
         // Extract just the broadcast records for pagination metadata calculation
         let broadcast_records: Vec<KBroadcastRecord> = broadcasts_with_block_status
             .iter()
@@ -968,13 +989,33 @@ impl DatabaseInterface for PostgresDbManager {
         })
     }
 
+    async fn get_content_counts(
+        &self,
+        from_time_millis: u64,
+        to_time_millis: u64,
+    ) -> DatabaseResult<Vec<(Vec<u8>, i64)>> {
+        let rows = sqlx::query(
+            "SELECT sender_pubkey, COUNT(*) AS content_count FROM k_contents \
+             WHERE block_time >= $1 AND block_time <= $2 GROUP BY sender_pubkey",
+        )
+        .bind(from_time_millis as i64)
+        .bind(to_time_millis as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DatabaseError::QueryError(format!("Failed to count contents per user: {}", e)))?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get::<Vec<u8>, _>("sender_pubkey"), row.get::<i64, _>("content_count")))
+            .collect())
+    }
+
     async fn get_most_active_users(
         &self,
         requester_pubkey: &str,
         options: QueryOptions,
-        from_time_millis: u64,
-        to_time_millis: u64,
+        content_counts: &[(Vec<u8>, i64)],
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool, bool, i64)>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1;
@@ -982,10 +1023,8 @@ impl DatabaseInterface for PostgresDbManager {
         let mut query = String::from(
             r#"
             WITH user_content_counts AS (
-                SELECT sender_pubkey, COUNT(*) as content_count
-                FROM k_contents
-                WHERE block_time >= $2 AND block_time <= $3
-                GROUP BY sender_pubkey
+                -- The window's per-sender counts, computed once and cached by the caller.
+                SELECT * FROM unnest($2::bytea[], $3::bigint[]) AS t(sender_pubkey, content_count)
             )
             SELECT
                 b.id, b.transaction_id, b.block_time, b.sender_pubkey, b.sender_signature,
@@ -1007,7 +1046,7 @@ impl DatabaseInterface for PostgresDbManager {
             "#,
         );
 
-        // $1 = requester_pubkey, $2 = from_time_millis, $3 = to_time_millis
+        // $1 = requester_pubkey, $2 = the senders, $3 = their content counts
         let mut bind_count = 3;
 
         if let Some(before_cursor) = &options.before {
@@ -1034,15 +1073,21 @@ impl DatabaseInterface for PostgresDbManager {
             }
         }
 
-        query.push_str(" ORDER BY ucc.content_count DESC, b.id DESC");
+        if options.sort_descending {
+            query.push_str(" ORDER BY ucc.content_count DESC, b.id DESC");
+        } else {
+            query.push_str(" ORDER BY ucc.content_count ASC, b.id ASC");
+        }
 
         bind_count += 1;
         query.push_str(&format!(" LIMIT ${}", bind_count));
 
+        let senders: Vec<&[u8]> = content_counts.iter().map(|(pk, _)| pk.as_slice()).collect();
+        let counts: Vec<i64> = content_counts.iter().map(|(_, n)| *n).collect();
         let mut query_builder = sqlx::query(&query)
             .bind(&requester_pubkey_bytes)
-            .bind(from_time_millis as i64)
-            .bind(to_time_millis as i64);
+            .bind(&senders)
+            .bind(&counts);
 
         if let Some(before_cursor) = &options.before {
             if let Ok((before_count, before_id)) = Self::parse_compound_cursor(before_cursor) {
@@ -1090,6 +1135,10 @@ impl DatabaseInterface for PostgresDbManager {
             results.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            results.reverse();
+        }
         // Build pagination metadata using content_count as the cursor "timestamp" component
         let pagination = if results.is_empty() {
             PaginationMetadata {
@@ -1129,6 +1178,7 @@ impl DatabaseInterface for PostgresDbManager {
         searched_user_pubkey: Option<String>,
         searched_user_nickname: Option<String>,
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool, bool)>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1;
@@ -1270,6 +1320,10 @@ impl DatabaseInterface for PostgresDbManager {
             broadcasts_with_block_status.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            broadcasts_with_block_status.reverse();
+        }
         // Extract just the broadcast records for pagination metadata calculation
         let broadcast_records: Vec<KBroadcastRecord> = broadcasts_with_block_status
             .iter()
@@ -1290,6 +1344,7 @@ impl DatabaseInterface for PostgresDbManager {
         query_text: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool, bool, i64)>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1;
@@ -1406,6 +1461,10 @@ impl DatabaseInterface for PostgresDbManager {
             items.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            items.reverse();
+        }
         let broadcast_records: Vec<KBroadcastRecord> =
             items.iter().map(|(record, _, _, _)| record.clone()).collect();
         let pagination =
@@ -1558,6 +1617,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KBroadcastRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1;
@@ -1569,7 +1629,9 @@ impl DatabaseInterface for PostgresDbManager {
                    b.base64_encoded_profile_image,
                    COALESCE(b.base64_encoded_message, '') as base64_encoded_message
             FROM k_blocks kb
-            LEFT JOIN k_broadcasts b ON substring(b.sender_pubkey from 2) = substring(kb.blocked_user_pubkey from 2)
+            -- the profile under either form of the key (02/03 + x-only): `= ANY` uses the
+            -- sender_pubkey index, where comparing substrings read all of k_broadcasts
+            LEFT JOIN k_broadcasts b ON b.sender_pubkey = ANY(ARRAY['\x02'::bytea || substring(kb.blocked_user_pubkey from 2), '\x03'::bytea || substring(kb.blocked_user_pubkey from 2)])
             WHERE kb.sender_pubkey = $1
             "#,
         );
@@ -1653,6 +1715,10 @@ impl DatabaseInterface for PostgresDbManager {
             broadcasts.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            broadcasts.reverse();
+        }
         let pagination =
             self.create_compound_pagination_metadata(&broadcasts, limit as u32, has_more);
 
@@ -1667,6 +1733,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KBroadcastRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1;
@@ -1678,7 +1745,9 @@ impl DatabaseInterface for PostgresDbManager {
                    b.base64_encoded_profile_image,
                    COALESCE(b.base64_encoded_message, '') as base64_encoded_message
             FROM k_follows kf
-            LEFT JOIN k_broadcasts b ON substring(b.sender_pubkey from 2) = substring(kf.followed_user_pubkey from 2)
+            -- the profile under either form of the key (02/03 + x-only): `= ANY` uses the
+            -- sender_pubkey index, where comparing substrings read all of k_broadcasts
+            LEFT JOIN k_broadcasts b ON b.sender_pubkey = ANY(ARRAY['\x02'::bytea || substring(kf.followed_user_pubkey from 2), '\x03'::bytea || substring(kf.followed_user_pubkey from 2)])
             WHERE kf.sender_pubkey = $1
             "#,
         );
@@ -1765,6 +1834,10 @@ impl DatabaseInterface for PostgresDbManager {
             broadcasts.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            broadcasts.reverse();
+        }
         let pagination =
             self.create_compound_pagination_metadata(&broadcasts, limit as u32, has_more);
 
@@ -1780,6 +1853,7 @@ impl DatabaseInterface for PostgresDbManager {
         user_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool)>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let user_pubkey_bytes = Self::decode_hex_to_bytes(user_pubkey)?;
         // the person by either form of their key (02/03 + x-only): a key derived from an
         // address may carry the other parity byte (kachat-audits XP-034)
@@ -1796,7 +1870,9 @@ impl DatabaseInterface for PostgresDbManager {
                    COALESCE(b.base64_encoded_message, '') as base64_encoded_message,
                    CASE WHEN kf2.id IS NOT NULL THEN true ELSE false END as is_followed_by_requester
             FROM k_follows kf
-            LEFT JOIN k_broadcasts b ON substring(b.sender_pubkey from 2) = substring(kf.followed_user_pubkey from 2)
+            -- the profile under either form of the key (02/03 + x-only): `= ANY` uses the
+            -- sender_pubkey index, where comparing substrings read all of k_broadcasts
+            LEFT JOIN k_broadcasts b ON b.sender_pubkey = ANY(ARRAY['\x02'::bytea || substring(kf.followed_user_pubkey from 2), '\x03'::bytea || substring(kf.followed_user_pubkey from 2)])
             LEFT JOIN k_follows kf2 ON kf2.sender_pubkey = $2 AND substring(kf2.followed_user_pubkey from 2) = substring(kf.followed_user_pubkey from 2)
             WHERE kf.sender_pubkey = ANY($1)
             "#,
@@ -1886,6 +1962,10 @@ impl DatabaseInterface for PostgresDbManager {
             broadcasts_with_follow_status.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            broadcasts_with_follow_status.reverse();
+        }
         // Extract just the broadcasts for pagination metadata
         let broadcasts: Vec<_> = broadcasts_with_follow_status
             .iter()
@@ -1906,6 +1986,7 @@ impl DatabaseInterface for PostgresDbManager {
         user_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool)>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let user_pubkey_bytes = Self::decode_hex_to_bytes(user_pubkey)?;
         // the person by either form of their key (02/03 + x-only): a key derived from an
         // address may carry the other parity byte (kachat-audits XP-034)
@@ -2012,6 +2093,10 @@ impl DatabaseInterface for PostgresDbManager {
             broadcasts_with_follow_status.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            broadcasts_with_follow_status.reverse();
+        }
         // Extract just the broadcasts for pagination metadata
         let broadcasts: Vec<_> = broadcasts_with_follow_status
             .iter()
@@ -2051,6 +2136,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KPostRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1; // Get one extra to check if there are more
@@ -2098,15 +2184,33 @@ impl DatabaseInterface for PostgresDbManager {
         let query = format!(
             r#"
             WITH followed_content AS (
+                -- Per followed person (both forms of their key, 02/03 + x-only), their newest
+                -- page from the sender index, then the newest page of those. Joining k_contents
+                -- on substring(sender_pubkey from 2) instead walked the feed index newest-first
+                -- until it found a page from the people followed: nearly all of k_contents for
+                -- someone who follows only quiet accounts (audit 2026-12-31 #13). Now the work
+                -- is at most one page per person followed.
                 SELECT c.id, c.transaction_id, c.block_time, c.sender_pubkey,
                        c.sender_signature, c.base64_encoded_message, c.content_type,
                        c.referenced_content_id
-                FROM k_contents c
-                INNER JOIN k_follows kf ON substring(kf.followed_user_pubkey from 2) = substring(c.sender_pubkey from 2)
-                LEFT JOIN k_blocks kb ON kb.sender_pubkey = $1 AND substring(kb.blocked_user_pubkey from 2) = substring(c.sender_pubkey from 2)
+                FROM k_follows kf
+                LEFT JOIN k_blocks kb ON kb.sender_pubkey = $1 AND substring(kb.blocked_user_pubkey from 2) = substring(kf.followed_user_pubkey from 2)
+                CROSS JOIN LATERAL unnest(ARRAY[
+                    '\x02'::bytea || substring(kf.followed_user_pubkey from 2),
+                    '\x03'::bytea || substring(kf.followed_user_pubkey from 2)
+                ]) AS fk(pubkey)
+                CROSS JOIN LATERAL (
+                    SELECT c.id, c.transaction_id, c.block_time, c.sender_pubkey,
+                           c.sender_signature, c.base64_encoded_message, c.content_type,
+                           c.referenced_content_id
+                    FROM k_contents c
+                    WHERE c.sender_pubkey = fk.pubkey
+                      AND c.content_type IN ('post', 'reply', 'quote', 'poll'){cursor_conditions}
+                    {order_clause}
+                    LIMIT ${limit_param}
+                ) c
                 WHERE kf.sender_pubkey = $1
-                  AND c.content_type IN ('post', 'reply', 'quote', 'poll')
-                  AND kb.blocked_user_pubkey IS NULL{cursor_conditions}
+                  AND kb.blocked_user_pubkey IS NULL
                 {order_clause}
                 LIMIT ${limit_param}
             ), content_stats AS (
@@ -2124,12 +2228,14 @@ impl DatabaseInterface for PostgresDbManager {
                     SELECT referenced_content_id, COUNT(*) as replies_count
                     FROM k_contents r
                     WHERE r.content_type = 'reply'
+                      AND EXISTS (SELECT 1 FROM followed_content fc WHERE fc.transaction_id = r.referenced_content_id)
                     GROUP BY referenced_content_id
                 ) r ON fc.transaction_id = r.referenced_content_id
                 LEFT JOIN (
                     SELECT referenced_content_id, COUNT(*) as quotes_count
                     FROM k_contents qt
                     WHERE qt.content_type = 'quote'
+                      AND EXISTS (SELECT 1 FROM followed_content fc WHERE fc.transaction_id = qt.referenced_content_id)
                     GROUP BY referenced_content_id
                 ) q ON fc.transaction_id = q.referenced_content_id
                 LEFT JOIN (
@@ -2139,6 +2245,7 @@ impl DatabaseInterface for PostgresDbManager {
                            bool_or(vote = 'upvote' AND sender_pubkey = $1) as user_upvoted,
                            bool_or(vote = 'downvote' AND sender_pubkey = $1) as user_downvoted
                     FROM k_votes v
+                    WHERE EXISTS (SELECT 1 FROM followed_content fc WHERE fc.transaction_id = v.post_id)
                     GROUP BY post_id
                 ) v ON fc.transaction_id = v.post_id
             )
@@ -2259,6 +2366,10 @@ impl DatabaseInterface for PostgresDbManager {
             items.push(record);
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            items.reverse();
+        }
         // Build pagination metadata
         // §5.7: fill editedAt for this page (non-fatal).
         let _ = self.enrich_edited_at(&mut items).await;
@@ -2306,6 +2417,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<ContentRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let mentioned_user_pubkey_bytes = Self::decode_hex_to_bytes(user_public_key)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
@@ -2362,7 +2474,9 @@ impl DatabaseInterface for PostgresDbManager {
                 WHERE EXISTS (
                     SELECT 1
                     FROM k_mentions m
-                    WHERE m.mentioned_pubkey = $1
+                    -- either form of the user's key (02/03 + x-only): an @mention is stored as
+                    -- 02 + x, so an exact match left a 03 user's tab empty (kachat-audits XP-034)
+                    WHERE m.mentioned_pubkey = ANY($1)
                       AND m.content_id = c.transaction_id
                       AND m.content_type = c.content_type
                 )
@@ -2484,7 +2598,8 @@ impl DatabaseInterface for PostgresDbManager {
         );
 
         // Build query with parameter binding
-        let mut query_builder = sqlx::query(&query).bind(&mentioned_user_pubkey_bytes);
+        let mut query_builder =
+            sqlx::query(&query).bind(Self::pubkey_variants(&mentioned_user_pubkey_bytes));
 
         // Add cursor parameters if present
         if let Some(before_cursor) = &options.before {
@@ -2598,6 +2713,10 @@ impl DatabaseInterface for PostgresDbManager {
             content_records.push(content_record);
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            content_records.reverse();
+        }
         // §5.11: fill tipsCount on the mentioning posts/replies (non-fatal).
         let _ = self.enrich_tips_count(&mut content_records).await;
 
@@ -2616,6 +2735,7 @@ impl DatabaseInterface for PostgresDbManager {
         engagement_type: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<EngagementActor>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let post_id_bytes = Self::decode_hex_to_bytes(post_id)?;
         let limit = options.limit.unwrap_or(50) as i64;
         let offset_limit = limit + 1;
@@ -2725,6 +2845,10 @@ impl DatabaseInterface for PostgresDbManager {
             actors.pop();
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            actors.reverse();
+        }
         let pagination = self.create_compound_pagination_metadata(&actors, limit as u32, has_more);
 
         Ok(PaginatedResult {
@@ -2738,6 +2862,8 @@ impl DatabaseInterface for PostgresDbManager {
         post_id: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<Tipper>> {
+        // Newest first, `before` only; a malformed cursor is still refused.
+        let (options, _) = Self::orient_cursors(options)?;
         let post_id_bytes = Self::decode_hex_to_bytes(post_id)?;
         let limit = options.limit.unwrap_or(50) as i64;
         let offset_limit = limit + 1;
@@ -2917,10 +3043,6 @@ impl DatabaseInterface for PostgresDbManager {
         Ok((messages, has_more))
     }
 
-    async fn get_chess_arena_rows(&self) -> DatabaseResult<Vec<(String, String, i64, String)>> {
-        self.chess_channel_rows(&crate::chess::ARENA_ROOMS, "chess_t").await
-    }
-
     async fn get_channel_rows_after(
         &self,
         channels: &[&str],
@@ -3049,14 +3171,15 @@ impl DatabaseInterface for PostgresDbManager {
                 WHERE sender_pubkey = $2
                 GROUP BY post_id, sender_pubkey
             ) user_vote ON c.transaction_id = user_vote.post_id
-            LEFT JOIN (
-                SELECT DISTINCT ON (sender_pubkey)
-                    sender_pubkey,
-                    base64_encoded_nickname,
-                    base64_encoded_profile_image
+            -- The author's profile by the sender_pubkey index. A DISTINCT ON over all of
+            -- k_broadcasts here was built in full for every lookup (and /get-thread does up to
+            -- 26 of them).
+            LEFT JOIN LATERAL (
+                SELECT base64_encoded_nickname, base64_encoded_profile_image
                 FROM k_broadcasts
-                ORDER BY sender_pubkey
-            ) user_profile ON c.sender_pubkey = user_profile.sender_pubkey
+                WHERE sender_pubkey = c.sender_pubkey
+                LIMIT 1
+            ) user_profile ON true
             LEFT JOIN LATERAL (
                 SELECT base64_encoded_message, sender_pubkey
                 FROM k_contents
@@ -3204,6 +3327,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KReplyRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let post_id_bytes = Self::decode_hex_to_bytes(post_id)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
@@ -3425,6 +3549,10 @@ impl DatabaseInterface for PostgresDbManager {
         let _ = self.enrich_edited_at(&mut replies).await;
         // §5.11: fill tipsCount (non-fatal).
         let _ = self.enrich_tips_count(&mut replies).await;
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            replies.reverse();
+        }
         let pagination = self.create_compound_pagination_metadata(&replies, limit as u32, has_more);
 
         Ok(PaginatedResult {
@@ -3439,6 +3567,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KReplyRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let user_pubkey_bytes = Self::decode_hex_to_bytes(user_public_key)?;
         // the person by either form of their key (02/03 + x-only): a key derived from an
         // address may carry the other parity byte (kachat-audits XP-034)
@@ -3663,6 +3792,10 @@ impl DatabaseInterface for PostgresDbManager {
         let _ = self.enrich_edited_at(&mut replies).await;
         // §5.11: fill tipsCount (non-fatal).
         let _ = self.enrich_tips_count(&mut replies).await;
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            replies.reverse();
+        }
         let pagination = self.create_compound_pagination_metadata(&replies, limit as u32, has_more);
 
         Ok(PaginatedResult {
@@ -3677,6 +3810,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KPostRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let user_pubkey_bytes = Self::decode_hex_to_bytes(user_public_key)?;
         // the person by either form of their key (02/03 + x-only): a key derived from an
         // address may carry the other parity byte (kachat-audits XP-034)
@@ -3927,6 +4061,10 @@ impl DatabaseInterface for PostgresDbManager {
         let _ = self.enrich_tips_count(&mut posts).await;
         // §5.9: attach poll data + content_type="poll" for any poll rows on this page.
         let _ = self.enrich_polls(&mut posts, &requester_pubkey_bytes).await;
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            posts.reverse();
+        }
         let pagination = self.create_compound_pagination_metadata(&posts, limit as u32, has_more);
 
         Ok(PaginatedResult {
@@ -3941,63 +4079,49 @@ impl DatabaseInterface for PostgresDbManager {
         after: Option<String>,
     ) -> DatabaseResult<u64> {
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
+        // The requester by either form of their key: `= ANY` lets the mentioned_pubkey index
+        // find their rows, where comparing substr(mentioned_pubkey, 2) read all of k_mentions on
+        // every poll (audit 2026-12-31 #12, kachat-audits XP-034).
+        let requester_variants = Self::pubkey_variants(&requester_pubkey_bytes);
+        // An empty cursor is no cursor, as on the feeds.
+        let after = after.filter(|c| !c.trim().is_empty());
 
-        let count_result = if let Some(cursor_str) = after {
-            // If after cursor is provided, count notifications since that cursor (excluding blocked users)
-            if let Ok((cursor_timestamp, cursor_id)) = Self::parse_compound_cursor(&cursor_str) {
-                sqlx::query_scalar::<_, i64>(
-                    r#"
-                    SELECT COUNT(*)
-                    FROM (
-                        SELECT km.block_time, km.id
-                        FROM k_mentions km
-                        WHERE substr(km.mentioned_pubkey, 2) = substr($1, 2)
-                          AND km.sender_pubkey IS NOT NULL
-                          AND substr(km.sender_pubkey, 2) != substr($1, 2)
-                          AND (km.block_time > $2 OR (km.block_time = $2 AND km.id > $3))
-                          AND NOT EXISTS (
-                              SELECT 1 FROM k_blocks kb
-                              WHERE kb.sender_pubkey = $1 AND substring(kb.blocked_user_pubkey from 2) = substring(km.sender_pubkey from 2)
-                          )
-                        ORDER BY block_time DESC, id DESC
-                        LIMIT 31
-                    ) recent_notifications
-                    "#,
-                )
-                .bind(&requester_pubkey_bytes)
-                .bind(cursor_timestamp as i64)
-                .bind(cursor_id)
-                .fetch_one(&self.pool)
-                .await
-            } else {
-                return Err(DatabaseError::InvalidInput(
-                    "Invalid cursor format".to_string(),
-                ));
-            }
-        } else {
-            // If no cursor is provided, count all notifications (excluding blocked users)
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                SELECT COUNT(*)
-                FROM (
-                    SELECT km.block_time, km.id
-                    FROM k_mentions km
-                    WHERE substr(km.mentioned_pubkey, 2) = substr($1, 2)
-                      AND km.sender_pubkey IS NOT NULL
-                      AND substr(km.sender_pubkey, 2) != substr($1, 2)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM k_blocks kb
-                          WHERE kb.sender_pubkey = $1 AND substring(kb.blocked_user_pubkey from 2) = substring(km.sender_pubkey from 2)
-                      )
-                    ORDER BY block_time DESC, id DESC
-                    LIMIT 31
-                ) recent_notifications
-                "#,
-            )
-            .bind(&requester_pubkey_bytes)
-            .fetch_one(&self.pool)
-            .await
+        let cursor = match after {
+            Some(cursor_str) => Some(Self::parse_compound_cursor(&cursor_str)?),
+            None => None,
         };
+        let cursor_condition = if cursor.is_some() {
+            "AND (km.block_time > $3 OR (km.block_time = $3 AND km.id > $4))"
+        } else {
+            ""
+        };
+        // The count stops at 31, as it always has: a badge needs no more.
+        let query = format!(
+            r#"
+            SELECT COUNT(*)
+            FROM (
+                SELECT km.block_time, km.id
+                FROM k_mentions km
+                WHERE km.mentioned_pubkey = ANY($2)
+                  AND km.sender_pubkey IS NOT NULL
+                  AND substr(km.sender_pubkey, 2) != substr($1, 2)
+                  {cursor_condition}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM k_blocks kb
+                      WHERE kb.sender_pubkey = $1 AND substring(kb.blocked_user_pubkey from 2) = substring(km.sender_pubkey from 2)
+                  )
+                ORDER BY block_time DESC, id DESC
+                LIMIT 31
+            ) recent_notifications
+            "#
+        );
+        let mut count_query = sqlx::query_scalar::<_, i64>(&query)
+            .bind(&requester_pubkey_bytes)
+            .bind(&requester_variants);
+        if let Some((cursor_timestamp, cursor_id)) = cursor {
+            count_query = count_query.bind(cursor_timestamp as i64).bind(cursor_id);
+        }
+        let count_result = count_query.fetch_one(&self.pool).await;
 
         match count_result {
             Ok(count) => Ok(count as u64),
@@ -4013,6 +4137,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<NotificationContentRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1; // Get one extra to check if there are more
@@ -4069,13 +4194,14 @@ impl DatabaseInterface for PostgresDbManager {
                 LEFT JOIN k_contents kc ON km.content_type = 'quote' AND km.content_id = kc.transaction_id
                 LEFT JOIN k_contents reply_c ON km.content_type = 'reply' AND km.content_id = reply_c.transaction_id AND reply_c.content_type = 'reply'
                 LEFT JOIN k_contents parent_c ON reply_c.referenced_content_id = parent_c.transaction_id
-                -- Match on the x-only key (drop the 1-byte parity prefix). @mentions are derived
-                -- from a Kaspa address as `02 + x-only` (even-Y by BIP-340 convention), while a
-                -- user's real signing key may be odd-parity (`03 + x-only`) and is what they query
-                -- with. Comparing only the 32-byte x-coordinate makes both match, so odd-parity
-                -- users still receive their mentions; reply/quote/vote rows (stored with the real
-                -- key) share the same x-coordinate, so they keep matching too.
-                WHERE substr(km.mentioned_pubkey, 2) = substr($1, 2)
+                -- Match on the x-only key: both parity forms of the requester's key. @mentions
+                -- are derived from a Kaspa address as `02 + x-only` (even-Y by BIP-340
+                -- convention), while a user's real signing key may be odd-parity (`03 + x-only`)
+                -- and is what they query with; reply/quote/vote rows are stored with the real key.
+                -- Listing both forms with `= ANY` lets the mentioned_pubkey index find the rows,
+                -- where comparing substr(mentioned_pubkey, 2) read the whole table (audit
+                -- 2026-12-31 #12, kachat-audits XP-034).
+                WHERE km.mentioned_pubkey = ANY(${variants_param})
                   AND km.sender_pubkey IS NOT NULL
                   AND substr(km.sender_pubkey, 2) != substr($1, 2)
                   AND NOT EXISTS (
@@ -4155,7 +4281,8 @@ impl DatabaseInterface for PostgresDbManager {
             "#,
             cursor_conditions = cursor_conditions,
             final_order_clause = final_order_clause,
-            final_limit = final_limit
+            final_limit = final_limit,
+            variants_param = bind_count + 2
         );
 
         // Build query with parameter binding
@@ -4176,7 +4303,7 @@ impl DatabaseInterface for PostgresDbManager {
 
         query_builder = query_builder
             .bind(offset_limit)
-            .bind(&requester_pubkey_bytes);
+            .bind(Self::pubkey_variants(&requester_pubkey_bytes));
 
         let rows = query_builder
             .fetch_all(&self.pool)
@@ -4358,6 +4485,10 @@ impl DatabaseInterface for PostgresDbManager {
             }
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            notifications.reverse();
+        }
         // Generate pagination info
         let mut pagination = PaginationMetadata {
             has_more,
@@ -4466,6 +4597,7 @@ impl DatabaseInterface for PostgresDbManager {
         requester_pubkey: &str,
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KPostRecord>> {
+        let (options, reversed) = Self::orient_cursors(options)?;
         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
         let limit = options.limit.unwrap_or(20) as i64;
         let offset_limit = limit + 1; // Get one extra to check if there are more
@@ -4539,12 +4671,14 @@ impl DatabaseInterface for PostgresDbManager {
                     SELECT referenced_content_id, COUNT(*) as replies_count
                     FROM k_contents r
                     WHERE r.content_type = 'reply'
+                      AND EXISTS (SELECT 1 FROM hashtag_content hc WHERE hc.transaction_id = r.referenced_content_id)
                     GROUP BY referenced_content_id
                 ) r ON hc.transaction_id = r.referenced_content_id
                 LEFT JOIN (
                     SELECT referenced_content_id, COUNT(*) as quotes_count
                     FROM k_contents qt
                     WHERE qt.content_type = 'quote'
+                      AND EXISTS (SELECT 1 FROM hashtag_content hc WHERE hc.transaction_id = qt.referenced_content_id)
                     GROUP BY referenced_content_id
                 ) q ON hc.transaction_id = q.referenced_content_id
                 LEFT JOIN (
@@ -4554,6 +4688,7 @@ impl DatabaseInterface for PostgresDbManager {
                            bool_or(vote = 'upvote' AND sender_pubkey = $1) as user_upvoted,
                            bool_or(vote = 'downvote' AND sender_pubkey = $1) as user_downvoted
                     FROM k_votes v
+                    WHERE EXISTS (SELECT 1 FROM hashtag_content hc WHERE hc.transaction_id = v.post_id)
                     GROUP BY post_id
                 ) v ON hc.transaction_id = v.post_id
             )
@@ -4676,6 +4811,10 @@ impl DatabaseInterface for PostgresDbManager {
             items.push(record);
         }
 
+        // An `after` page ran oldest-first: back to newest-first (orient_cursors).
+        if reversed {
+            items.reverse();
+        }
         // Build pagination metadata
         // §5.7: fill editedAt for this page (non-fatal).
         let _ = self.enrich_edited_at(&mut items).await;
@@ -4722,8 +4861,12 @@ impl DatabaseInterface for PostgresDbManager {
         to_time: u64,
         limit: u32,
     ) -> DatabaseResult<Vec<(String, u64)>> {
+        // Ranked by how many people used a tag (x-only key, so both forms of one key are one
+        // person), not by how often: counting uses let one account push a tag to the top by
+        // posting it over and over.
         let query = r#"
-            SELECT hashtag, COUNT(*) as usage_count
+            SELECT hashtag,
+                   COUNT(DISTINCT substring(sender_pubkey from octet_length(sender_pubkey) - 31)) as usage_count
             FROM k_hashtags
             WHERE block_time >= $1 AND block_time <= $2
             GROUP BY hashtag
@@ -4836,6 +4979,43 @@ mod pubkey_variant_tests {
 }
 
 #[cfg(test)]
+mod cursor_tests {
+    use super::PostgresDbManager;
+    use crate::database_trait::QueryOptions;
+
+    fn opts(before: Option<&str>, after: Option<&str>) -> QueryOptions {
+        QueryOptions {
+            limit: Some(20),
+            before: before.map(str::to_string),
+            after: after.map(str::to_string),
+            sort_descending: true,
+        }
+    }
+
+    #[test]
+    fn only_after_runs_oldest_first_and_is_reversed() {
+        let (o, reversed) = PostgresDbManager::orient_cursors(opts(None, Some("1700_5"))).unwrap();
+        assert!(reversed && !o.sort_descending);
+        // With `before` too, or neither, the page is newest-first as it was.
+        let (o, reversed) = PostgresDbManager::orient_cursors(opts(Some("1800_1"), Some("1700_5"))).unwrap();
+        assert!(!reversed && o.sort_descending);
+        let (o, reversed) = PostgresDbManager::orient_cursors(opts(None, None)).unwrap();
+        assert!(!reversed && o.sort_descending);
+    }
+
+    #[test]
+    fn a_malformed_cursor_is_an_error_and_an_empty_one_is_none() {
+        assert!(PostgresDbManager::orient_cursors(opts(None, Some("1700_x"))).is_err());
+        assert!(PostgresDbManager::orient_cursors(opts(Some("x"), None)).is_err());
+        // A timestamp past BIGINT would wrap to a negative block time.
+        assert!(PostgresDbManager::orient_cursors(opts(Some("18446744073709551615_1"), None)).is_err());
+        let (o, reversed) = PostgresDbManager::orient_cursors(opts(Some(""), Some(" "))).unwrap();
+        assert!(o.before.is_none() && o.after.is_none() && !reversed);
+        assert!(PostgresDbManager::is_valid_cursor("1700"));
+    }
+}
+
+#[cfg(test)]
 mod public_room_tests {
     use super::public_rooms;
 
@@ -4849,5 +5029,226 @@ mod public_room_tests {
             vec!["kaspa".to_string(), "kaspa-german".to_string()]
         );
         assert!(public_rooms(Some("")).is_empty());
+    }
+}
+
+/// The feed queries against a real Postgres (schema from the processor's up.sql, in a scratch
+/// schema it drops first). Run with
+/// `KACHAT_WEBSERVER_TEST_DB=postgres://user:pass@host/db cargo test -p kachat-webserver -- --ignored`.
+#[cfg(test)]
+mod postgres_tests {
+    use super::PostgresDbManager;
+    use crate::database_trait::{DatabaseError, DatabaseInterface, QueryOptions};
+    use crate::models::ContentRecord;
+    use std::str::FromStr;
+
+    /// What the processor adds outside up.sql, as far as these queries read it.
+    const EXTRA_SCHEMA: &str = r#"
+        ALTER TABLE k_contents DROP CONSTRAINT IF EXISTS k_contents_content_type_check;
+        ALTER TABLE k_contents ADD CONSTRAINT k_contents_content_type_check
+            CHECK (content_type IN ('post', 'reply', 'repost', 'quote', 'poll'));
+        ALTER TABLE k_contents ADD COLUMN IF NOT EXISTS edited_at BIGINT;
+        ALTER TABLE k_contents ADD COLUMN IF NOT EXISTS message_text TEXT;
+        ALTER TABLE k_broadcasts ADD COLUMN IF NOT EXISTS nickname_text TEXT;
+        CREATE TABLE k_polls (post_id BYTEA PRIMARY KEY, options TEXT NOT NULL, closes_at BIGINT NOT NULL, block_time BIGINT NOT NULL);
+        CREATE TABLE k_poll_votes (transaction_id BYTEA PRIMARY KEY, poll_id BYTEA NOT NULL, voter_pubkey BYTEA NOT NULL,
+            option_index INT NOT NULL, block_time BIGINT NOT NULL, sender_signature BYTEA UNIQUE NOT NULL);
+        CREATE TABLE k_tips (id BIGSERIAL NOT NULL, transaction_id BYTEA PRIMARY KEY, block_time BIGINT NOT NULL,
+            sender_pubkey BYTEA NOT NULL, sender_signature BYTEA UNIQUE NOT NULL, post_id BYTEA NOT NULL,
+            author_pubkey BYTEA NOT NULL, amount BIGINT NOT NULL);
+    "#;
+
+    fn key(prefix: u8, x: u8) -> Vec<u8> {
+        let mut k = vec![prefix];
+        k.extend([x; 32]);
+        k
+    }
+
+    fn tx(n: u8) -> Vec<u8> {
+        vec![n; 32]
+    }
+
+    fn page(limit: u64, before: Option<&str>, after: Option<&str>) -> QueryOptions {
+        QueryOptions {
+            limit: Some(limit),
+            before: before.map(str::to_string),
+            after: after.map(str::to_string),
+            sort_descending: true,
+        }
+    }
+
+    async fn setup() -> Option<PostgresDbManager> {
+        let url = std::env::var("KACHAT_WEBSERVER_TEST_DB").ok()?;
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::raw_sql("DROP SCHEMA IF EXISTS webserver_test CASCADE; CREATE SCHEMA webserver_test")
+            .execute(&admin)
+            .await
+            .unwrap();
+        let options = sqlx::postgres::PgConnectOptions::from_str(&url)
+            .unwrap()
+            .options([("search_path", "webserver_test")]);
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_with(options).await.unwrap();
+        let schema = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../kachat-transaction-processor/src/migrations/schema/up.sql"
+        ))
+        .unwrap()
+        .replace("CREATE EXTENSION IF NOT EXISTS pg_stat_statements;", "");
+        sqlx::raw_sql(&schema).execute(&pool).await.unwrap();
+        sqlx::raw_sql(EXTRA_SCHEMA).execute(&pool).await.unwrap();
+        Some(PostgresDbManager { pool })
+    }
+
+    async fn content(db: &PostgresDbManager, n: u8, sender: &[u8], at: i64, tags: &[&str]) {
+        sqlx::query(
+            "INSERT INTO k_contents (transaction_id, block_time, sender_pubkey, sender_signature, \
+             base64_encoded_message, content_type) VALUES ($1, $2, $3, $4, 'aGk=', 'post')",
+        )
+        .bind(tx(n))
+        .bind(at)
+        .bind(sender)
+        .bind(vec![n; 64])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        for tag in tags {
+            sqlx::query("INSERT INTO k_hashtags (sender_pubkey, content_id, block_time, hashtag) VALUES ($1, $2, $3, $4)")
+                .bind(sender)
+                .bind(tx(n))
+                .bind(at)
+                .bind(*tag)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn relation(db: &PostgresDbManager, table: &str, n: u8, sender: &[u8], target: &[u8]) {
+        let (action_col, action, target_col) = if table == "k_follows" {
+            ("following_action", "follow", "followed_user_pubkey")
+        } else {
+            ("blocking_action", "block", "blocked_user_pubkey")
+        };
+        sqlx::query(&format!(
+            "INSERT INTO {table} (transaction_id, block_time, sender_pubkey, sender_signature, {action_col}, {target_col}) \
+             VALUES ($1, $2, $3, $4, '{action}', $5)"
+        ))
+        .bind(tx(n))
+        .bind(n as i64)
+        .bind(sender)
+        .bind(vec![n; 64])
+        .bind(target)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    fn ids(items: &[crate::models::KPostRecord]) -> Vec<String> {
+        items.iter().map(|p| p.transaction_id[..2].to_string()).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Postgres: KACHAT_WEBSERVER_TEST_DB"]
+    async fn feeds_match_either_form_of_a_key_and_page_after_a_cursor() {
+        let Some(db) = setup().await else { return };
+        // alice signs with 03 + x; mentions name her 02 + x. Bob's profile is under 02, alice
+        // follows him under 03; she follows carol and dave too, and blocks dave.
+        let (alice, alice_even) = (key(3, 0xa1), key(2, 0xa1));
+        let (bob, carol, dave) = (key(2, 0xb2), key(3, 0xc3), key(2, 0xd4));
+        sqlx::query(
+            "INSERT INTO k_broadcasts (transaction_id, block_time, sender_pubkey, sender_signature, \
+             base64_encoded_nickname, base64_encoded_message) VALUES ($1, 1, $2, $3, 'Ym9i', '')",
+        )
+        .bind(tx(0xee))
+        .bind(&bob)
+        .bind(vec![0xeeu8; 64])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        for (n, at) in [(0x11, 1000), (0x12, 2000), (0x13, 3000), (0x14, 4000), (0x15, 5000)] {
+            content(&db, n, &bob, at, &["spam"]).await;
+        }
+        content(&db, 0x21, &carol, 1500, &["kaspa"]).await;
+        content(&db, 0x31, &dave, 2500, &[]).await;
+        content(&db, 0x41, &alice, 3500, &["kaspa"]).await;
+        relation(&db, "k_follows", 0x51, &alice, &key(3, 0xb2)).await;
+        relation(&db, "k_follows", 0x52, &alice, &key(2, 0xc3)).await;
+        relation(&db, "k_follows", 0x53, &alice, &dave).await;
+        relation(&db, "k_blocks", 0x54, &alice, &key(3, 0xd4)).await;
+        // Mentions of alice: by bob (counts), by dave (blocked), by herself (never a notification).
+        for (n, by, at) in [(0x12u8, &bob, 2000i64), (0x31, &dave, 2500), (0x41, &alice, 3500)] {
+            sqlx::query(
+                "INSERT INTO k_mentions (content_id, content_type, mentioned_pubkey, block_time, sender_pubkey) \
+                 VALUES ($1, 'post', $2, $3, $4)",
+            )
+            .bind(tx(n))
+            .bind(&alice_even)
+            .bind(at)
+            .bind(by)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        let alice_hex = hex::encode(&alice);
+
+        // Following: bob (followed under the other parity) and carol, not blocked dave.
+        let feed = db.get_content_following(&alice_hex, page(10, None, None)).await.unwrap();
+        assert_eq!(ids(&feed.items), ["15", "14", "13", "12", "21", "11"]);
+        assert_eq!(feed.items[0].user_nickname.as_deref(), Some("Ym9i"));
+        // After a cursor: the rows right after it (not the newest), still newest first.
+        let after_12 = format!("2000_{}", feed.items[3].id);
+        let newer = db.get_content_following(&alice_hex, page(2, None, Some(&after_12))).await.unwrap();
+        assert_eq!(ids(&newer.items), ["14", "13"]);
+        assert!(newer.pagination.has_more);
+        // A malformed cursor is refused; an empty one is no cursor.
+        let bad = db.get_content_following(&alice_hex, page(2, None, Some("2000_x"))).await;
+        assert!(matches!(bad, Err(DatabaseError::InvalidInput(_))));
+        let empty = db.get_content_following(&alice_hex, page(10, Some(""), None)).await.unwrap();
+        assert_eq!(empty.items.len(), 6);
+
+        // The global feed pages after a cursor the same way.
+        let all = db.get_all_posts(&alice_hex, page(3, None, Some(&after_12))).await.unwrap();
+        assert_eq!(ids(&all.items), ["14", "41", "13"], "dave is blocked");
+
+        // Notifications and their count find the 02 mentions for the 03 key, and for the 02 key
+        // too (where dave counts: his block was made with the 03 key, and blocks are read by the
+        // requester's exact key, as before).
+        for (who, expected) in [(&alice, 1), (&alice_even, 2)] {
+            let who = hex::encode(who);
+            assert_eq!(db.get_notification_count(&who, None).await.unwrap(), expected);
+            assert_eq!(db.get_notification_count(&who, Some("2000_0".into())).await.unwrap(), expected);
+            assert_eq!(db.get_notification_count(&who, Some("2500_999999".into())).await.unwrap(), 0);
+            let n = db.get_notifications(&who, page(10, None, None)).await.unwrap();
+            assert_eq!(n.items.len() as u64, expected);
+            let last = n.items.last().unwrap();
+            assert!(matches!(&last.content, ContentRecord::Post(p) if p.transaction_id.starts_with("12")));
+        }
+        // After a cursor, the notifications right after it.
+        let after = db.get_notifications(&hex::encode(&alice_even), page(1, None, Some("1999_0"))).await.unwrap();
+        assert!(matches!(&after.items[0].content, ContentRecord::Post(p) if p.transaction_id.starts_with("12")));
+        // Mentions tab: an exact match left a 03 user's empty.
+        let mentions = db.get_contents_mentioning_user(&alice_hex, &alice_hex, page(10, None, None)).await.unwrap();
+        assert_eq!(mentions.items.len(), 2, "bob's and her own; dave is blocked");
+
+        // Follow list: bob's profile though the follow names his other form.
+        let followed = db.get_followed_users_by_requester(&alice_hex, page(10, None, None)).await.unwrap();
+        let bob_row = followed.items.iter().find(|r| r.sender_pubkey.ends_with(&"b2".repeat(32))).unwrap();
+        assert_eq!(bob_row.base64_encoded_nickname, "Ym9i");
+        let blocked = db.get_blocked_users_by_requester(&alice_hex, page(10, None, None)).await.unwrap();
+        assert_eq!(blocked.items.len(), 1);
+
+        // One post: its author's profile.
+        let (post, _) = db.get_content_by_id(&hex::encode(tx(0x11)), &alice_hex).await.unwrap().unwrap();
+        assert!(matches!(post, ContentRecord::Post(p) if p.user_nickname.as_deref() == Some("Ym9i")));
+
+        // Trending counts people: two used #kaspa, one (five times) #spam.
+        let trending = db.get_trending_hashtags(0, 10_000, 10).await.unwrap();
+        assert_eq!(trending, vec![("kaspa".to_string(), 2), ("spam".to_string(), 1)]);
+
+        // Most active, from the cached counts.
+        let counts = db.get_content_counts(0, 10_000).await.unwrap();
+        let active = db.get_most_active_users(&alice_hex, page(10, None, None), &counts).await.unwrap();
+        assert_eq!(active.items.len(), 1, "only bob has a profile");
+        assert_eq!(active.items[0].3, 5);
     }
 }

@@ -22,11 +22,19 @@ pub const BLOCKED_ADDRESSES_SQL: &str = "SELECT address FROM kachat_address_bloc
 /// Similar to KaspaDbClient in Simply Kaspa Indexer
 pub struct KDbClient {
     pool: DbPool,
+    /// The NOTIFY channel the trigger fires on: the listener's `--channel`.
+    channel: String,
 }
 
 impl KDbClient {
     pub fn new(pool: DbPool) -> Self {
-        Self { pool }
+        Self { pool, channel: "transaction_channel".to_string() }
+    }
+
+    /// The trigger notifies `channel` (the `--channel` the listener LISTENs on).
+    pub fn with_channel(mut self, channel: &str) -> Self {
+        self.channel = channel.to_string();
+        self
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -221,6 +229,10 @@ impl KDbClient {
         // action per pair (IDX-035), both for reindex.rs.
         self.create_recovery_schema().await?;
 
+        // Step 1l: transactions parked for a later retry (tx_retry.rs), and one profile per key.
+        self.create_retry_schema().await?;
+        self.dedupe_profiles().await?;
+
         // Step 2: idempotently (re)assert the notification function + trigger on EVERY startup,
         // regardless of fresh/upgrade/up-to-date branch and regardless of `upgrade_db`.
         // This self-heals a trigger dropped by a simply-kaspa-indexer schema migration
@@ -413,6 +425,106 @@ impl KDbClient {
                     .await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The K-network signature ledger (see `notify_function_body`): every signature of a `k:1:`
+    /// action KaChat would also verify, with the earliest block time it was seen at. The
+    /// trigger fills it as the ingester inserts; at start the last hour still in `transactions`
+    /// (read by its block-time index) is added, for what came while the trigger was older, and
+    /// a reindex walk adds what the node still holds (reindex.rs). Signatures older than all of
+    /// that were never seen and are not here. The primary key is `..._pkey`, clear of the schema
+    /// verifier's `idx_k_%` pattern.
+    async fn create_k_signature_ledger(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS kachat_k_signatures (\
+                sender_signature BYTEA PRIMARY KEY, \
+                block_time BIGINT NOT NULL)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(K_SIG_FUNCTION).execute(&self.pool).await?;
+        let since = chrono::Utc::now().timestamp_millis() - 3_600_000;
+        let added = sqlx::query(
+            "INSERT INTO kachat_k_signatures (sender_signature, block_time) \
+             SELECT sig, MIN(block_time) FROM ( \
+                 SELECT kachat_k_sig(t.payload) AS sig, t.block_time FROM transactions t \
+                 WHERE t.block_time > $1 AND substring(t.payload FROM 1 FOR 4) = 'k:1:'::bytea) k \
+             WHERE sig IS NOT NULL GROUP BY sig \
+             ON CONFLICT (sender_signature) DO UPDATE \
+                 SET block_time = LEAST(kachat_k_signatures.block_time, EXCLUDED.block_time) \
+                 WHERE EXCLUDED.block_time < kachat_k_signatures.block_time",
+        )
+        .bind(since)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if added > 0 {
+            info!("K-network signatures: {} from the last hour recorded", added);
+        }
+        Ok(())
+    }
+
+    /// Transactions parked for a later try (tx_retry.rs): one whose processing failed on the
+    /// database (a deadlock, a dropped connection, a pool timeout), and a vote, edit, poll vote
+    /// or tip that came before its target was indexed. Payload, block time and hash are kept, so
+    /// a retry does not depend on the ingester's one-hour retention. Index names are clear of the
+    /// verifier's `idx_k_%` pattern.
+    async fn create_retry_schema(&self) -> Result<()> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS kachat_tx_retry (
+                transaction_id BYTEA PRIMARY KEY,
+                payload BYTEA NOT NULL,
+                block_time BIGINT,
+                block_hash BYTEA,
+                recovered BOOLEAN NOT NULL DEFAULT false,
+                quiet BOOLEAN NOT NULL DEFAULT false,
+                reason TEXT NOT NULL,
+                target_id BYTEA,
+                first_seen BIGINT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_at BIGINT NOT NULL,
+                last_error TEXT
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        create_index_if_missing(&self.pool, "CREATE INDEX IF NOT EXISTS tx_retry_next_at ON kachat_tx_retry(next_at)").await?;
+        create_index_if_missing(
+            &self.pool,
+            "CREATE INDEX IF NOT EXISTS tx_retry_target ON kachat_tx_retry(target_id) WHERE target_id IS NOT NULL",
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// One profile row per x-only key. Two updates by one key on different workers could both
+    /// insert (k_protocol.rs now takes a per-key lock); the rows that left are cleaned up once:
+    /// the newest by block time (then id) is kept. `k_broadcasts` holds one row per person, a
+    /// small table, and a `k_vars` key makes later starts skip it.
+    async fn dedupe_profiles(&self) -> Result<()> {
+        let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM k_vars WHERE key = 'profiles_deduped')")
+            .fetch_one(&self.pool)
+            .await?;
+        if done {
+            return Ok(());
+        }
+        let removed = sqlx::query(
+            "DELETE FROM k_broadcasts a USING k_broadcasts b \
+             WHERE substring(a.sender_pubkey from 2) = substring(b.sender_pubkey from 2) \
+               AND (a.block_time, a.id) < (b.block_time, b.id)",
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        sqlx::query("INSERT INTO k_vars (key, value) VALUES ('profiles_deduped', '1') ON CONFLICT (key) DO NOTHING")
+            .execute(&self.pool)
+            .await?;
+        if removed > 0 {
+            info!("Profiles: removed {} older duplicate row(s) of one key", removed);
         }
         Ok(())
     }
@@ -951,17 +1063,23 @@ impl KDbClient {
         .execute(&self.pool)
         .await?;
 
-        // The function (NOTIFY_FUNCTION_BODY) and the trigger are (re)created only when they
+        // K-network signatures the trigger records (see `notify_function_body`), and the
+        // function that reads one from a payload. `CREATE OR REPLACE FUNCTION` takes no lock on
+        // any table.
+        self.create_k_signature_ledger().await?;
+
+        // The function (`notify_function_body`) and the trigger are (re)created only when they
         // differ from what is wanted: each start dropped and re-created the trigger, under an
         // ACCESS EXCLUSIVE lock on `transactions`, the busiest table, waiting behind every read
-        // of it.
+        // of it. Replacing the function alone takes no lock on the table.
+        let wanted = notify_function_body(&self.channel);
         let body: Option<String> =
             sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure('notify_transaction()')")
                 .fetch_optional(&self.pool)
                 .await?;
-        if body.as_deref() != Some(NOTIFY_FUNCTION_BODY) {
+        if body.as_deref() != Some(wanted.as_str()) {
             sqlx::query(&format!(
-                "CREATE OR REPLACE FUNCTION notify_transaction() RETURNS TRIGGER AS $${NOTIFY_FUNCTION_BODY}$$ LANGUAGE plpgsql"
+                "CREATE OR REPLACE FUNCTION notify_transaction() RETURNS TRIGGER AS $${wanted}$$ LANGUAGE plpgsql"
             ))
             .execute(&self.pool)
             .await?;
@@ -995,23 +1113,39 @@ impl KDbClient {
     }
 }
 
-/// `notify_transaction()`'s body (`pg_proc.prosrc`): what `create_notification_system` checks.
+/// `notify_transaction()`'s body (`pg_proc.prosrc`) for `channel`: what
+/// `create_notification_system` checks. `channel` is the `--channel` the listener LISTENs on
+/// (it was always `transaction_channel` here, so another `--channel` heard nothing); config.rs
+/// allows only letters, digits and `_`, so it goes into the SQL string as it is.
 /// Fire on KaChat payloads only:
 ///   - canonical KaChat payloads ('kchat:1:' = hex 6b636861743a313a): both KaChat posts and
 ///     KaChat broadcasts start with `kchat:1:`;
 ///   - pre-rebrand KaChat broadcast payloads ('ciph_msg:1:bcast:' =
 ///     hex 636970685f6d73673a313a62636173743a).
-/// Legacy K-social 'k:1:' (hex 6b3a313a) is deliberately NOT matched: it is a separate network,
-/// not KaChat, and indexing it would pollute KaChat stats.
-const NOTIFY_FUNCTION_BODY: &str = r#"
+/// Legacy K-social 'k:1:' (hex 6b3a313a) is deliberately NOT notified: it is a separate network,
+/// not KaChat, and indexing it would pollute KaChat stats. Its signatures are recorded though
+/// (`kachat_k_signatures`, via `kachat_k_sig`): K signs the same strings KaChat verifies for
+/// follows, blocks, profiles, votes and quotes, so an old K action copied into a `kchat:1:`
+/// transaction would verify; the processor refuses such a copy (k_protocol.rs `begin_claimed`).
+/// The payload's first bytes are compared as bytes: hex-encoding the whole payload (a voice note
+/// is up to 1 MB) on every insert of the ingester's busiest table only to read 17 bytes of it
+/// cost for nothing.
+pub fn notify_function_body(channel: &str) -> String {
+    NOTIFY_FUNCTION_TEMPLATE.replace("{channel}", channel)
+}
+
+const NOTIFY_FUNCTION_TEMPLATE: &str = r#"
+            DECLARE
+                head BYTEA := substring(NEW.payload FROM 1 FOR 17);
+                k_sig BYTEA;
             BEGIN
-                IF substr(encode(NEW.payload, 'hex'), 1, 16) = '6b636861743a313a'
-                   OR substr(encode(NEW.payload, 'hex'), 1, 34) = '636970685f6d73673a313a62636173743a' THEN
-                    PERFORM pg_notify('transaction_channel', encode(NEW.transaction_id, 'hex'));
+                IF substring(head FROM 1 FOR 8) = '\x6b636861743a313a'::bytea
+                   OR head = '\x636970685f6d73673a313a62636173743a'::bytea THEN
+                    PERFORM pg_notify('{channel}', encode(NEW.transaction_id, 'hex'));
                 END IF;
                 -- Count every kchat:1: transaction (what KaChat writes), by minute and kind. Never
                 -- allowed to fail the ingester's insert: a counting error only loses that count.
-                IF substr(encode(NEW.payload, 'hex'), 1, 16) = '6b636861743a313a' THEN
+                IF substring(head FROM 1 FOR 8) = '\x6b636861743a313a'::bytea THEN
                     BEGIN
                         INSERT INTO kachat_tx_minutes (minute, kind, n)
                         VALUES (
@@ -1024,8 +1158,53 @@ const NOTIFY_FUNCTION_BODY: &str = r#"
                         NULL;
                     END;
                 END IF;
+                -- A K-network action's signature, with the earliest block time it was seen at.
+                -- Never allowed to fail the insert either.
+                IF substring(head FROM 1 FOR 4) = '\x6b3a313a'::bytea THEN
+                    BEGIN
+                        k_sig := kachat_k_sig(NEW.payload);
+                        IF k_sig IS NOT NULL THEN
+                            INSERT INTO kachat_k_signatures (sender_signature, block_time)
+                            VALUES (k_sig, COALESCE(NEW.block_time, (extract(epoch from now()) * 1000)::BIGINT))
+                            ON CONFLICT (sender_signature) DO UPDATE
+                                SET block_time = LEAST(kachat_k_signatures.block_time, EXCLUDED.block_time)
+                                WHERE EXCLUDED.block_time < kachat_k_signatures.block_time;
+                        END IF;
+                    EXCEPTION WHEN OTHERS THEN
+                        NULL;
+                    END;
+                END IF;
                 RETURN NEW;
             END;
+            "#;
+
+/// `kachat_k_sig(payload)`: the signature (64 bytes) of a K-network action KaChat would also
+/// verify (`k:1:<action>:<pubkey>:<signature>:…`, action `broadcast`, `follow`, `block`, `vote`
+/// or `quote`), else NULL. The same rule as k_protocol.rs `k_network_signature`, which the
+/// reindex walk uses. Posts and replies are left out: KaChat refuses a post without its marker,
+/// which K posts don't carry, so their signatures can't be replayed here.
+const K_SIG_FUNCTION: &str = r#"
+            CREATE OR REPLACE FUNCTION kachat_k_sig(payload BYTEA) RETURNS BYTEA AS $$
+            DECLARE
+                head TEXT;
+                sig TEXT;
+            BEGIN
+                IF substring(payload FROM 1 FOR 4) IS DISTINCT FROM '\x6b3a313a'::bytea THEN
+                    RETURN NULL;
+                END IF;
+                head := encode(substring(payload FROM 1 FOR 400), 'escape');
+                IF split_part(head, ':', 3) NOT IN ('broadcast', 'follow', 'block', 'vote', 'quote') THEN
+                    RETURN NULL;
+                END IF;
+                sig := split_part(head, ':', 5);
+                IF sig !~ '^[0-9a-fA-F]{128}$' THEN
+                    RETURN NULL;
+                END IF;
+                RETURN decode(sig, 'hex');
+            EXCEPTION WHEN OTHERS THEN
+                RETURN NULL;
+            END;
+            $$ LANGUAGE plpgsql IMMUTABLE
             "#;
 
 /// Whether `transaction_notify_trigger`, as `pg_get_triggerdef` and `tgenabled` give it, is the
@@ -1106,14 +1285,21 @@ pub async fn create_pool(config: &AppConfig) -> Result<DbPool> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Transaction {
     pub transaction_id: String,
     pub payload: Option<String>,
     pub block_time: Option<i64>,
+    /// The block that holds it, as the ingester (or a reindex, or the retry table) has it: the
+    /// node is asked about the tx from there (public-chat senders, tip outputs).
+    pub block_hash: Option<Vec<u8>>,
     /// Read from `kachat_recovered_transactions` (a reindex put it there), not the live
     /// ingester table: history, so its pushes stay quiet (worker.rs).
     pub recovered: bool,
+    /// Parked in `kachat_tx_retry` (tx_retry.rs): a worker that processes it removes the row.
+    pub parked: bool,
+    /// Parked while its pushes were quiet (a startup catch-up row): they stay quiet on a retry.
+    pub parked_quiet: bool,
 }
 
 pub async fn fetch_transaction(
@@ -1123,13 +1309,27 @@ pub async fn fetch_transaction(
     // Convert hex string back to bytea for database query
     let transaction_id_bytes = hex::decode(transaction_id_hex)?;
 
-    // The ingester's row, else the copy a reindex recovered (kachat-audits IDX-036).
+    // The ingester's row, else the copy a reindex recovered (kachat-audits IDX-036), else the
+    // copy a retry parked (tx_retry.rs: the ingester keeps an hour only). Whether it is parked,
+    // and how, is read with it.
     let row = sqlx::query(
         r#"
-        SELECT transaction_id, payload, block_time, false AS recovered FROM transactions WHERE transaction_id = $1
-        UNION ALL
-        SELECT transaction_id, payload, block_time, true AS recovered FROM kachat_recovered_transactions WHERE transaction_id = $1
-        LIMIT 1
+        WITH src AS (
+            SELECT transaction_id, payload, block_time, block_hash, false AS recovered, 1 AS pri
+              FROM transactions WHERE transaction_id = $1
+            UNION ALL
+            SELECT transaction_id, payload, block_time, block_hash, true AS recovered, 2 AS pri
+              FROM kachat_recovered_transactions WHERE transaction_id = $1
+            UNION ALL
+            SELECT transaction_id, payload, block_time, block_hash, recovered, 3 AS pri
+              FROM kachat_tx_retry WHERE transaction_id = $1
+        )
+        SELECT s.transaction_id, s.payload, s.block_time, s.block_hash,
+               s.recovered OR COALESCE(r.recovered, false) AS recovered,
+               r.transaction_id IS NOT NULL AS parked, COALESCE(r.quiet, false) AS parked_quiet
+          FROM src s LEFT JOIN kachat_tx_retry r ON r.transaction_id = $1
+         ORDER BY s.pri
+         LIMIT 1
         "#,
     )
     .bind(&transaction_id_bytes)
@@ -1144,7 +1344,10 @@ pub async fn fetch_transaction(
             transaction_id: hex::encode(&transaction_id),
             payload: payload.map(|p| hex::encode(&p)),
             block_time: row.get("block_time"),
+            block_hash: row.get("block_hash"),
             recovered: row.get("recovered"),
+            parked: row.get("parked"),
+            parked_quiet: row.get("parked_quiet"),
         }))
     } else {
         Ok(None)
@@ -1469,7 +1672,9 @@ mod ddl_tests {
         assert!(!notify_trigger_is_current(&live.replace("public.transactions", "public.transactions_old"), "O"));
         assert!(!notify_trigger_is_current("", "O"));
         // The function is compared by its body as created.
-        assert!(NOTIFY_FUNCTION_BODY.contains("PERFORM pg_notify('transaction_channel'"));
+        assert!(notify_function_body("transaction_channel").contains("PERFORM pg_notify('transaction_channel'"));
+        assert!(notify_function_body("other_1").contains("PERFORM pg_notify('other_1'"));
+        assert!(!NOTIFY_FUNCTION_TEMPLATE.replace("{channel}", "").contains('{'));
     }
 
     #[test]
@@ -1584,7 +1789,7 @@ mod startup_ddl_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!((enabled.as_str(), body.as_str()), ("O", NOTIFY_FUNCTION_BODY));
+        assert_eq!((enabled.as_str(), body.as_str()), ("O", notify_function_body("transaction_channel").as_str()));
         // It fires for a KaChat payload.
         sqlx::query("INSERT INTO transactions VALUES ('\\x01', 'kchat:1:post:x'::bytea, 60000)").execute(&pool).await.unwrap();
         let counted: i64 = sqlx::query_scalar("SELECT n FROM kachat_tx_minutes WHERE minute = 1 AND kind = 'post'")

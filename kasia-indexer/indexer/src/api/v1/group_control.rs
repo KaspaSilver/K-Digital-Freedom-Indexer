@@ -1,4 +1,5 @@
 use crate::api::to_rpc_address;
+use crate::api::v1::paging;
 use crate::context::IndexerContext;
 use anyhow::bail;
 use axum::extract::{Query, State};
@@ -7,14 +8,13 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use indexer_actors::metrics::SharedMetrics;
-use indexer_db::AddressPayload;
+use indexer_db::{AddressPayload, SharedImmutable};
 use indexer_db::messages::group_control::{
     GroupControlByRecipientPartition, GroupControlBySenderPartition, GroupControlKeyByRecipient,
     GroupControlKeyBySender, TxIdToGroupControlPartition,
 };
 use indexer_db::processing::tx_id_to_acceptance::TxIDToAcceptancePartition;
 use indexer_db::{IntoBytes, TryFromBytes};
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use std::mem::size_of;
 use tokio::task::spawn_blocking;
@@ -166,82 +166,35 @@ async fn get_group_control_by_sender(
         }
         None => None,
     };
-    let from_block_time = params
-        .block_time
-        .unwrap_or_else(|| cursor_key.map(|key| key.block_time.get()).unwrap_or(0));
+    // A recent cursor also looks a little before itself for rows indexed late (`paging`).
+    let (from_block_time, late_from) = paging::cursor_read_start(
+        cursor_key.map(|key| key.block_time.get()),
+        params.block_time,
+        paging::now_ms(),
+    );
 
     let metrics = state.metrics.clone();
     let db_read_started = std::time::Instant::now();
     let result = spawn_blocking(move || {
         let rtx = state.tx_keyspace.read_tx();
-
-        let mut seen_tx_ids = std::collections::HashSet::with_capacity(limit);
-
-        state
+        let rows = state
             .group_control_by_sender_partition
-            .get_by_sender_from_block_time(&rtx, &sender, from_block_time)
-            .process_results(|iter| {
-                iter.filter(|message| {
-                    cursor_key
-                        .as_ref()
-                        .is_none_or(|cursor| message.as_bytes() > cursor.as_bytes())
-                        && seen_tx_ids.insert(message.tx_id)
-                })
-                // A row whose payload is gone is skipped, not a 500 for the whole page. Skipped
-                // before take(limit), so the page still fills.
-                .map(|message_key| -> anyhow::Result<Option<GroupControlResponse>> {
-                    let block_time = message_key.block_time.into();
-
-                    let sender_str =
-                        match to_rpc_address(&message_key.sender, state.context.network_type) {
-                            Ok(Some(addr)) => addr.to_string(),
-                            Ok(None) => String::new(),
-                            Err(e) => bail!("Address conversion error: {}", e),
-                        };
-                    let recipient =
-                        to_rpc_address(&message_key.recipient, state.context.network_type)?
-                            .map(|address| address.to_string());
-
-                    let acceptance = state
-                        .tx_id_to_acceptance_partition
-                        .acceptance_by_tx_id_rtx(&rtx, &message_key.tx_id)?;
-
-                    let (accepting_block, accepting_daa_score) =
-                        if let Some(acceptance) = acceptance {
-                            (
-                                Some(faster_hex::hex_string(
-                                    &acceptance.header.accepting_block_hash,
-                                )),
-                                Some(acceptance.header.accepting_daa.into()),
-                            )
-                        } else {
-                            (None, None)
-                        };
-                    let Some(sealed_hex) = state
-                        .tx_id_to_group_control_partition
-                        .get_rtx(&rtx, &message_key.tx_id)?
-                    else {
-                        tracing::debug!(tx_id = %faster_hex::hex_string(&message_key.tx_id), "group control: skipping a row whose payload is missing");
-                        return Ok(None);
-                    };
-                    let message_payload = faster_hex::hex_string(sealed_hex.as_ref());
-
-                    Ok(Some(GroupControlResponse {
-                        tx_id: faster_hex::hex_string(&message_key.tx_id),
-                        sender: sender_str,
-                        recipient,
-                        block_time,
-                        cursor: faster_hex::hex_string(message_key.as_bytes()),
-                        accepting_block,
-                        accepting_daa_score,
-                        message_payload,
-                    }))
-                })
-                .filter_map(Result::transpose)
-                .take(limit)
-                .collect::<Result<Vec<_>, _>>()
-            })
-            .flatten()
+            .get_by_sender_from_block_time(&rtx, &sender, from_block_time);
+        // A row whose payload is gone is skipped, not a 500 for the whole page, and the page
+        // still fills.
+        paging::cursor_page(
+            rows,
+            limit,
+            late_from,
+            |key| key.block_time.get(),
+            |key| key.tx_id,
+            |key| {
+                cursor_key
+                    .as_ref()
+                    .is_none_or(|cursor| key.as_bytes() > cursor.as_bytes())
+            },
+            |key| control_row_by_sender(&state, &rtx, key),
+        )
     })
     .await;
     metrics.increment_db_read_ops_total(1);
@@ -340,72 +293,35 @@ async fn get_group_control_by_recipient(
         }
         None => None,
     };
-    let from_block_time = params
-        .block_time
-        .unwrap_or_else(|| cursor_key.map(|key| key.block_time.get()).unwrap_or(0));
+    // A recent cursor also looks a little before itself for rows indexed late (`paging`).
+    let (from_block_time, late_from) = paging::cursor_read_start(
+        cursor_key.map(|key| key.block_time.get()),
+        params.block_time,
+        paging::now_ms(),
+    );
 
     let metrics = state.metrics.clone();
     let db_read_started = std::time::Instant::now();
     let result = spawn_blocking(move || {
         let rtx = state.tx_keyspace.read_tx();
-        let mut seen_tx_ids = std::collections::HashSet::with_capacity(limit);
-
-        state
+        let rows = state
             .group_control_by_recipient_partition
-            .get_by_recipient_from_block_time(&rtx, &recipient, from_block_time)
-            .process_results(|iter| {
-                iter.filter(|(message, _sender)| {
-                    cursor_key
-                        .as_ref()
-                        .is_none_or(|cursor| message.as_bytes() > cursor.as_bytes())
-                        && seen_tx_ids.insert(message.tx_id)
-                })
-                // A row whose payload is gone is skipped, not a 500 for the whole page. Skipped
-                // before take(limit), so the page still fills.
-                .map(|(message_key, sender_payload)| -> anyhow::Result<Option<GroupControlResponse>> {
-                    let sender = to_rpc_address(&sender_payload, state.context.network_type)?
-                        .map(|address| address.to_string())
-                        .unwrap_or_default();
-                    let recipient =
-                        to_rpc_address(&message_key.recipient, state.context.network_type)?
-                            .map(|address| address.to_string());
-                    let acceptance = state
-                        .tx_id_to_acceptance_partition
-                        .acceptance_by_tx_id_rtx(&rtx, &message_key.tx_id)?;
-                    let (accepting_block, accepting_daa_score) = acceptance
-                        .map(|acceptance| {
-                            (
-                                Some(faster_hex::hex_string(
-                                    &acceptance.header.accepting_block_hash,
-                                )),
-                                Some(acceptance.header.accepting_daa.into()),
-                            )
-                        })
-                        .unwrap_or((None, None));
-                    let Some(payload) = state
-                        .tx_id_to_group_control_partition
-                        .get_rtx(&rtx, &message_key.tx_id)?
-                    else {
-                        tracing::debug!(tx_id = %faster_hex::hex_string(&message_key.tx_id), "group control: skipping a row whose payload is missing");
-                        return Ok(None);
-                    };
-
-                    Ok(Some(GroupControlResponse {
-                        tx_id: faster_hex::hex_string(&message_key.tx_id),
-                        sender,
-                        recipient,
-                        block_time: message_key.block_time.get(),
-                        cursor: faster_hex::hex_string(message_key.as_bytes()),
-                        accepting_block,
-                        accepting_daa_score,
-                        message_payload: faster_hex::hex_string(payload.as_ref()),
-                    }))
-                })
-                .filter_map(Result::transpose)
-                .take(limit)
-                .collect::<Result<Vec<_>, anyhow::Error>>()
-            })
-            .flatten()
+            .get_by_recipient_from_block_time(&rtx, &recipient, from_block_time);
+        // A row whose payload is gone is skipped, not a 500 for the whole page, and the page
+        // still fills.
+        paging::cursor_page(
+            rows,
+            limit,
+            late_from,
+            |(key, _)| key.block_time.get(),
+            |(key, _)| key.tx_id,
+            |(key, _)| {
+                cursor_key
+                    .as_ref()
+                    .is_none_or(|cursor| key.as_bytes() > cursor.as_bytes())
+            },
+            |(key, sender)| control_row_by_recipient(&state, &rtx, key, sender),
+        )
     })
     .await;
     metrics.increment_db_read_ops_total(1);
@@ -463,6 +379,8 @@ pub struct ControlSinceResponse {
 
 /// POST /group-control/since — the union of controls from any of `senders` OR addressed to
 /// `recipient`, with blockTime > sinceBlockTime, oldest first, capped at limit. Deduped by txId.
+/// The cap is applied to the merged lanes before any row is built, a cut inside one block time
+/// sends the rest of it, and rows indexed late just before `since` are sent again (`paging`).
 async fn post_group_control_since(
     State(state): State<GroupControlApi>,
     Json(request): Json<ControlSinceRequest>,
@@ -496,128 +414,45 @@ async fn post_group_control_since(
     let db_read_started = std::time::Instant::now();
     let result = spawn_blocking(move || {
         let rtx = state.tx_keyspace.read_tx();
-        let mut all: Vec<GroupControlResponse> = Vec::new();
-        let mut seen_tx_ids = std::collections::HashSet::new();
-
-        // Controls authored by any of the given senders.
-        for sender in &sender_payloads {
-            let rows = state
-                .group_control_by_sender_partition
-                .get_by_sender_from_block_time(&rtx, sender, since)
-                .process_results(|iter| {
-                    iter.filter(|message| {
-                        message.block_time.get() > since && seen_tx_ids.insert(message.tx_id)
-                    })
-                    .map(|message_key| -> anyhow::Result<Option<GroupControlResponse>> {
-                        let sender_str =
-                            match to_rpc_address(&message_key.sender, state.context.network_type) {
-                                Ok(Some(addr)) => addr.to_string(),
-                                Ok(None) => String::new(),
-                                Err(e) => bail!("Address conversion error: {}", e),
-                            };
-                        let recipient =
-                            to_rpc_address(&message_key.recipient, state.context.network_type)?
-                                .map(|address| address.to_string());
-                        let acceptance = state
-                            .tx_id_to_acceptance_partition
-                            .acceptance_by_tx_id_rtx(&rtx, &message_key.tx_id)?;
-                        let (accepting_block, accepting_daa_score) = acceptance
-                            .map(|a| {
-                                (
-                                    Some(faster_hex::hex_string(&a.header.accepting_block_hash)),
-                                    Some(a.header.accepting_daa.into()),
-                                )
-                            })
-                            .unwrap_or((None, None));
-                        let Some(sealed_hex) = state
-                            .tx_id_to_group_control_partition
-                            .get_rtx(&rtx, &message_key.tx_id)?
-                        else {
-                            tracing::debug!(tx_id = %faster_hex::hex_string(&message_key.tx_id), "group control: skipping a row whose payload is missing");
-                            return Ok(None);
-                        };
-                        Ok(Some(GroupControlResponse {
-                            tx_id: faster_hex::hex_string(&message_key.tx_id),
-                            sender: sender_str,
-                            recipient,
-                            block_time: message_key.block_time.into(),
-                            cursor: faster_hex::hex_string(message_key.as_bytes()),
-                            accepting_block,
-                            accepting_daa_score,
-                            message_payload: faster_hex::hex_string(sealed_hex.as_ref()),
-                        }))
-                    })
-                    .filter_map(Result::transpose)
-                    .take(limit)
-                    .collect::<Result<Vec<_>, anyhow::Error>>()
-                })
-                .flatten()?;
-            all.extend(rows);
-        }
-
-        // Controls addressed to the recipient (first-invite discovery, self-stash).
+        let read_from = since.saturating_sub(paging::LATE_ROW_MARGIN_MS);
+        // Controls authored by any of the given senders, then those addressed to the recipient
+        // (first-invite discovery, self-stash), as one stream in block time order.
+        let mut lanes: Vec<Box<dyn Iterator<Item = anyhow::Result<ControlRow>> + '_>> = sender_payloads
+            .iter()
+            .map(|sender| {
+                let rows = state
+                    .group_control_by_sender_partition
+                    .get_by_sender_from_block_time(&rtx, sender, read_from)
+                    .map(|row| row.map(ControlRow::BySender));
+                Box::new(rows) as Box<dyn Iterator<Item = anyhow::Result<ControlRow>> + '_>
+            })
+            .collect();
         if let Some(recipient) = &recipient_payload {
             let rows = state
                 .group_control_by_recipient_partition
-                .get_by_recipient_from_block_time(&rtx, recipient, since)
-                .process_results(|iter| {
-                    iter.filter(|(message, _sender)| {
-                        message.block_time.get() > since && seen_tx_ids.insert(message.tx_id)
-                    })
-                    .map(|(message_key, sender_payload)| -> anyhow::Result<Option<GroupControlResponse>> {
-                        let sender = to_rpc_address(&sender_payload, state.context.network_type)?
-                            .map(|address| address.to_string())
-                            .unwrap_or_default();
-                        let recipient =
-                            to_rpc_address(&message_key.recipient, state.context.network_type)?
-                                .map(|address| address.to_string());
-                        let acceptance = state
-                            .tx_id_to_acceptance_partition
-                            .acceptance_by_tx_id_rtx(&rtx, &message_key.tx_id)?;
-                        let (accepting_block, accepting_daa_score) = acceptance
-                            .map(|a| {
-                                (
-                                    Some(faster_hex::hex_string(&a.header.accepting_block_hash)),
-                                    Some(a.header.accepting_daa.into()),
-                                )
-                            })
-                            .unwrap_or((None, None));
-                        let Some(payload) = state
-                            .tx_id_to_group_control_partition
-                            .get_rtx(&rtx, &message_key.tx_id)?
-                        else {
-                            tracing::debug!(tx_id = %faster_hex::hex_string(&message_key.tx_id), "group control: skipping a row whose payload is missing");
-                            return Ok(None);
-                        };
-                        Ok(Some(GroupControlResponse {
-                            tx_id: faster_hex::hex_string(&message_key.tx_id),
-                            sender,
-                            recipient,
-                            block_time: message_key.block_time.get(),
-                            cursor: faster_hex::hex_string(message_key.as_bytes()),
-                            accepting_block,
-                            accepting_daa_score,
-                            message_payload: faster_hex::hex_string(payload.as_ref()),
-                        }))
-                    })
-                    .filter_map(Result::transpose)
-                    .take(limit)
-                    .collect::<Result<Vec<_>, anyhow::Error>>()
-                })
-                .flatten()?;
-            all.extend(rows);
+                .get_by_recipient_from_block_time(&rtx, recipient, read_from)
+                .map(|row| row.map(|(key, sender)| ControlRow::ByRecipient(key, sender)));
+            lanes.push(Box::new(rows));
         }
-
-        all.sort_by(|a, b| {
-            a.block_time
-                .cmp(&b.block_time)
-                .then_with(|| a.tx_id.cmp(&b.tx_id))
-        });
-        all.truncate(limit);
-        let latest_block_time = all.iter().map(|c| c.block_time).max().unwrap_or(since);
+        let merged = paging::merge_by_block_time(lanes, ControlRow::block_time);
+        let reply = paging::since_rows(
+            merged,
+            since,
+            limit,
+            ControlRow::block_time,
+            ControlRow::tx_id,
+            |row| match row {
+                ControlRow::BySender(key) => control_row_by_sender(&state, &rtx, key),
+                ControlRow::ByRecipient(key, sender) => {
+                    control_row_by_recipient(&state, &rtx, key, sender)
+                }
+            },
+            // Oldest first by (blockTime, txId), as before.
+            |a, b| a.block_time.cmp(&b.block_time).then_with(|| a.tx_id.cmp(&b.tx_id)),
+        )?;
         Ok::<_, anyhow::Error>(ControlSinceResponse {
-            controls: all,
-            latest_block_time,
+            controls: reply.rows,
+            latest_block_time: reply.latest_block_time,
         })
     })
     .await;
@@ -644,4 +479,101 @@ async fn post_group_control_since(
             }),
         )),
     }
+}
+
+/// One row of a `/since` read, from either index.
+enum ControlRow {
+    BySender(SharedImmutable<GroupControlKeyBySender>),
+    ByRecipient(SharedImmutable<GroupControlKeyByRecipient>, SharedImmutable<AddressPayload>),
+}
+
+impl ControlRow {
+    fn block_time(&self) -> u64 {
+        match self {
+            ControlRow::BySender(key) => key.block_time.get(),
+            ControlRow::ByRecipient(key, _) => key.block_time.get(),
+        }
+    }
+
+    fn tx_id(&self) -> [u8; 32] {
+        match self {
+            ControlRow::BySender(key) => key.tx_id,
+            ControlRow::ByRecipient(key, _) => key.tx_id,
+        }
+    }
+}
+
+/// The acceptance of a control's tx, as the reply shows it.
+fn acceptance_fields(
+    state: &GroupControlApi,
+    rtx: &fjall::ReadTransaction,
+    tx_id: &[u8; 32],
+) -> anyhow::Result<(Option<String>, Option<u64>)> {
+    Ok(state
+        .tx_id_to_acceptance_partition
+        .acceptance_by_tx_id_rtx(rtx, tx_id)?
+        .map(|acceptance| {
+            (
+                Some(faster_hex::hex_string(&acceptance.header.accepting_block_hash)),
+                Some(acceptance.header.accepting_daa.into()),
+            )
+        })
+        .unwrap_or((None, None)))
+}
+
+/// One reply row from the by-sender index. None when its payload is gone (the row is skipped).
+fn control_row_by_sender(
+    state: &GroupControlApi,
+    rtx: &fjall::ReadTransaction,
+    key: &GroupControlKeyBySender,
+) -> anyhow::Result<Option<GroupControlResponse>> {
+    let sender = match to_rpc_address(&key.sender, state.context.network_type) {
+        Ok(Some(addr)) => addr.to_string(),
+        Ok(None) => String::new(),
+        Err(e) => bail!("Address conversion error: {}", e),
+    };
+    let recipient =
+        to_rpc_address(&key.recipient, state.context.network_type)?.map(|address| address.to_string());
+    control_row(state, rtx, &key.tx_id, key.block_time.get(), key.as_bytes(), sender, recipient)
+}
+
+/// One reply row from the by-recipient index. None when its payload is gone.
+fn control_row_by_recipient(
+    state: &GroupControlApi,
+    rtx: &fjall::ReadTransaction,
+    key: &GroupControlKeyByRecipient,
+    sender: &AddressPayload,
+) -> anyhow::Result<Option<GroupControlResponse>> {
+    let sender = to_rpc_address(sender, state.context.network_type)?
+        .map(|address| address.to_string())
+        .unwrap_or_default();
+    let recipient =
+        to_rpc_address(&key.recipient, state.context.network_type)?.map(|address| address.to_string());
+    control_row(state, rtx, &key.tx_id, key.block_time.get(), key.as_bytes(), sender, recipient)
+}
+
+fn control_row(
+    state: &GroupControlApi,
+    rtx: &fjall::ReadTransaction,
+    tx_id: &[u8; 32],
+    block_time: u64,
+    key_bytes: &[u8],
+    sender: String,
+    recipient: Option<String>,
+) -> anyhow::Result<Option<GroupControlResponse>> {
+    let (accepting_block, accepting_daa_score) = acceptance_fields(state, rtx, tx_id)?;
+    let Some(payload) = state.tx_id_to_group_control_partition.get_rtx(rtx, tx_id)? else {
+        tracing::debug!(tx_id = %faster_hex::hex_string(tx_id), "group control: skipping a row whose payload is missing");
+        return Ok(None);
+    };
+    Ok(Some(GroupControlResponse {
+        tx_id: faster_hex::hex_string(tx_id),
+        sender,
+        recipient,
+        block_time,
+        cursor: faster_hex::hex_string(key_bytes),
+        accepting_block,
+        accepting_daa_score,
+        message_payload: faster_hex::hex_string(payload.as_ref()),
+    }))
 }

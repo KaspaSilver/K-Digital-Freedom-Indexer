@@ -69,12 +69,21 @@ pub trait DatabaseInterface: Send + Sync {
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool, bool)>>;
 
+    /// How many contents each sender posted in a time window, as (sender_pubkey, count): the
+    /// ranking behind /get-most-active-users, computed once and cached for every requester.
+    async fn get_content_counts(
+        &self,
+        from_time_millis: u64,
+        to_time_millis: u64,
+    ) -> DatabaseResult<Vec<(Vec<u8>, i64)>>;
+
+    /// The profiles of the senders in `content_counts` (from `get_content_counts`), most
+    /// active first.
     async fn get_most_active_users(
         &self,
         requester_pubkey: &str,
         options: QueryOptions,
-        from_time_millis: u64,
-        to_time_millis: u64,
+        content_counts: &[(Vec<u8>, i64)],
     ) -> DatabaseResult<PaginatedResult<(KBroadcastRecord, bool, bool, i64)>>;
 
     async fn search_users(
@@ -216,12 +225,7 @@ pub trait DatabaseInterface: Send + Sync {
         before_tx_id: Option<&str>,
     ) -> DatabaseResult<(Vec<BroadcastMessage>, bool)>;
 
-    // Chess Tournaments (5.1): every retained `chess_t` row of chess::ARENA_ROOMS for the
-    // leaderboard replay, as (tx_id_hex, sender_address, block_time, content). The engine sorts
-    // internally.
-    async fn get_chess_arena_rows(&self) -> DatabaseResult<Vec<(String, String, i64, String)>>;
-
-    // Chess bot and KaPlay Arcade boards, read incrementally (snapshot::RowMemo): up to `limit`
+    // The KaPlay boards (chess arena, chess bots, Arcade), read incrementally (snapshot::RowMemo): up to `limit`
     // rows of the `channels` with an insertion id above `after_id`, as (id, row), by id.
     async fn get_channel_rows_after(
         &self,
@@ -276,7 +280,7 @@ pub trait DatabaseInterface: Send + Sync {
         options: QueryOptions,
     ) -> DatabaseResult<PaginatedResult<KPostRecord>>;
 
-    // Get trending hashtags within a time window
+    // Get trending hashtags within a time window, ranked by how many people used each
     // Returns: Vec<(hashtag: String, usage_count: u64)>
     async fn get_trending_hashtags(
         &self,

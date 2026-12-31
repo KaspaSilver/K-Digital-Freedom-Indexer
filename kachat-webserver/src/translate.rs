@@ -71,7 +71,7 @@ pub struct TranslationOut {
     pub code: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct LanguagesResponse {
     pub source: Vec<String>,
     pub target: Vec<String>,
@@ -441,24 +441,55 @@ async fn translate_one(app: &AppState, target: &str, p: TranslatePostIn) -> Tran
     }
 }
 
+/// How long the language list is served before LibreTranslate is asked again: it changes only
+/// when the engine's models do, and each request used to be proxied straight through.
+const LANGUAGES_CACHE_FOR: Duration = Duration::from_secs(10 * 60);
+
 pub(crate) async fn handle_translate_languages(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(app): State<Arc<AppState>>,
 ) -> Result<Json<LanguagesResponse>, (StatusCode, Json<ApiError>)> {
+    // Charged like any other read, so a client can't drive LibreTranslate through this route.
+    crate::web_server::check_rate_limit(&app, addr).await?;
+    // One fetch at a time; a failed one is not cached and the last good list is served
+    // (crate::snapshot).
+    static CACHE: std::sync::OnceLock<Arc<crate::snapshot::SnapshotCache<LanguagesResponse>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Arc::new(crate::snapshot::SnapshotCache::new(()))).clone();
+    let state = app.clone();
+    cache
+        .get(LANGUAGES_CACHE_FOR, "translate languages", move |_| {
+            Box::pin(async move { fetch_languages(&state).await })
+        })
+        .await
+        .map(Json)
+        .ok_or_else(|| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Language list unavailable.",
+                "TRANSLATION_FAILED",
+            )
+        })
+}
+
+/// LibreTranslate's language list. An error answer or an empty list is a failure, so it is
+/// never cached.
+async fn fetch_languages(app: &AppState) -> Result<LanguagesResponse, String> {
     let url = format!("{}/languages", app.server_config.libretranslate_url);
-    let resp = app.http.get(&url).send().await.map_err(|_| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Language list unavailable.",
-            "TRANSLATION_FAILED",
-        )
-    })?;
-    let arr: serde_json::Value = resp.json().await.map_err(|_| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Language list unavailable.",
-            "TRANSLATION_FAILED",
-        )
-    })?;
+    let resp = app.http.get(&url).send().await.map_err(|e| format!("request: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("LibreTranslate answered {}", resp.status()));
+    }
+    let arr: serde_json::Value = resp.json().await.map_err(|e| format!("body: {e}"))?;
+    let languages = languages_from(&arr);
+    if languages.source.is_empty() {
+        return Err("LibreTranslate listed no languages".to_string());
+    }
+    Ok(languages)
+}
+
+/// The source and target codes in a LibreTranslate `/languages` answer.
+fn languages_from(arr: &serde_json::Value) -> LanguagesResponse {
     // LibreTranslate /languages: [{ "code": "en", "name": "English", "targets": ["es", ...] }, ...]
     // Normalize codes to bare BCP-47 primary subtags (e.g. "zh-Hans" -> "zh") so they match the
     // bare subtags the clients send; LibreTranslate accepts the bare form on translate/detect.
@@ -485,11 +516,24 @@ pub(crate) async fn handle_translate_languages(
     } else {
         target.into_iter().collect()
     };
-    Ok(Json(LanguagesResponse { source, target }))
+    LanguagesResponse { source, target }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_language_list_is_bare_subtags() {
+        let answer = serde_json::json!([
+            {"code": "en", "name": "English", "targets": ["de", "zh-Hans"]},
+            {"code": "zh-Hans", "name": "Chinese", "targets": ["en"]}
+        ]);
+        let l = super::languages_from(&answer);
+        assert_eq!(l.source, vec!["en", "zh"]);
+        assert_eq!(l.target, vec!["de", "en", "zh"]);
+        // An error object lists nothing (and is then not cached).
+        assert!(super::languages_from(&serde_json::json!({"error": "down"})).source.is_empty());
+    }
+
     #[test]
     fn an_edit_stamp_is_dropped_from_the_post_id() {
         let txid = "ab".repeat(32);

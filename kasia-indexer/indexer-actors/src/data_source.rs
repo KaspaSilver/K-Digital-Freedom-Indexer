@@ -50,10 +50,41 @@ pub struct DataSource {
     listener_id: Option<ListenerId>,
     virtual_daa: Arc<AtomicU64>,
     command_rx: workflow_core::channel::Channel<Command>,
+    /// Block and virtual chain requests parked while disconnected (or cut off by a disconnect),
+    /// answered from the main loop once connected again. Never sent back into `command_rx`: this
+    /// task is its only reader, and a full channel blocked it for good.
     requests_queue: VecDeque<Request>,
+    /// The sender lookups of the block and virtual chain processors (see `sender_lookup_channel`).
+    sender_lookup_rx: flume::Receiver<SenderLookup>,
+    /// Both processors dropped their end (shutting down): the branch reading it is off.
+    sender_lookups_closed: bool,
+    /// Sender lookups cut off by a disconnect, or due for a retry while disconnected.
+    parked_senders: VecDeque<SenderLookup>,
+    /// The parked requests and lookups are taken again from then on. Put a moment ahead when one
+    /// comes back with a disconnect, so the loop doesn't spin before the disconnect event lands.
+    drain_after: Instant,
     /// Sender lookups that failed with anything but a disconnect, waiting for their next try.
     sender_retries: SenderRetryQueue,
 }
+
+/// A sender lookup: who sent `tx_id`, accepted at `daa_score`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderLookup {
+    pub daa_score: u64,
+    pub tx_id: [u8; 32],
+}
+
+/// The channel the block and virtual chain processors ask the data source for senders on.
+/// Unbounded on purpose: the data source sends each answer to the virtual chain processor and
+/// can wait on it (and the block processor waits on the virtual chain processor), so a processor
+/// that blocked on a full lookup queue deadlocked all three. A lookup is 40 bytes, and every one
+/// has a pending key in the database, so none is dropped either.
+pub fn sender_lookup_channel() -> (flume::Sender<SenderLookup>, flume::Receiver<SenderLookup>) {
+    flume::unbounded()
+}
+
+/// How long the parked requests wait after one came back with a disconnect.
+const DRAIN_PAUSE_AFTER_DISCONNECT: Duration = Duration::from_secs(1);
 
 impl DataSource {
     pub fn new(
@@ -63,6 +94,7 @@ impl DataSource {
         shutdown_rx: tokio::sync::mpsc::Receiver<()>,
         virtual_daa: Arc<AtomicU64>,
         command_rx: workflow_core::channel::Channel<Command>,
+        sender_lookup_rx: flume::Receiver<SenderLookup>,
     ) -> Self {
         let notification_channel = Channel::bounded(256);
 
@@ -80,6 +112,10 @@ impl DataSource {
             virtual_daa,
             command_rx,
             requests_queue: VecDeque::new(),
+            sender_lookup_rx,
+            sender_lookups_closed: false,
+            parked_senders: VecDeque::new(),
+            drain_after: Instant::now(),
             sender_retries: SenderRetryQueue::default(),
         }
     }
@@ -149,6 +185,31 @@ impl DataSource {
                         self.retry_sender(retry).await;
                     }
                 },
+                // Requests and lookups parked while disconnected, one at a time so notifications
+                // keep flowing between them.
+                _ = tokio::time::sleep_until(self.drain_after), if self.can_drain() => {
+                    if let Some(request) = self.requests_queue.pop_front() {
+                        self.handle_request(request).await;
+                    } else if let Some(lookup) = self.parked_senders.pop_front() {
+                        self.request_sender(lookup.daa_score, lookup.tx_id, 0).await;
+                    }
+                },
+                // Read only while connected: while disconnected the lookups wait in the channel.
+                lookup = self.sender_lookup_rx.recv_async(), if self.connected
+                    && !self.shutting_down
+                    && !self.sender_lookups_closed
+                    && self.parked_senders.is_empty() =>
+                {
+                    match lookup {
+                        Ok(SenderLookup { daa_score, tx_id }) => {
+                            self.request_sender(daa_score, tx_id, 0).await;
+                        }
+                        Err(_) => {
+                            debug!("Sender lookup channel closed");
+                            self.sender_lookups_closed = true;
+                        }
+                    }
+                },
             }
         }
     }
@@ -189,10 +250,16 @@ impl DataSource {
         )
         .await;
         pair.0.and(pair.1)?;
-        for req in self.requests_queue.drain(..) {
-            self.command_rx.send(Command::Request(req)).await?;
-        }
+        // The parked requests are answered from the main loop (`can_drain`).
+        self.drain_after = Instant::now();
         Ok(())
+    }
+
+    /// Connected with parked requests or lookups to answer.
+    fn can_drain(&self) -> bool {
+        self.connected
+            && !self.shutting_down
+            && (!self.requests_queue.is_empty() || !self.parked_senders.is_empty())
     }
 
     async fn handle_connect(&mut self) -> anyhow::Result<()> {
@@ -341,6 +408,11 @@ impl DataSource {
             return Ok(());
         };
         self.shutting_down = true;
+        // Parked requests are left unanswered: their gap fillers stop on the block processor's
+        // interrupt and the syncer on its Stop, both of which they watch while waiting.
+        // Answering here raced a syncer's `Stopped` ahead of this `Shutdown` to the virtual chain
+        // processor, which then failed as still syncing. The parked sender lookups keep their
+        // pending keys, so the next start asks again.
         _ = self
             .rpc_client
             .disconnect()
@@ -369,8 +441,8 @@ impl DataSource {
             return;
         }
         if !self.connected {
-            // Queued like any request while disconnected; its count of tries starts over.
-            self.requests_queue.push_back(Request::RequestSender {
+            // Parked like any lookup while disconnected; its count of tries starts over.
+            self.parked_senders.push_back(SenderLookup {
                 daa_score: retry.daa_score,
                 tx_id: retry.tx_id,
             });
@@ -384,7 +456,7 @@ impl DataSource {
     /// `failed_tries` is how many lookups of it already failed. A failure other than a disconnect
     /// (often "Transaction not found at given accepting daa score") is tried again later, see
     /// SENDER_RETRY_DELAYS. Past the last try the pending key stays in the database, so the next
-    /// start asks again.
+    /// start asks again, until the periodic processor prunes it.
     async fn request_sender(&mut self, daa_score: u64, tx_id: [u8; 32], failed_tries: usize) {
         match self
             .rpc_client
@@ -413,8 +485,9 @@ impl DataSource {
                     .inspect_err(|_err| error!("sending sender result err"));
             }
             Err(workflow_rpc::client::error::Error::Disconnect) => {
-                self.requests_queue
-                    .push_front(Request::RequestSender { daa_score, tx_id });
+                self.parked_senders
+                    .push_front(SenderLookup { daa_score, tx_id });
+                self.drain_after = Instant::now() + DRAIN_PAUSE_AFTER_DISCONNECT;
             }
             Err(e) => {
                 let tx = tx_id.to_hex_64();
@@ -472,114 +545,123 @@ impl DataSource {
                 Ok(continue_running)
             }
             Command::Request(request) => {
-                match request {
-                    Request::RequestBlocks {
-                        response_channel, ..
-                    } if self.shutting_down => {
-                        _ = response_channel
-                            .send(Err(RequestError::ShuttingDown))
-                            .inspect_err(|_err| {
-                                error!("Error sending response to get blocks request")
-                            });
-                    }
-                    Request::RequestSender { .. } if self.shutting_down => {
-                        // do nothing
-                        // _ = response_channel
-                        //     .send(Err(RequestError::ShuttingDown))
-                        //     .inspect_err(|_err| error!("Error sending response to sender request"));
-                    }
-                    Request::RequestVirtualChain {
-                        response_channel, ..
-                    } if self.shutting_down => {
-                        _ = response_channel
-                            .send(Err(RequestError::ShuttingDown))
-                            .inspect_err(|_err| {
-                                error!("Error sending response to virtual chain request")
-                            });
-                    }
-                    request if !self.connected => {
-                        self.requests_queue.push_back(request);
-                    }
-                    Request::RequestBlocks {
-                        blocks_from,
-                        response_channel,
-                    } => {
-                        match self
-                            .rpc_client
-                            .rpc_client()
-                            .call(
-                                RpcApiOps::GetBlocks,
-                                Serializable(GetBlocksRequest::new(
-                                    Some(RpcHash::from_bytes(blocks_from)),
-                                    true,
-                                    true,
-                                )),
-                            )
-                            .await
-                        {
-                            Ok(res) => {
-                                let res: Serializable<GetBlocksResponse> = res;
-                                let blocks = res.0.blocks;
-                                _ = response_channel
-                                    .send(Ok(blocks))
-                                    .inspect_err(|_err| error!("sending blocks result err"));
-                            }
-                            Err(workflow_rpc::client::error::Error::Disconnect) => {
-                                self.requests_queue.push_front(Request::RequestBlocks {
-                                    blocks_from,
-                                    response_channel,
-                                });
-                            }
-                            Err(e) => {
-                                _ = response_channel
-                                    .send(Err(e.into()))
-                                    .inspect_err(|_err| error!("sending blocks result err"));
-                            }
-                        }
-                    }
-                    Request::RequestSender { daa_score, tx_id } => {
-                        self.request_sender(daa_score, tx_id, 0).await;
-                    }
-                    Request::RequestVirtualChain {
-                        vc_from,
-                        response_channel,
-                    } => {
-                        match self
-                            .rpc_client
-                            .rpc_client()
-                            .call(
-                                RpcApiOps::GetVirtualChainFromBlock,
-                                Serializable(GetVirtualChainFromBlockRequest::new(
-                                    RpcHash::from_bytes(vc_from),
-                                    true,
-                                    None,
-                                )),
-                            )
-                            .await
-                        {
-                            Ok(res) => {
-                                let res: Serializable<GetVirtualChainFromBlockResponse> = res;
-                                _ = response_channel
-                                    .send(Ok(res.0))
-                                    .inspect_err(|_err| error!("sending vcc result err"));
-                            }
-                            Err(workflow_rpc::client::error::Error::Disconnect) => {
-                                self.requests_queue
-                                    .push_front(Request::RequestVirtualChain {
-                                        vc_from,
-                                        response_channel,
-                                    });
-                            }
-                            Err(e) => {
-                                _ = response_channel
-                                    .send(Err(e.into()))
-                                    .inspect_err(|_err| error!("sending vcc result err"));
-                            }
-                        }
-                    }
-                }
+                self.handle_request(request).await;
                 Ok(true)
             }
+        }
+    }
+
+    async fn handle_request(&mut self, request: Request) {
+        if self.shutting_down {
+            answer_shutting_down(request);
+            return;
+        }
+        if !self.connected {
+            self.requests_queue.push_back(request);
+            return;
+        }
+        // Its asker gave up (a gap filler interrupted by a disconnect): no call for nobody.
+        if request.is_abandoned() {
+            debug!("Dropping a parked request nobody waits for");
+            return;
+        }
+        match request {
+            Request::RequestBlocks {
+                blocks_from,
+                response_channel,
+            } => {
+                match self
+                    .rpc_client
+                    .rpc_client()
+                    .call(
+                        RpcApiOps::GetBlocks,
+                        Serializable(GetBlocksRequest::new(
+                            Some(RpcHash::from_bytes(blocks_from)),
+                            true,
+                            true,
+                        )),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let res: Serializable<GetBlocksResponse> = res;
+                        let blocks = res.0.blocks;
+                        _ = response_channel
+                            .send(Ok(blocks))
+                            .inspect_err(|_err| error!("sending blocks result err"));
+                    }
+                    Err(workflow_rpc::client::error::Error::Disconnect) => {
+                        self.requests_queue.push_front(Request::RequestBlocks {
+                            blocks_from,
+                            response_channel,
+                        });
+                        self.drain_after = Instant::now() + DRAIN_PAUSE_AFTER_DISCONNECT;
+                    }
+                    Err(e) => {
+                        _ = response_channel
+                            .send(Err(e.into()))
+                            .inspect_err(|_err| error!("sending blocks result err"));
+                    }
+                }
+            }
+            Request::RequestVirtualChain {
+                vc_from,
+                response_channel,
+            } => {
+                match self
+                    .rpc_client
+                    .rpc_client()
+                    .call(
+                        RpcApiOps::GetVirtualChainFromBlock,
+                        Serializable(GetVirtualChainFromBlockRequest::new(
+                            RpcHash::from_bytes(vc_from),
+                            true,
+                            None,
+                        )),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let res: Serializable<GetVirtualChainFromBlockResponse> = res;
+                        _ = response_channel
+                            .send(Ok(res.0))
+                            .inspect_err(|_err| error!("sending vcc result err"));
+                    }
+                    Err(workflow_rpc::client::error::Error::Disconnect) => {
+                        self.requests_queue
+                            .push_front(Request::RequestVirtualChain {
+                                vc_from,
+                                response_channel,
+                            });
+                        self.drain_after = Instant::now() + DRAIN_PAUSE_AFTER_DISCONNECT;
+                    }
+                    Err(e) => {
+                        _ = response_channel
+                            .send(Err(e.into()))
+                            .inspect_err(|_err| error!("sending vcc result err"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Answer a request with `ShuttingDown`.
+fn answer_shutting_down(request: Request) {
+    match request {
+        Request::RequestBlocks {
+            response_channel, ..
+        } => {
+            _ = response_channel
+                .send(Err(RequestError::ShuttingDown))
+                .inspect_err(|_err| error!("Error sending response to get blocks request"));
+        }
+        Request::RequestVirtualChain {
+            response_channel, ..
+        } => {
+            _ = response_channel
+                .send(Err(RequestError::ShuttingDown))
+                .inspect_err(|_err| error!("Error sending response to virtual chain request"));
         }
     }
 }
@@ -659,10 +741,20 @@ pub enum Request {
         response_channel:
             tokio::sync::oneshot::Sender<Result<GetVirtualChainFromBlockResponse, RequestError>>,
     },
-    RequestSender {
-        daa_score: u64,
-        tx_id: [u8; 32],
-    },
+}
+
+impl Request {
+    /// Whoever sent it no longer waits for the answer.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Request::RequestBlocks {
+                response_channel, ..
+            } => response_channel.is_closed(),
+            Request::RequestVirtualChain {
+                response_channel, ..
+            } => response_channel.is_closed(),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -706,5 +798,25 @@ mod sender_retry_tests {
         assert_eq!(waits, vec![2, 5, 15, 60, 300]);
         assert_eq!(failed_tries, 5);
         assert!(queue.next_due().is_none());
+    }
+
+    #[test]
+    fn a_request_during_shutdown_is_answered_and_an_abandoned_one_dropped() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let request = Request::RequestBlocks {
+            blocks_from: [1; 32],
+            response_channel: tx,
+        };
+        assert!(!request.is_abandoned());
+        answer_shutting_down(request);
+        assert!(matches!(rx.try_recv(), Ok(Err(RequestError::ShuttingDown))));
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request = Request::RequestVirtualChain {
+            vc_from: [1; 32],
+            response_channel: tx,
+        };
+        drop(rx);
+        assert!(request.is_abandoned(), "its gap filler or syncer stopped waiting");
     }
 }

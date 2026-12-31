@@ -6,16 +6,14 @@
 //! of `<author_pubkey>`, script `0x20 || X || 0xac`, script version 0).
 //!
 //! Output amounts are not in the ingest database (run-ingest.sh excludes `tx_out_amount`), so the
-//! outputs are read from the node: `getBlock(<the tx's block>, includeTransactions)` over the same
-//! wRPC connection the public-chat sender check uses (`bcast_sender`). The block that holds the
-//! tx is known immediately, so this does not wait for acceptance (posts and votes are indexed on
-//! inclusion the same way).
+//! outputs are read from the node, as the tx was accepted: `getVirtualChainFromBlockV2` from the
+//! block that holds it, over the same wRPC connection and call the public-chat sender check uses
+//! (`bcast_sender`). Reading them from the block (`getBlock`) counted a tip a block included but
+//! the DAG never accepted (a double spend). A tip not accepted yet waits in the pending queue.
 //!
-//! Everything here except `fetch_tx_outputs` is pure and unit-tested.
+//! Everything here except `fetch_accepted_outputs` is pure and unit-tested.
 
 use anyhow::{Result, anyhow};
-use kaspa_rpc_core::api::rpc::RpcApi;
-use kaspa_rpc_core::model::RpcHash;
 use serde::{Deserialize, Serialize};
 
 /// A parsed tip action. All fields are the payload's text verbatim.
@@ -128,32 +126,29 @@ pub fn format_kas(sompi: u64) -> String {
     format!("{whole}.{}", frac.trim_end_matches('0'))
 }
 
-/// The outputs of `tx_id` as the node has it in `block_hash` (the block that holds it, from the
-/// ingest's `transactions` row). `Ok(None)`: the node has the block but not this tx in it.
-/// `Err`: no node configured/connected or the call failed (callers may retry). The tx is matched
-/// by its id, or by its payload when the node left the verbose data out.
-pub async fn fetch_tx_outputs(tx_id: &[u8], block_hash: &[u8], payload: &[u8]) -> Result<Option<Vec<TxOutput>>> {
-    let node = crate::bcast_sender::node().ok_or_else(|| anyhow!("no node configured"))?;
-    if !node.is_connected() {
-        return Err(anyhow!("node not connected"));
-    }
-    let hash: [u8; 32] = block_hash.try_into().map_err(|_| anyhow!("block hash is not 32 bytes"))?;
-    let block = node
-        .get_block(RpcHash::from_bytes(hash), true)
-        .await
-        .map_err(|e| anyhow!("getBlock: {e}"))?;
-    let found = block.transactions.iter().find(|tx| {
-        tx.verbose_data
-            .as_ref()
-            .map(|v| v.transaction_id.as_bytes().as_slice() == tx_id)
-            .unwrap_or_else(|| tx.payload.as_slice() == payload)
-    });
-    Ok(found.map(|tx| {
-        tx.outputs
-            .iter()
-            .map(|o| (o.value, o.script_public_key.version(), o.script_public_key.script().to_vec()))
-            .collect()
-    }))
+/// The outputs of `tx_id` as a chain block accepted it (`bcast_sender::accepted_transaction`,
+/// searched from `block_hash`, the block that holds it). `Ok(None)`: not accepted (yet); the
+/// pending queue asks again, and drops a tip never accepted after an hour. `Err`: no node
+/// configured/connected or the call failed (callers may retry). A block merely including a tx
+/// does not make it accepted: a double spend (the tip and a self-payment of the same coin in
+/// parallel blocks) is included and never accepted, and must count nothing.
+pub async fn fetch_accepted_outputs(tx_id: &[u8], block_hash: &[u8]) -> Result<Option<Vec<TxOutput>>> {
+    let Some(tx) = crate::bcast_sender::accepted_transaction(tx_id, block_hash).await? else {
+        return Ok(None);
+    };
+    accepted_outputs(&tx.outputs).map(Some)
+}
+
+/// An accepted tx's outputs as `TxOutput`s. Every output must carry its amount and script (High
+/// verbosity does): a partial list could miss what pays the author.
+fn accepted_outputs(outputs: &[kaspa_rpc_core::model::RpcOptionalTransactionOutput]) -> Result<Vec<TxOutput>> {
+    outputs
+        .iter()
+        .map(|o| match (o.value, o.script_public_key.as_ref()) {
+            (Some(value), Some(spk)) => Ok((value, spk.version(), spk.script().to_vec())),
+            _ => Err(anyhow!("the node left an output's amount or script out")),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -243,6 +238,22 @@ mod tests {
         assert_eq!(amount_paid_to(&outputs, &tipper), 987_654_321);
         assert_eq!(amount_paid_to(&outputs, &[0x99; 32]), 0);
         assert_eq!(amount_paid_to(&[], &author), 0);
+    }
+
+    #[test]
+    fn accepted_outputs_need_every_amount_and_script() {
+        use kaspa_rpc_core::model::{RpcOptionalTransactionOutput, RpcScriptPublicKey};
+        let author = xonly_bytes(AUTHOR).unwrap();
+        let output = |value: Option<u64>, script: bool| RpcOptionalTransactionOutput {
+            value,
+            script_public_key: script.then(|| RpcScriptPublicKey::from_vec(0, p2pk_script(&author).to_vec())),
+            verbose_data: None,
+            covenant: None,
+        };
+        let outputs = accepted_outputs(&[output(Some(5), true), output(Some(7), true)]).unwrap();
+        assert_eq!(amount_paid_to(&outputs, &author), 12);
+        assert!(accepted_outputs(&[output(Some(5), true), output(None, true)]).is_err());
+        assert!(accepted_outputs(&[output(Some(5), false)]).is_err());
     }
 
     #[test]

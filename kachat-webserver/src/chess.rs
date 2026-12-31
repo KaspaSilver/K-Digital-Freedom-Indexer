@@ -703,7 +703,7 @@ fn is_valid_create_key(key: Option<&str>, id: &str) -> bool {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct TournamentMessage {
     #[serde(rename = "type", default)]
     msg_type: String,
@@ -756,6 +756,7 @@ pub struct ArenaEvent {
 }
 
 /// Build an ArenaEvent from a raw broadcast row, or None if it isn't a tournament message.
+#[cfg(test)]
 pub fn arena_event(tx_id: String, sender: String, block_time: i64, content: &str) -> Option<ArenaEvent> {
     let message = decode(content)?;
     Some(ArenaEvent {
@@ -1362,9 +1363,36 @@ pub fn period_since_ms(monthly: bool, now_ms: i64) -> i64 {
     }
 }
 
+/// A finished game counts on the leaderboard only once both sides have made two moves (4 plies,
+/// the length of the shortest checkmate). A game an alt resigns, or lets time out, before that
+/// is a free win: create a 1v1, have a second account join and resign, repeat.
+const MIN_COUNTED_PLIES: usize = 4;
+
+/// Of the games one player wins against one opponent in a UTC day (by the game's end), only
+/// the first counts. Farming then needs a new account per win per day, while two real players
+/// still each get their day's win against the other.
+const PAIR_WINS_PER_DAY: usize = 1;
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Whether a finished game is long enough to count (MIN_COUNTED_PLIES).
+fn game_counts(game: &Game) -> bool {
+    game.moves_count >= MIN_COUNTED_PLIES
+}
+
 /// A tournament or 1v1 counts in the period it STARTED in (startedAt >= since), with every one
 /// of its games, even ones that end after the month rolls over.
-fn leaderboard(tournaments: &HashMap<String, Tournament>, since_ms: i64) -> Vec<LeaderboardRow> {
+///
+/// The bracket itself is the apps' (who advances, who is champion); only what the board counts
+/// is limited here, against farming: a game counts as a win and a loss only with
+/// MIN_COUNTED_PLIES, and at most PAIR_WINS_PER_DAY of one player's wins over one opponent per
+/// UTC day. A title counts only when every game the champion won in it was long enough, and a
+/// knockout only when the game that knocked the player out counted. Games that don't count
+/// leave no trace on the board, not even a lastPlayedAt.
+fn leaderboard<'a>(
+    tournaments: impl IntoIterator<Item = (&'a String, &'a Tournament)>,
+    since_ms: i64,
+) -> Vec<LeaderboardRow> {
     let mut rows: HashMap<String, LeaderboardRow> = HashMap::new();
     fn row<'a>(rows: &'a mut HashMap<String, LeaderboardRow>, address: &str) -> &'a mut LeaderboardRow {
         rows.entry(address.to_string()).or_insert_with(|| LeaderboardRow {
@@ -1381,7 +1409,10 @@ fn leaderboard(tournaments: &HashMap<String, Tournament>, since_ms: i64) -> Vec<
             last_played_at: 0,
         })
     }
-    for t in tournaments.values() {
+    // Every finished, long-enough game of the period, in chain order (end time, then room and
+    // game id), so "the first win of the day over this opponent" is the same on every refresh.
+    let mut games: Vec<(&str, &str, bool, &Game)> = Vec::new();
+    for (id, t) in tournaments {
         let started_at = match t.started_at {
             Some(s) if s >= since_ms => s,
             _ => continue,
@@ -1397,47 +1428,67 @@ fn leaderboard(tournaments: &HashMap<String, Tournament>, since_ms: i64) -> Vec<
                 r.last_played_at = r.last_played_at.max(started_at);
             }
         }
-        for game in t.games.values() {
-            if !game.is_over() {
-                continue;
+        for (game_id, game) in &t.games {
+            if game.is_over() && game.winner.is_some() && game_counts(game) {
+                games.push((id.as_str(), game_id.as_str(), is_duel, game));
             }
-            let winner = match &game.winner {
-                Some(w) => w.clone(),
-                None => continue,
-            };
-            let loser = if winner == game.white {
-                game.black.clone()
-            } else {
-                game.white.clone()
-            };
-            let ended = game.ended_at.unwrap_or(0);
-            {
-                let w = row(&mut rows, &winner);
-                w.wins += 1;
-                w.last_played_at = w.last_played_at.max(ended);
-                if is_duel {
-                    w.duel_wins += 1;
-                } else {
-                    w.tournament_game_wins += 1;
-                }
-            }
-            {
-                let l = row(&mut rows, &loser);
-                l.losses += 1;
-                l.last_played_at = l.last_played_at.max(ended);
-                if is_duel {
-                    l.duel_losses += 1;
-                } else {
-                    // A tournament game loss in single-elim IS elimination from the tournament.
-                    l.tournament_game_losses += 1;
-                    l.tournaments_lost += 1;
+        }
+        // Tournaments won: champion of an 8-player bracket only, and only when no game on the
+        // way was too short to count.
+        if !is_duel {
+            if let Some(champion) = t.champion() {
+                let all_counted = t
+                    .games
+                    .values()
+                    .filter(|g| g.winner.as_deref() == Some(champion.as_str()))
+                    .all(game_counts);
+                if all_counted {
+                    row(&mut rows, &champion).tournaments_won += 1;
                 }
             }
         }
-        // Tournaments won: champion of an 8-player bracket only.
-        if !is_duel {
-            if let Some(champion) = t.champion() {
-                row(&mut rows, &champion).tournaments_won += 1;
+    }
+    games.sort_by(|a, b| {
+        (a.3.ended_at.unwrap_or(0), a.0, a.1).cmp(&(b.3.ended_at.unwrap_or(0), b.0, b.1))
+    });
+    let mut pair_wins: HashMap<(String, String, i64), usize> = HashMap::new();
+    for (_, _, is_duel, game) in games {
+        let winner = match &game.winner {
+            Some(w) => w.clone(),
+            None => continue,
+        };
+        let loser = if winner == game.white {
+            game.black.clone()
+        } else {
+            game.white.clone()
+        };
+        let ended = game.ended_at.unwrap_or(0);
+        let day = ended.div_euclid(DAY_MS);
+        let seen = pair_wins.entry((winner.clone(), loser.clone(), day)).or_insert(0);
+        *seen += 1;
+        if *seen > PAIR_WINS_PER_DAY {
+            continue;
+        }
+        {
+            let w = row(&mut rows, &winner);
+            w.wins += 1;
+            w.last_played_at = w.last_played_at.max(ended);
+            if is_duel {
+                w.duel_wins += 1;
+            } else {
+                w.tournament_game_wins += 1;
+            }
+        }
+        {
+            let l = row(&mut rows, &loser);
+            l.losses += 1;
+            l.last_played_at = l.last_played_at.max(ended);
+            if is_duel {
+                l.duel_losses += 1;
+            } else {
+                // A tournament game loss in single-elim IS elimination from the tournament.
+                l.tournament_game_losses += 1;
+                l.tournaments_lost += 1;
             }
         }
     }
@@ -1493,22 +1544,97 @@ pub struct ArenaSnapshot {
 }
 
 /// Replay the arena once and return both leaderboards and the lobby list.
+#[cfg(test)]
 pub fn compute_all(rows: Vec<ArenaRow>, now_ms: i64) -> ArenaSnapshot {
-    let events: Vec<ArenaEvent> = rows
-        .into_iter()
-        .filter_map(|r| arena_event(r.tx_id, r.sender, r.block_time, &r.content))
-        .collect();
-    let tournaments = reduce(events);
+    let claims: Vec<(String, ArenaClaim)> =
+        rows.iter().filter_map(|r| arena_claim(r).map(|c| (r.tx_id.clone(), c))).collect();
+    let mut replay = ArenaReplay::default();
+    replay.update(claims.iter().map(|(tx, c)| (tx.as_str(), c)));
+    replay.snapshot(now_ms)
+}
+
+/// One arena row that decoded as a tournament message, as a room memo keeps it (by tx id).
+#[derive(Clone)]
+pub struct ArenaClaim {
+    sender: String,
+    block_time: i64,
+    message: TournamentMessage,
+}
+
+/// The memo verdict for a KaPlay room row: its tournament message, if it is one.
+pub fn arena_claim(row: &ArenaRow) -> Option<ArenaClaim> {
+    let message = decode(&row.content)?;
+    Some(ArenaClaim { sender: row.sender.clone(), block_time: row.block_time, message })
+}
+
+/// The arena's tournaments, kept between refreshes. Every message names its tournament and
+/// changes only that one, so a refresh replays only the tournaments whose rows changed (new,
+/// late or deleted), from their own rows; it used to replay every arena row of all time every
+/// 30 seconds.
+#[derive(Default)]
+pub struct ArenaReplay {
+    /// Each tournament id's state (None: its rows open nothing, e.g. a create without the key).
+    states: HashMap<String, Option<Tournament>>,
+    /// What each state was folded from: the sum of its rows' tx id hashes.
+    folded: HashMap<String, u64>,
+}
+
+fn tx_hash(tx_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tx_id.hash(&mut h);
+    h.finish()
+}
+
+impl ArenaReplay {
+    /// Bring the tournaments up to `claims`, every tournament row of the rooms as (tx id, claim).
+    pub fn update<'a>(&mut self, claims: impl Iterator<Item = (&'a str, &'a ArenaClaim)>) {
+        let mut by_tournament: HashMap<&str, (u64, Vec<(&str, &ArenaClaim)>)> = HashMap::new();
+        for (tx, claim) in claims {
+            let entry = by_tournament.entry(claim.message.t.as_str()).or_default();
+            entry.0 = entry.0.wrapping_add(tx_hash(tx));
+            entry.1.push((tx, claim));
+        }
+        self.states.retain(|t, _| by_tournament.contains_key(t.as_str()));
+        self.folded.retain(|t, _| by_tournament.contains_key(t.as_str()));
+        for (t, (fingerprint, rows)) in by_tournament {
+            if self.folded.get(t) == Some(&fingerprint) {
+                continue;
+            }
+            let events: Vec<ArenaEvent> = rows
+                .into_iter()
+                .map(|(tx, c)| ArenaEvent {
+                    tx_id: tx.to_string(),
+                    sender: c.sender.clone(),
+                    block_time: c.block_time,
+                    message: c.message.clone(),
+                })
+                .collect();
+            let state = reduce(events).remove(t);
+            self.states.insert(t.to_string(), state);
+            self.folded.insert(t.to_string(), fingerprint);
+        }
+    }
+
+    /// Both leaderboards and the lobby list, from the tournaments as they stand.
+    pub fn snapshot(&self, now_ms: i64) -> ArenaSnapshot {
+        let tournaments: HashMap<&String, &Tournament> =
+            self.states.iter().filter_map(|(id, t)| t.as_ref().map(|t| (id, t))).collect();
+        snapshot_of(&tournaments, now_ms)
+    }
+}
+
+fn snapshot_of(tournaments: &HashMap<&String, &Tournament>, now_ms: i64) -> ArenaSnapshot {
     let all_time_since = period_since_ms(false, now_ms);
     let monthly_since = period_since_ms(true, now_ms);
-    let all_time = leaderboard(&tournaments, all_time_since);
-    let monthly = leaderboard(&tournaments, monthly_since);
+    let all_time = leaderboard(tournaments.iter().map(|(id, t)| (*id, *t)), all_time_since);
+    let monthly = leaderboard(tournaments.iter().map(|(id, t)| (*id, *t)), monthly_since);
     // Chess Games (§ stats): games started = every game the reducer created across all rooms (a
     // duel's single game; a tournament's round games as each round begins).
     let games_started: u64 = tournaments.values().map(|t| t.games.len() as u64).sum();
 
     let mut lobby: Vec<TournamentSummary> = tournaments
-        .into_iter()
+        .iter()
         .map(|(id, t)| {
             let status = if t.cancelled {
                 "cancelled"
@@ -1520,7 +1646,7 @@ pub fn compute_all(rows: Vec<ArenaRow>, now_ms: i64) -> ArenaSnapshot {
                 "open"
             };
             TournamentSummary {
-                id,
+                id: id.to_string(),
                 status: status.to_string(),
                 capacity: t.capacity,
                 players: t.players.clone(),
@@ -1830,36 +1956,153 @@ mod tests {
         assert_eq!(period_since_ms(true, nov), 1_793_491_200_000);
     }
 
+    /// The rows of the 1v1 `id`: `white` and `black` join by `t0`, play `plies` moves of a quiet
+    /// opening a second apart, then black resigns (white wins).
+    fn duel_game(id: &str, white: &str, black: &str, t0: i64, plies: usize) -> Vec<ArenaRow> {
+        let opening = [("e2", "e4"), ("e7", "e5"), ("g1", "f3"), ("b8", "c6"), ("f1", "c4"), ("g8", "f6")];
+        let msg = |a: &str, extra: &str| {
+            format!(r#"{{"type":"chess_t","v":1,"t":"{id}","a":"{a}"{extra}}}"#)
+        };
+        let mut rows = vec![
+            ev(&format!("{id}j1"), white, t0 - 1, &msg("join", "")),
+            ev(&format!("{id}j2"), black, t0, &msg("join", "")),
+        ];
+        for (i, (from, to)) in opening.iter().take(plies).enumerate() {
+            let who = if i % 2 == 0 { white } else { black };
+            let mv = format!(r#","g":"1-0","n":{},"from":"{from}","to":"{to}""#, i + 1);
+            rows.push(ev(&format!("{id}m{i}"), who, t0 + 1_000 * (i as i64 + 1), &msg("move", &mv)));
+        }
+        rows.push(ev(&format!("{id}r"), black, t0 + 60_000, &msg("resign", r#","g":"1-0""#)));
+        rows
+    }
+
+    fn record(board: &[LeaderboardRow], who: &str) -> (i64, i64) {
+        board.iter().find(|r| r.address == who).map(|r| (r.wins, r.losses)).unwrap_or((0, 0))
+    }
+
     #[test]
     fn duels_count_in_the_period_they_started() {
-        // Each duel: two joins, then bob resigns game 1-0 (alice wins). The old one started
-        // before the cutoff but ends after it; it still must not count anywhere.
-        let duel = |id: &str, t0: i64| {
-            let j = |tx: &str, who: &str, bt: i64| {
-                ev(tx, who, bt, &format!(r#"{{"type":"chess_t","v":1,"t":"{}","a":"join"}}"#, id))
-            };
-            vec![
-                j(&format!("{}j1", id), "alice", t0 - 1),
-                j(&format!("{}j2", id), "bob", t0),
-                ev(&format!("{}r", id), "bob", t0 + 60_000, &format!(
-                    r#"{{"type":"chess_t","v":1,"t":"{}","a":"resign","g":"1-0"}}"#, id
-                )),
-            ]
-        };
-        let mut rows = duel("duel-1", LEADERBOARD_FRESH_FROM_MS - 30_000);
-        rows.extend(duel("duel-2", LEADERBOARD_FRESH_FROM_MS + 30_000));
+        // Each duel: two joins, four moves, then black resigns game 1-0 (alice wins). The old
+        // one started before the cutoff but ends after it; it still must not count anywhere.
+        // (Different opponents: one win per opponent per day counts.)
+        let mut rows = duel_game("duel-1", "alice", "carol", LEADERBOARD_FRESH_FROM_MS - 30_000, 4);
+        rows.extend(duel_game("duel-2", "alice", "bob", LEADERBOARD_FRESH_FROM_MS + 30_000, 4));
         let tournaments = events(rows);
         assert!(tournaments.values().all(|t| t.games.values().all(|g| g.is_over())));
 
-        let wins = |board: &[LeaderboardRow], who: &str| {
-            board.iter().find(|r| r.address == who).map(|r| (r.wins, r.losses)).unwrap_or((0, 0))
-        };
+        let wins = record;
         let everything = leaderboard(&tournaments, i64::MIN);
         assert_eq!(wins(&everything, "alice"), (2, 0));
         let fresh = leaderboard(&tournaments, LEADERBOARD_FRESH_FROM_MS);
         assert_eq!(wins(&fresh, "alice"), (1, 0));
         assert_eq!(wins(&fresh, "bob"), (0, 1));
         assert!(leaderboard(&tournaments, LEADERBOARD_FRESH_FROM_MS + 31_000).is_empty());
+    }
+
+    #[test]
+    fn games_too_short_to_count_leave_no_trace() {
+        let t0 = LEADERBOARD_FRESH_FROM_MS + 3_600_000;
+        // Resigned at once, and after three plies: neither counts, for either side.
+        let mut rows = duel_game("duel-1", "alice", "bob", t0, 0);
+        rows.extend(duel_game("duel-2", "carol", "dave", t0, 3));
+        let ts = events(rows);
+        assert!(ts.values().all(|t| t.champion().is_some()), "the games still end");
+        assert!(leaderboard(&ts, LEADERBOARD_FRESH_FROM_MS).is_empty());
+
+        // Four plies (two moves each) is a game.
+        let ts = events(duel_game("duel-3", "alice", "bob", t0, 4));
+        let board = leaderboard(&ts, LEADERBOARD_FRESH_FROM_MS);
+        assert_eq!((record(&board, "alice"), record(&board, "bob")), ((1, 0), (0, 1)));
+        assert_eq!(board.iter().find(|r| r.address == "alice").map(|r| r.duel_wins), Some(1));
+    }
+
+    #[test]
+    fn one_win_over_one_opponent_counts_per_utc_day() {
+        let day = 86_400_000;
+        let t0 = LEADERBOARD_FRESH_FROM_MS - LEADERBOARD_FRESH_FROM_MS % day + day + 3_600_000;
+        let mut rows = Vec::new();
+        // Three wins over bob in one day, one over carol, and one more over bob the next day.
+        for (n, opponent, at) in [(1, "bob", t0), (2, "bob", t0 + 600_000), (3, "bob", t0 + 1_200_000),
+                                  (4, "carol", t0 + 1_800_000), (5, "bob", t0 + day)] {
+            rows.extend(duel_game(&format!("duel-{n}"), "alice", opponent, at, 4));
+        }
+        // Bob beating alice back the same day is his own win.
+        rows.extend(duel_game("duel-6", "bob", "alice", t0 + 2_400_000, 4));
+        let board = leaderboard(&events(rows), LEADERBOARD_FRESH_FROM_MS);
+        assert_eq!(record(&board, "alice"), (3, 1));
+        assert_eq!(record(&board, "bob"), (1, 2));
+        assert_eq!(record(&board, "carol"), (0, 1));
+        // The counted win of the day is the first: bob's lastPlayedAt is his own win's end.
+        let bob = board.iter().find(|r| r.address == "bob").unwrap();
+        assert_eq!(bob.last_played_at, t0 + day + 60_000);
+    }
+
+    #[test]
+    fn a_title_of_resigned_games_does_not_count() {
+        // A public tournament of eight where every game is resigned at once: the bracket still
+        // runs to a champion, but no game, knockout or title counts.
+        let t0 = LEADERBOARD_FRESH_FROM_MS + 3_600_000;
+        let msg = |a: &str, extra: &str| format!(r#"{{"type":"chess_t","v":1,"t":"public-1","a":"{a}"{extra}}}"#);
+        let mut rows: Vec<ArenaRow> =
+            (1..=8).map(|i| ev(&format!("j{i}"), &format!("p{i}"), t0 + i, &msg("join", ""))).collect();
+        // Round 1 pairs seeds (1,8) (2,7) (3,6) (4,5) and the higher seed always wins: p1 beats
+        // p2 in the semifinal 2-0 and p3 in the final, after p4 resigns 2-1.
+        let losers = [("p8", "1-0"), ("p7", "1-1"), ("p6", "1-2"), ("p5", "1-3"), ("p2", "2-0"), ("p4", "2-1"), ("p3", "3-0")];
+        for (n, (who, game)) in losers.iter().enumerate() {
+            let at = t0 + 100 * (n as i64 + 1);
+            rows.push(ev(&format!("r{n}"), who, at, &msg("resign", &format!(r#","g":"{game}""#))));
+        }
+        let ts = events(rows);
+        assert_eq!(ts.get("public-1").unwrap().champion().as_deref(), Some("p1"));
+
+        let board = leaderboard(&ts, LEADERBOARD_FRESH_FROM_MS);
+        assert_eq!(board.len(), 8, "every player still played the tournament");
+        assert!(board.iter().all(|r| r.tournaments_played == 1));
+        assert!(board.iter().all(|r| r.wins == 0 && r.losses == 0 && r.tournaments_won == 0 && r.tournaments_lost == 0));
+    }
+
+    /// Everything a snapshot shows, comparable.
+    fn shown(s: &ArenaSnapshot) -> (Vec<(String, i64, i64, i64, i64)>, Vec<(String, i64, i64)>, Vec<(String, String, Vec<String>, Option<String>)>, u64) {
+        let board = |rows: &[LeaderboardRow]| {
+            rows.iter().map(|r| (r.address.clone(), r.wins, r.losses, r.tournaments_won, r.last_played_at)).collect()
+        };
+        let monthly = s.monthly.iter().map(|r| (r.address.clone(), r.wins, r.losses)).collect();
+        let lobby = s.lobby.iter().map(|t| (t.id.clone(), t.status.clone(), t.players.clone(), t.champion.clone())).collect();
+        (board(&s.all_time), monthly, lobby, s.games_started)
+    }
+
+    #[test]
+    fn an_incremental_replay_matches_a_full_one() {
+        let t0 = LEADERBOARD_FRESH_FROM_MS + 3_600_000;
+        let mut rows = Vec::new();
+        for n in 0..6 {
+            let (white, black) = if n % 2 == 0 { ("alice", "bob") } else { ("carol", "alice") };
+            rows.extend(duel_game(&format!("duel-{}", n + 1), white, black, t0 + n * 86_400_000, 4));
+        }
+        rows.push(ev("x", "dave", t0, r#"{"type":"chess_t","v":1,"t":"duel-9","a":"join"}"#));
+        rows.push(ev("noise", "dave", t0, "not a chess message"));
+        let now = t0 + 10 * 86_400_000;
+        let full = compute_all(rows.iter().map(|r| ev(&r.tx_id, &r.sender, r.block_time, &r.content)).collect(), now);
+
+        // The same rows in three refreshes, newest first and a whole game late, as a memo
+        // would hand them over: each refresh passes every row judged so far.
+        let mut judged: Vec<(String, ArenaClaim)> = Vec::new();
+        let mut replay = ArenaReplay::default();
+        let mut order: Vec<&ArenaRow> = rows.iter().rev().collect();
+        let late = order.split_off(order.len() - 3);
+        for chunk in order.chunks(7).chain(std::iter::once(late.as_slice())) {
+            judged.extend(chunk.iter().filter_map(|r| arena_claim(r).map(|c| (r.tx_id.clone(), c))));
+            replay.update(judged.iter().map(|(tx, c)| (tx.as_str(), c)));
+        }
+        assert_eq!(shown(&replay.snapshot(now)), shown(&full));
+
+        // A deleted row is forgotten: drop duel-1's resignation and its game is not over.
+        judged.retain(|(tx, _)| tx != "duel-1r");
+        replay.update(judged.iter().map(|(tx, c)| (tx.as_str(), c)));
+        let without: Vec<ArenaRow> =
+            rows.iter().filter(|r| r.tx_id != "duel-1r").map(|r| ev(&r.tx_id, &r.sender, r.block_time, &r.content)).collect();
+        assert_eq!(shown(&replay.snapshot(now)), shown(&compute_all(without, now)));
+        assert_ne!(shown(&replay.snapshot(now)), shown(&full));
     }
 
     #[test]

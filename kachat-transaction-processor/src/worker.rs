@@ -1,6 +1,8 @@
 use crate::config::AppConfig;
 use crate::database::{DbPool, Transaction, fetch_transaction};
-use crate::k_protocol::KProtocolProcessor;
+use crate::k_protocol::{KProtocolProcessor, TargetMissing};
+use crate::queue::SharedQueue;
+use crate::tx_retry::{self, Parked};
 use anyhow::Result;
 use futures::FutureExt;
 use tokio::sync::mpsc;
@@ -8,7 +10,10 @@ use tracing::{error, info, warn};
 
 pub struct Worker {
     id: usize,
-    receiver: mpsc::UnboundedReceiver<String>,
+    queue: SharedQueue,
+    /// The queue's sender: a transaction that could not even be parked (the database is down)
+    /// is put back on the queue a little later.
+    requeue: mpsc::UnboundedSender<String>,
     db_pool: DbPool,
     config: AppConfig,
     k_processor: KProtocolProcessor,
@@ -17,29 +22,32 @@ pub struct Worker {
 impl Worker {
     pub fn new(
         id: usize,
-        receiver: mpsc::UnboundedReceiver<String>,
+        queue: SharedQueue,
+        requeue: mpsc::UnboundedSender<String>,
         db_pool: DbPool,
         config: AppConfig,
     ) -> Self {
         let k_processor = KProtocolProcessor::new(db_pool.clone());
         Self {
             id,
-            receiver,
+            queue,
+            requeue,
             db_pool,
             config,
             k_processor,
         }
     }
 
-    pub async fn start(mut self) {
+    pub async fn start(self) {
         info!("Worker {} started", self.id);
 
-        while let Some(transaction_id) = self.receiver.recv().await {
+        while let Some(transaction_id) = self.queue.next().await {
             //info!("Worker {} received notification for transaction: {}", self.id, transaction_id);
+            crate::health::worker_busy(self.id, crate::bcast_pending::now_ms());
 
             // A panic while processing one transaction (a fetch, a retry, the K processing) is
             // caught, logged with the tx id and the transaction skipped: it must not take this
-            // worker down, and every transaction routed to it with it.
+            // worker down.
             let work = std::panic::AssertUnwindSafe(self.process_transaction(transaction_id.clone()));
             if let Err(panic) = work.catch_unwind().await {
                 error!(
@@ -48,7 +56,10 @@ impl Worker {
                     transaction_id,
                     panic_message(panic.as_ref())
                 );
+                // A parked one would panic again on every retry: it goes.
+                let _ = tx_retry::done(&self.db_pool, &transaction_id).await;
             }
+            crate::health::worker_idle(self.id);
         }
 
         info!("Worker {} stopped", self.id);
@@ -106,6 +117,7 @@ impl Worker {
                 self.id, transaction_id
             );
             self.mark_recovered_consumed(transaction_id).await;
+            self.unpark(transaction).await;
             return;
         }
         //info!("Worker {} - Processing K protocol / broadcast transaction: {}", self.id, transaction_id);
@@ -119,6 +131,8 @@ impl Worker {
             .block_time
             .map(|t| crate::bcast_pending::now_ms() - t);
         let backlog = age_ms.is_some_and(|age| age > crate::push_notify::BACKLOG_PUSH_MAX_AGE_MS);
+        // A parked row keeps the quiet it had when it was parked (`parked_quiet`).
+        let catch_up = catch_up || transaction.parked_quiet;
         let quiet = transaction.recovered || catch_up || backlog;
         if quiet {
             info!(
@@ -139,11 +153,77 @@ impl Worker {
             .scope(quiet, self.k_processor.process_k_transaction(transaction))
             .await
         {
-            Ok(()) => self.mark_recovered_consumed(transaction_id).await,
-            Err(k_err) => error!(
-                "Worker {} - Error processing K protocol transaction {}: {}",
-                self.id, transaction_id, k_err
+            Ok(()) => {
+                self.mark_recovered_consumed(transaction_id).await;
+                self.unpark(transaction).await;
+                // Content another action can name was stored: what waits for it goes now.
+                if tx_retry::stores_target(&payload_str) {
+                    if let Ok(id) = hex::decode(transaction_id) {
+                        if let Err(e) = tx_retry::target_arrived(&self.db_pool, &id).await {
+                            warn!("Worker {} - could not wake what waits for {}: {}", self.id, transaction_id, e);
+                        }
+                    }
+                }
+            }
+            Err(k_err) => self.park_failed(transaction, k_err, catch_up).await,
+        }
+    }
+
+    /// A transaction whose processing returned an error. A vote, edit, poll vote or tip whose
+    /// target is not indexed yet (`TargetMissing`) and a database error (a deadlock, a dropped
+    /// connection, a pool timeout) are parked for a later try (tx_retry.rs); a recovered row is
+    /// not marked consumed meanwhile. Anything else (a malformed payload) would fail the same way
+    /// again: logged and dropped, as before.
+    async fn park_failed(&self, transaction: &Transaction, err: anyhow::Error, quiet: bool) {
+        let transaction_id = &transaction.transaction_id;
+        let (reason, target) = if let Some(missing) = err.downcast_ref::<TargetMissing>() {
+            (tx_retry::REASON_TARGET, Some(missing.0.clone()))
+        } else if is_database_error(&err) {
+            (tx_retry::REASON_ERROR, None)
+        } else {
+            error!("Worker {} - Error processing K protocol transaction {}: {}", self.id, transaction_id, err);
+            self.unpark(transaction).await;
+            return;
+        };
+        match tx_retry::park(&self.db_pool, transaction, reason, target.as_deref(), quiet, &format!("{err:#}")).await {
+            Ok(Parked::Kept) if reason == tx_retry::REASON_TARGET => {
+                info!("Worker {} - tx {}: {}; parked until it is", self.id, transaction_id, err)
+            }
+            Ok(Parked::Kept) => warn!(
+                "Worker {} - Error processing K protocol transaction {}, parked for a retry: {:#}",
+                self.id, transaction_id, err
             ),
+            Ok(Parked::GaveUp) if reason == tx_retry::REASON_TARGET => {
+                // The target never came (content KaChat does not index, or removed): done.
+                info!("Worker {} - tx {}: {}; given up after {} h", self.id, transaction_id, err, tx_retry::TARGET_MAX_AGE_MS / 3_600_000);
+                self.mark_recovered_consumed(transaction_id).await;
+            }
+            Ok(Parked::GaveUp) => error!(
+                "Worker {} - transaction {} dropped after {} tries: {:#}",
+                self.id, transaction_id, tx_retry::MAX_ERROR_ATTEMPTS, err
+            ),
+            Err(park_err) => {
+                // The database is likely down: hold it in memory and try again in a while.
+                error!(
+                    "Worker {} - transaction {} failed ({:#}) and could not be parked ({}); queued again in 30 s",
+                    self.id, transaction_id, err, park_err
+                );
+                let requeue = self.requeue.clone();
+                let id = transaction_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let _ = requeue.send(id);
+                });
+            }
+        }
+    }
+
+    /// A parked transaction went through (or failed for good): its retry row goes.
+    async fn unpark(&self, transaction: &Transaction) {
+        if transaction.parked {
+            if let Err(e) = tx_retry::done(&self.db_pool, &transaction.transaction_id).await {
+                warn!("Worker {} - could not clear the retry of {}: {}", self.id, transaction.transaction_id, e);
+            }
         }
     }
 
@@ -254,20 +334,24 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a non-string panic".to_string())
 }
 
+/// Whether an error came from the database (worth another try later), not from the payload.
+fn is_database_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.downcast_ref::<sqlx::Error>().is_some())
+}
+
 pub struct WorkerPool {
     workers: Vec<Worker>,
 }
 
 impl WorkerPool {
     pub fn new(
-        worker_receivers: Vec<mpsc::UnboundedReceiver<String>>,
+        queue: SharedQueue,
+        requeue: mpsc::UnboundedSender<String>,
         db_pool: DbPool,
         config: AppConfig,
     ) -> Self {
-        let workers = worker_receivers
-            .into_iter()
-            .enumerate()
-            .map(|(id, receiver)| Worker::new(id, receiver, db_pool.clone(), config.clone()))
+        let workers = (0..config.workers.count)
+            .map(|id| Worker::new(id, queue.clone(), requeue.clone(), db_pool.clone(), config.clone()))
             .collect();
 
         Self { workers }
@@ -298,6 +382,16 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use futures::FutureExt;
+
+    #[test]
+    fn only_database_errors_are_retried() {
+        let db: anyhow::Error = sqlx::Error::PoolTimedOut.into();
+        assert!(super::is_database_error(&db));
+        assert!(super::is_database_error(&db.context("saving a vote")));
+        let payload: anyhow::Error = hex::decode("zz").unwrap_err().into();
+        assert!(!super::is_database_error(&payload));
+        assert!(!super::is_database_error(&anyhow::anyhow!("Invalid blocking_action")));
+    }
 
     #[tokio::test]
     async fn a_panicking_transaction_is_caught_and_named() {

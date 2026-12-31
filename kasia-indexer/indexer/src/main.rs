@@ -410,6 +410,9 @@ async fn main() -> anyhow::Result<()> {
             receiver: command_rx,
         }
     };
+    // Sender lookups from the block and virtual chain processors to the data source: unbounded,
+    // so neither blocks on the data source, which waits on them (sender_lookup_channel).
+    let (sender_lookup_tx, sender_lookup_rx) = indexer_actors::data_source::sender_lookup_channel();
     let (syncer_tx, syncer_rx) = flume::bounded(4);
     let (shutdown_data_source_tx, shutdown_data_source_rx) = tokio::sync::mpsc::channel(2);
     let (periodic_intake_tx, periodic_intake_rx) = workflow_core::channel::bounded(1);
@@ -422,6 +425,7 @@ async fn main() -> anyhow::Result<()> {
         .gap_result_tx(gap_result_tx)
         .processed_block_tx(processed_block_tx)
         .command_tx(command_channel.sender.clone())
+        .sender_lookup_tx(sender_lookup_tx.clone())
         .tx_keyspace(tx_keyspace.clone())
         .blocks_gap_partition(block_gaps_partition.clone())
         .runtime_handle(tokio::runtime::Handle::current())
@@ -443,7 +447,6 @@ async fn main() -> anyhow::Result<()> {
             group_message_by_blinded_group_id_partition.clone(),
         )
         .tx_id_to_group_message_partition(tx_id_to_group_message_partition.clone())
-        .group_sender_binding_partition(group_sender_binding_partition.clone())
         .group_control_by_sender_partition(group_control_by_sender_partition.clone())
         .group_control_by_recipient_partition(group_control_by_recipient_partition.clone())
         .tx_id_to_group_control_partition(tx_id_to_group_control_partition.clone())
@@ -465,6 +468,7 @@ async fn main() -> anyhow::Result<()> {
         .syncer_rx(syncer_rx)
         .syncer_tx(syncer_tx)
         .command_tx(command_channel.sender.clone())
+        .sender_lookup_tx(sender_lookup_tx)
         .tx_keyspace(tx_keyspace.clone())
         .metadata_partition(metadata_partition.clone())
         .tx_id_to_acceptance_partition(tx_id_to_acceptance_partition.clone())
@@ -531,6 +535,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown_data_source_rx,
         virtual_daa.clone(),
         command_channel,
+        sender_lookup_rx,
     );
     info!("start filling processed block cache");
     let rtx = tx_keyspace.read_tx();

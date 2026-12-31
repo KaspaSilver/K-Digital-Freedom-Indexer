@@ -1,6 +1,6 @@
 pub mod message;
 
-use crate::data_source::{Command, Request};
+use crate::data_source::{Command, SenderLookup};
 use crate::push::{
     FundsPushEvent, GIFT_OPENED_KIND, GIFT_REQUEST_KIND, GiftPushEvent, PushEvent, PushEventKind,
     parse_self_stash_alias,
@@ -66,6 +66,13 @@ pub struct VirtualProcessor {
     syncer_rx: flume::Receiver<SyncVccNotification>,
     syncer_tx: flume::Sender<SyncVccNotification>,
     command_tx: workflow_core::channel::Sender<Command>,
+    /// Sender lookups for the data source. Unbounded (see `sender_lookup_channel`): this thread
+    /// never blocks on the data source, which waits on it to deliver each answer.
+    sender_lookup_tx: flume::Sender<SenderLookup>,
+    /// The senders the write transaction being built waits on (accepting daa, tx id), asked for
+    /// once it commits. A retry after a conflict collects them again.
+    #[builder(default)]
+    sender_requests: RefCell<Vec<(u64, [u8; 32])>>,
 
     tx_keyspace: TxKeyspace,
     metadata_partition: MetadataPartition,
@@ -302,18 +309,16 @@ impl VirtualProcessor {
         debug!("Handling virtual chain connection, requesting all pending senders");
         match &mut state.sync_state {
             SyncState::Initial => {
-                self.pending_sender_resolution_partition
+                // Read first: a sender held from the block resolves here, writing as it goes.
+                let pending = self
+                    .pending_sender_resolution_partition
                     .get_all_pending()
-                    .try_for_each(|r| -> anyhow::Result<()> {
-                        let key = r?;
-                        self.command_tx.send_blocking(Command::Request(
-                            Request::RequestSender {
-                                daa_score: key.accepting_daa_score.get(),
-                                tx_id: key.tx_id,
-                            },
-                        ))?;
-                        Ok(())
-                    })?;
+                    .map(|r| r.map(|key| (key.accepting_daa_score.get(), key.tx_id)))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                info!(count = pending.len(), "Asking for the senders still pending");
+                for (daa_score, tx_id) in pending {
+                    self.ask_sender(daa_score, tx_id)?;
+                }
 
                 let last_accepting_block = self.last_accepting_block_db()?;
                 debug!(last_accepting_block = ?last_accepting_block, "Checked last accepting block from database");
@@ -384,7 +389,7 @@ impl VirtualProcessor {
             SyncState::Initial => Ok(false),
             SyncState::Synced { .. } => Ok(false),
             SyncState::Syncing { syncer, .. } => {
-                syncer.send_blocking(NotificationAck::Stop)?;
+                ack_syncer(syncer, NotificationAck::Stop);
                 Ok(true)
             }
         }
@@ -408,7 +413,18 @@ impl VirtualProcessor {
         };
         assert_eq!(notification_syncer_id, *syncer_id);
         if vcc.removed_chain_block_hashes.is_empty() && vcc.added_chain_block_hashes.is_empty() {
-            syncer.send_blocking(NotificationAck::Continue)?;
+            // Nothing past the last accepting block. Already at the target (the sink when we
+            // connected): synced, the realtime notifications take over. Asking again at once
+            // looped on the node as long as the sink stayed; the syncer waits a moment first.
+            if last_accepting_block.0 == *target_block {
+                ack_syncer(syncer, NotificationAck::Stop);
+                state.sync_state = SyncState::Synced {
+                    last_syncer_id: *syncer_id,
+                    last_accepting_block: *last_accepting_block,
+                };
+            } else {
+                ack_syncer(syncer, NotificationAck::Continue);
+            }
             return Ok(());
         }
         if vcc.added_chain_block_hashes.iter().any(|hash| {
@@ -438,7 +454,7 @@ impl VirtualProcessor {
             || state.shared_state.processed_blocks.get(&last).unwrap().1 > *target_blue_work
         {
             // todo shrink queues
-            syncer.send_blocking(NotificationAck::Stop)?;
+            ack_syncer(syncer, NotificationAck::Stop);
             let last_accepting_block = self.handle_vc_resp(&state.shared_state, vcc)?;
             state.sync_state = SyncState::Synced {
                 last_syncer_id: *syncer_id,
@@ -448,7 +464,7 @@ impl VirtualProcessor {
             let last = self.handle_vc_resp(&state.shared_state, vcc)?;
             state.shared_state.processed_time_or_warn = Instant::now();
             *last_accepting_block = last;
-            syncer.send_blocking(NotificationAck::Continue)?;
+            ack_syncer(syncer, NotificationAck::Continue);
         }
 
         Ok(())
@@ -539,7 +555,9 @@ impl VirtualProcessor {
     }
 
     fn spawn_syncer(&self, syncer_id: u64, from: [u8; 32]) -> Sender<NotificationAck> {
-        let (ack_tx, ack_rx) = workflow_core::channel::bounded(1);
+        // At most two acks wait: the one for the last reply and a shutdown's Stop (see
+        // `ack_syncer`).
+        let (ack_tx, ack_rx) = workflow_core::channel::bounded(SYNCER_ACK_CAPACITY);
         let syncer = VirtualChainSyncer::new(
             syncer_id,
             from,
@@ -607,6 +625,7 @@ impl VirtualProcessor {
             let mut wtx = self.tx_keyspace.write_tx()?;
             // A retry after a conflict takes the held gift pushes again.
             self.taken_gift_spends.borrow_mut().clear();
+            self.sender_requests.borrow_mut().clear();
             for block in vcc.removed_chain_block_hashes.as_slice() {
                 self.handle_vcc_removal(&mut wtx, block, state)?;
             }
@@ -632,6 +651,7 @@ impl VirtualProcessor {
         };
         self.send_coinbase_pushes();
         self.send_gift_pushes();
+        self.ask_senders()?;
         if let Some((daa, _)) = state.processed_blocks.get(&resp.0) {
             self.sweep(*daa);
         }
@@ -646,6 +666,7 @@ impl VirtualProcessor {
             let mut wtx = self.tx_keyspace.write_tx()?;
             // A retry after a conflict takes the held gift pushes again.
             self.taken_gift_spends.borrow_mut().clear();
+            self.sender_requests.borrow_mut().clear();
             for block in vcc.removed_chain_block_hashes.as_slice() {
                 self.handle_vcc_removal(&mut wtx, block, state)?;
             }
@@ -671,6 +692,7 @@ impl VirtualProcessor {
         };
         self.send_coinbase_pushes();
         self.send_gift_pushes();
+        self.ask_senders()?;
         if let Some((daa, _)) = state.processed_blocks.get(&resp.0) {
             self.sweep(*daa);
         }
@@ -722,26 +744,110 @@ impl VirtualProcessor {
         }
 
         for tx_id in tracked_tx_ids.as_ref() {
-            let key = self
-                .tx_id_to_acceptance_partition
-                .key_by_tx_id(tx_id)?
-                .expect("Key must exists");
+            let Some(key) = self.tx_id_to_acceptance_partition.key_by_tx_id(tx_id)? else {
+                // Pruned since (periodic processor): nothing left to take back.
+                warn!(tx_id = %tx_id.to_hex_64(), "Acceptance record of a removed chain block's tx is gone");
+                continue;
+            };
             // Not accepted any more: marking it accepted by the removed block (as before) made
             // the APIs name a block no longer on the chain until the tx was accepted again.
             let lookup_results = self
                 .tx_id_to_acceptance_partition
                 .clear_acceptance_wtx(wtx, &key, block)?;
-            if let LookupOutput::KeysExistsWithEntries = lookup_results {
-                self.pending_sender_resolution_partition.remove_wtx(
-                    wtx,
-                    &PendingResolutionKey {
-                        accepting_daa_score: daa.into(),
-                        tx_id: *tx_id,
-                    },
-                )
+            match lookup_results {
+                LookupOutput::KeysExistsWithEntries => {
+                    self.pending_sender_resolution_partition.remove_wtx(
+                        wtx,
+                        &PendingResolutionKey {
+                            accepting_daa_score: daa.into(),
+                            tx_id: *tx_id,
+                        },
+                    )
+                }
+                // Resolved: a group message's binding was made on this acceptance. Undone, so
+                // the id is free for the sender whose tx is accepted instead; the same tx
+                // accepted again binds it again (`handle_vcc_addition`).
+                LookupOutput::KeyExistsNoEntries => {
+                    if let Some((blinded_group_id, sender_pubkey)) =
+                        self.stored_group_message(tx_id)?
+                        && self.group_sender_binding_partition.unbind_tx_wtx(
+                            wtx,
+                            &blinded_group_id,
+                            tx_id,
+                        )?
+                    {
+                        debug!(tx_id = %tx_id.to_hex_64(), "Undid the group binding of a tx no longer accepted");
+                        self.rebind_to_another_message(
+                            wtx,
+                            &blinded_group_id,
+                            &sender_pubkey,
+                            tx_id,
+                            block,
+                        )?;
+                    }
+                }
+                LookupOutput::KeyDoesNotExist => {}
             }
         }
         Ok(())
+    }
+
+    /// The binding `tx_id` made was undone, but the same sender may have another message for
+    /// the id that is still accepted (by a block other than `removed_block`): the binding moves
+    /// to the newest such one instead of leaving the id free.
+    fn rebind_to_another_message(
+        &self,
+        wtx: &mut WriteTransaction,
+        blinded_group_id: &[u8; 32],
+        sender_pubkey: &[u8; 32],
+        tx_id: &[u8; 32],
+        removed_block: [u8; 32],
+    ) -> anyhow::Result<()> {
+        let rtx = self.tx_keyspace.read_tx();
+        for row in self
+            .group_message_by_blinded_group_id_partition
+            .iter_by_blinded_group_id_from_block_time_rtx(&rtx, blinded_group_id, 0)
+            .rev()
+        {
+            let (key, sender) = row?;
+            if key.tx_id == *tx_id || !sender.matches_xonly_pubkey(sender_pubkey) {
+                continue;
+            }
+            let still_accepted = self
+                .tx_id_to_acceptance_partition
+                .acceptance_by_tx_id_rtx(&rtx, &key.tx_id)?
+                .is_some_and(|acceptance| acceptance.accepting_block_hash != removed_block);
+            if still_accepted {
+                self.group_sender_binding_partition.check_or_bind_wtx(
+                    wtx,
+                    blinded_group_id,
+                    sender_pubkey,
+                    &key.tx_id,
+                )?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The blinded group id and sender key of the group message `tx_id`, if one is stored.
+    fn stored_group_message(&self, tx_id: &[u8; 32]) -> anyhow::Result<Option<([u8; 32], [u8; 32])>> {
+        let Some(payload) = self.tx_id_to_group_message_partition.get(tx_id)? else {
+            return Ok(None);
+        };
+        let wire_payload = format!("ciph_msg:1:gcomm:{}", String::from_utf8_lossy(payload.as_ref()));
+        let Some(SealedOperation::GroupMessageV1(message)) =
+            parse_sealed_operation(wire_payload.as_bytes())
+        else {
+            return Ok(None);
+        };
+        let (Ok(blinded_group_id), Ok(sender_pubkey)) = (
+            decode_fixed_hex::<32>(message.blinded_group_id),
+            decode_fixed_hex::<32>(message.sender_pub),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some((blinded_group_id, sender_pubkey)))
     }
 
     fn handle_vcc_addition(
@@ -797,15 +903,27 @@ impl VirtualProcessor {
                 LookupOutput::KeyDoesNotExist => {}
                 LookupOutput::KeyExistsNoEntries => {
                     tracked_tx_ids.push(key.tx_id);
+                    // Resolved before: accepted again after a reorg took its acceptance away,
+                    // which undid a group message's binding. Bound again.
+                    if let Some((blinded_group_id, sender_pubkey)) =
+                        self.stored_group_message(&key.tx_id)?
+                        && !self.group_sender_binding_partition.check_or_bind_wtx(
+                            wtx,
+                            &blinded_group_id,
+                            &sender_pubkey,
+                            &key.tx_id,
+                        )?
+                    {
+                        warn!(tx_id = %tx.to_string(), "Group id bound to another sender while its message was not accepted");
+                    }
                 }
                 LookupOutput::KeysExistsWithEntries => {
                     tracked_tx_ids.push(key.tx_id);
                     debug!("request sender for: {} {}", daa, tx);
-                    self.command_tx
-                        .send_blocking(Command::Request(Request::RequestSender {
-                            daa_score: daa,
-                            tx_id: tx.as_bytes(),
-                        }))?;
+                    // Asked once the transaction commits (`ask_senders`): sent from here, a
+                    // retried transaction asked twice, and a full queue blocked this thread
+                    // while the data source waited on it.
+                    self.sender_requests.borrow_mut().push((daa, tx.as_bytes()));
                     self.pending_sender_resolution_partition.insert_wtx(
                         wtx,
                         &PendingResolutionKey {
@@ -971,7 +1089,7 @@ impl VirtualProcessor {
                     || state.shared_state.processed_blocks.get(&last).unwrap().1 > *target_blue_work
                 {
                     // todo shrink queues
-                    syncer.send_blocking(NotificationAck::Stop)?;
+                    ack_syncer(syncer, NotificationAck::Stop);
                     let last_accepting_block = self.handle_vc_resp(&state.shared_state, vcc)?;
                     state.sync_state = SyncState::Synced {
                         last_syncer_id: *syncer_id,
@@ -980,7 +1098,7 @@ impl VirtualProcessor {
                 } else {
                     let last = self.handle_vc_resp(&state.shared_state, vcc)?;
                     *last_accepting_block = last;
-                    syncer.send_blocking(NotificationAck::Continue)?;
+                    ack_syncer(syncer, NotificationAck::Continue);
                 }
             }
         }
@@ -1212,6 +1330,8 @@ impl VirtualProcessor {
                 wtx.remove(payload.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?, tx_id);
             }
             self.tx_alt_receiver_partition.remove_wtx(&mut wtx, &tx_id);
+            self.tx_output0_owner_partition
+                .remove_deferred_sender_wtx(&mut wtx, &tx_id);
             if wtx.commit()?.is_ok() {
                 // Another block can carry the same tx, with its sender unknown then.
                 crate::remember_blocked_tx(tx_id);
@@ -1226,6 +1346,34 @@ impl VirtualProcessor {
         }
     }
 
+    /// The senders the transaction just committed waits on.
+    fn ask_senders(&self) -> anyhow::Result<()> {
+        let requests = std::mem::take(&mut *self.sender_requests.borrow_mut());
+        for (daa_score, tx_id) in requests {
+            self.ask_sender(daa_score, tx_id)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the sender of an accepted tx: with the one the block processor took from the
+    /// parent's output 0 (now that the tx is accepted it is the sender), otherwise by asking the
+    /// node through the data source. Never blocks.
+    fn ask_sender(&self, daa_score: u64, tx_id: [u8; 32]) -> anyhow::Result<()> {
+        if let Some(sender) = self.tx_output0_owner_partition.deferred_sender(&tx_id)? {
+            return self.resolve_sender(sender, tx_id, daa_score);
+        }
+        if self
+            .sender_lookup_tx
+            .send(SenderLookup { daa_score, tx_id })
+            .is_err()
+        {
+            // Only when the data source is gone (shutting down): the pending key stays, so the
+            // next start asks again.
+            warn!(tx_id = %tx_id.to_hex_64(), "Data source gone; sender lookup left for the next start");
+        }
+        Ok(())
+    }
+
     fn handle_sender_address(
         &self,
         sender: RpcAddress,
@@ -1233,11 +1381,21 @@ impl VirtualProcessor {
         daa: DaaScore,
     ) -> anyhow::Result<()> {
         let _span = info_span!("handle sender address", %sender).entered();
-        let sender = AddressPayload::try_from(&sender)?;
-        let key = self
-            .tx_id_to_acceptance_partition
-            .key_by_tx_id(&tx_id)?
-            .expect("Key must exists");
+        self.resolve_sender(AddressPayload::try_from(&sender)?, tx_id, daa)
+    }
+
+    /// Complete the records waiting on `tx_id`'s sender, now known.
+    fn resolve_sender(
+        &self,
+        sender: AddressPayload,
+        tx_id: [u8; 32],
+        daa: DaaScore,
+    ) -> anyhow::Result<()> {
+        let Some(key) = self.tx_id_to_acceptance_partition.key_by_tx_id(&tx_id)? else {
+            // Pruned since (periodic processor), or a second answer: nothing waits.
+            debug!(tx_id = %tx_id.to_hex_64(), "Sender resolved for a tx with no acceptance record");
+            return Ok(());
+        };
         if crate::is_blocked_address(&sender) {
             return self.discard_sender_record(&key, tx_id, daa, true);
         }
@@ -1255,6 +1413,8 @@ impl VirtualProcessor {
                     tx_id,
                 },
             );
+            self.tx_output0_owner_partition
+                .remove_deferred_sender_wtx(&mut wtx, &tx_id);
             // Indexed with the sender unknown, the receiver was the first standard output. If
             // that is the sender (its change, ordered [change, recipient]), the records move to
             // the output the block processor would have picked with the sender known.
@@ -1546,11 +1706,14 @@ impl VirtualProcessor {
                             return Ok(());
                         };
                         let sender_pubkey = decode_fixed_hex::<32>(message.sender_pub)?;
+                        // Bound here, on acceptance (sender resolution runs only for accepted
+                        // txs), and undone if a reorg takes the acceptance away.
                         if !sender.matches_xonly_pubkey(&sender_pubkey)
                             || !self.group_sender_binding_partition.check_or_bind_wtx(
                                 wtx,
                                 &key.blinded_group_id,
                                 &sender_pubkey,
+                                &key.tx_id,
                             )?
                         {
                             warn!(tx_id = %key.tx_id.to_hex_64(), "Rejecting group message after sender resolution");
@@ -1675,6 +1838,23 @@ fn decode_fixed_hex<const N: usize>(hex_bytes: &[u8]) -> anyhow::Result<[u8; N]>
     let mut out = [0u8; N];
     faster_hex::hex_decode(hex_bytes, &mut out)?;
     Ok(out)
+}
+
+/// Room in a syncer's ack channel: the ack for its last reply, and a shutdown's Stop sent before
+/// the syncer read that ack.
+const SYNCER_ACK_CAPACITY: usize = 2;
+
+/// Answer a syncer. Never blocks: the syncer can be waiting on the data source, which can be
+/// waiting on this thread. One ack per reply plus a shutdown's Stop fit the channel; a syncer
+/// already gone needs none (its `Stopped` tells this processor).
+fn ack_syncer(syncer: &Sender<NotificationAck>, ack: NotificationAck) {
+    if let Err(err) = syncer.try_send(ack) {
+        if syncer.is_closed() {
+            debug!(?ack, "Syncer already stopped");
+        } else {
+            error!(?ack, %err, "Syncer ack channel full; this is a bug");
+        }
+    }
 }
 
 enum ProcessedBlockOrVccOrSyncer {
@@ -1821,6 +2001,7 @@ mod resolution_tests {
         ks: TxKeyspace,
         processor: VirtualProcessor,
         _commands: workflow_core::channel::Receiver<Command>,
+        lookups: flume::Receiver<SenderLookup>,
         _channels: (
             flume::Sender<CompactHeader>,
             flume::Sender<RealTimeVccNotification>,
@@ -1841,6 +2022,7 @@ mod resolution_tests {
             let (vcc_tx, vcc_rx) = flume::bounded(1);
             let (syncer_tx, syncer_rx) = flume::bounded(1);
             let (command_tx, commands) = workflow_core::channel::bounded(64);
+            let (lookup_tx, lookups) = crate::data_source::sender_lookup_channel();
             let (gift_tx, gifts) = flume::bounded(4);
             let processor = VirtualProcessor::builder()
                 .synced_capacity(16)
@@ -1849,6 +2031,7 @@ mod resolution_tests {
                 .syncer_rx(syncer_rx)
                 .syncer_tx(syncer_tx)
                 .command_tx(command_tx)
+                .sender_lookup_tx(lookup_tx)
                 .tx_keyspace(ks.clone())
                 .metadata_partition(MetadataPartition::new(&ks).unwrap())
                 .tx_id_to_acceptance_partition(TxIDToAcceptancePartition::new(&ks).unwrap())
@@ -1896,6 +2079,7 @@ mod resolution_tests {
                 ks,
                 processor,
                 _commands: commands,
+                lookups,
                 _channels: (processed_tx, vcc_tx),
                 gifts,
             }
@@ -2187,6 +2371,244 @@ mod resolution_tests {
         drop(rtx);
         assert!(h.keys("tx_alt_receiver").is_empty());
         assert!(h.keys("tx_output0_owner").is_empty());
+    }
+
+    /// A chain change accepting `tx_ids` in `accepting`, after removing `removed`.
+    fn chain_change(
+        removed: &[[u8; 32]],
+        accepting: [u8; 32],
+        tx_ids: &[[u8; 32]],
+    ) -> VirtualChainChangedNotification {
+        VirtualChainChangedNotification {
+            removed_chain_block_hashes: std::sync::Arc::new(
+                removed.iter().map(|hash| RpcHash::from_bytes(*hash)).collect(),
+            ),
+            added_chain_block_hashes: std::sync::Arc::new(vec![RpcHash::from_bytes(accepting)]),
+            accepted_transaction_ids: std::sync::Arc::new(vec![RpcAcceptedTransactionIds {
+                accepting_block_hash: RpcHash::from_bytes(accepting),
+                accepted_transaction_ids: tx_ids.iter().map(|id| RpcHash::from_bytes(*id)).collect(),
+            }]),
+        }
+    }
+
+    fn processed(blocks: &[([u8; 32], u64)]) -> StateShared {
+        StateShared::new(
+            blocks
+                .iter()
+                .map(|(hash, daa)| CompactHeader {
+                    block_hash: *hash,
+                    blue_work: BlueWorkType::from_u64(*daa),
+                    daa_score: *daa,
+                })
+                .collect(),
+            true,
+        )
+    }
+
+    /// A payment indexed with its sender unknown, waiting on it.
+    fn unresolved_payment(h: &Harness, tx_id: [u8; 32]) -> PaymentKeyBySender {
+        let p = &h.processor;
+        let by_receiver = PaymentKeyByReceiver {
+            receiver: addr(2),
+            block_time: 1_000.into(),
+            block_hash: [0xb1; 32],
+            version: 0,
+            tx_id,
+        };
+        let by_sender = PaymentKeyBySender {
+            sender: AddressPayload::default(),
+            block_time: by_receiver.block_time,
+            block_hash: by_receiver.block_hash,
+            receiver: addr(2),
+            version: 0,
+            tx_id,
+        };
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.tx_id_to_payment_partition
+            .insert_wtx(&mut wtx, &tx_id, 5_000, b"abcd")
+            .unwrap();
+        p.payment_by_receiver_partition
+            .insert_wtx(&mut wtx, &by_receiver, None)
+            .unwrap();
+        p.tx_id_to_acceptance_partition
+            .insert_wtx(
+                &mut wtx,
+                &AcceptanceKey {
+                    tx_id,
+                    receiver: addr(2),
+                },
+                &[
+                    InsertionEntry {
+                        partition_id: PartitionId::PaymentByReceiver,
+                        action: Action::UpdateValueSender,
+                        partition_key: SmallVec::from_slice(by_receiver.as_bytes()),
+                    },
+                    InsertionEntry {
+                        partition_id: PartitionId::PaymentBySender,
+                        action: Action::InsertByKeySender,
+                        partition_key: SmallVec::from_slice(by_sender.as_bytes()),
+                    },
+                ],
+            )
+            .unwrap();
+        wtx.commit().unwrap().unwrap();
+        by_sender
+    }
+
+    #[test]
+    fn an_accepted_tx_takes_its_held_sender_and_the_others_are_looked_up() {
+        let h = Harness::new();
+        let p = &h.processor;
+        let held = unresolved_payment(&h, [0x90; 32]);
+        unresolved_payment(&h, [0x91; 32]);
+        // 0x90 spent output 0 of a tx paying addr(1): its sender once accepted.
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.tx_output0_owner_partition
+            .defer_sender_wtx(&mut wtx, &[0x90; 32], &addr(1));
+        wtx.commit().unwrap().unwrap();
+        assert!(h.keys("payment_by_sender").is_empty(), "nothing filed by sender before");
+
+        let accepting = [0xa5; 32];
+        let state = processed(&[(accepting, 50)]);
+        p.handle_vcc(&state, &chain_change(&[], accepting, &[[0x90; 32], [0x91; 32]]))
+            .unwrap();
+
+        let filed = PaymentKeyBySender {
+            sender: addr(1),
+            ..held
+        };
+        assert_eq!(h.keys("payment_by_sender"), vec![filed.as_bytes().to_vec()]);
+        assert_eq!(p.tx_output0_owner_partition.deferred_sender(&[0x90; 32]).unwrap(), None);
+        // Only the other one goes to the node, once the acceptance committed.
+        assert_eq!(
+            h.lookups.try_recv().ok(),
+            Some(SenderLookup {
+                daa_score: 50,
+                tx_id: [0x91; 32],
+            })
+        );
+        assert!(h.lookups.try_recv().is_err(), "asked once");
+        let pending: Vec<_> = p
+            .pending_sender_resolution_partition
+            .get_all_pending()
+            .map(|k| k.unwrap().tx_id)
+            .collect();
+        assert_eq!(pending, vec![[0x91; 32]]);
+    }
+
+    #[test]
+    fn a_group_id_is_bound_on_acceptance_and_freed_by_a_reorg() {
+        let h = Harness::new();
+        let p = &h.processor;
+        let (blinded_group_id, sender_pubkey, tx_id) = ([0xaa; 32], [0xcc; 32], [0x92; 32]);
+        let sealed = format!(
+            "{}:42:{}:{}:{}:{}:{}",
+            "aa".repeat(32),
+            "bb".repeat(32),
+            "cc".repeat(32),
+            "dd".repeat(24),
+            "ee".repeat(16),
+            "ff".repeat(64)
+        );
+        let row = GroupMessageKeyByBlindedGroupId {
+            blinded_group_id,
+            block_time: 1_000.into(),
+            block_hash: [0xb1; 32],
+            version: 1,
+            tx_id,
+        };
+        let sender = AddressPayload::from_xonly_pubkey(sender_pubkey);
+        let mut wtx = h.ks.write_tx().unwrap();
+        p.tx_id_to_group_message_partition
+            .insert_wtx(&mut wtx, &tx_id, sealed.as_bytes());
+        p.group_message_by_blinded_group_id_partition
+            .insert_wtx(&mut wtx, &row, None)
+            .unwrap();
+        p.tx_id_to_acceptance_partition
+            .insert_wtx(
+                &mut wtx,
+                &AcceptanceKey {
+                    tx_id,
+                    receiver: sender,
+                },
+                &[InsertionEntry {
+                    partition_id: PartitionId::GroupMessageByBlindedGroupId,
+                    action: Action::UpdateValueSender,
+                    partition_key: SmallVec::from_slice(row.as_bytes()),
+                }],
+            )
+            .unwrap();
+        p.tx_output0_owner_partition
+            .defer_sender_wtx(&mut wtx, &tx_id, &sender);
+        wtx.commit().unwrap().unwrap();
+        let bound = || {
+            let mut wtx = h.ks.write_tx().unwrap();
+            p.group_sender_binding_partition
+                .get_wtx(&mut wtx, &blinded_group_id)
+                .unwrap()
+        };
+        assert_eq!(bound(), None, "nothing bound at sighting");
+
+        let (first, other, again) = ([0xa6; 32], [0xa7; 32], [0xa8; 32]);
+        let state = processed(&[(first, 60), (other, 61), (again, 62)]);
+        p.handle_vcc(&state, &chain_change(&[], first, &[tx_id])).unwrap();
+        assert_eq!(bound(), Some(sender_pubkey), "bound on acceptance");
+
+        // A reorg replaces the accepting block with one that doesn't accept the tx: freed.
+        p.handle_vcc(&state, &chain_change(&[first], other, &[])).unwrap();
+        assert_eq!(bound(), None);
+
+        // Accepted again (the usual outcome): bound again.
+        p.handle_vcc(&state, &chain_change(&[], again, &[tx_id])).unwrap();
+        assert_eq!(bound(), Some(sender_pubkey));
+        assert!(h.lookups.try_recv().is_err(), "the held sender needed no lookup");
+    }
+
+    #[test]
+    fn an_empty_reply_at_the_target_ends_the_sync() {
+        let h = Harness::new();
+        let p = &h.processor;
+        let sink = ([0xa9; 32], BlueWorkType::from_u64(9));
+        let empty = || GetVirtualChainFromBlockResponse {
+            removed_chain_block_hashes: vec![],
+            added_chain_block_hashes: vec![],
+            accepted_transaction_ids: vec![],
+        };
+        let syncing = |last: ([u8; 32], BlueWorkType), ack_tx| State {
+            shared_state: processed(&[]),
+            sync_state: SyncState::Syncing {
+                last_accepting_block: last,
+                syncer: ack_tx,
+                syncer_id: 3,
+                target_block: sink,
+                sync_queue: None,
+            },
+        };
+
+        // Behind the target: asked again (the syncer waits a moment first).
+        let (ack_tx, ack_rx) = workflow_core::channel::bounded(SYNCER_ACK_CAPACITY);
+        let mut state = syncing(([0xa8; 32], BlueWorkType::from_u64(8)), ack_tx);
+        p.handle_syncer_vc(&mut state, 3, empty()).unwrap();
+        assert!(matches!(ack_rx.try_recv(), Ok(NotificationAck::Continue)));
+        assert!(matches!(state.sync_state, SyncState::Syncing { .. }));
+
+        // At the target: synced, no more requests.
+        let (ack_tx, ack_rx) = workflow_core::channel::bounded(SYNCER_ACK_CAPACITY);
+        let mut state = syncing(sink, ack_tx);
+        p.handle_syncer_vc(&mut state, 3, empty()).unwrap();
+        assert!(matches!(ack_rx.try_recv(), Ok(NotificationAck::Stop)));
+        assert!(matches!(
+            state.sync_state,
+            SyncState::Synced { last_syncer_id: 3, last_accepting_block } if last_accepting_block == sink
+        ));
+
+        // A shutdown's Stop fits beside an unread ack, and a stopped syncer is no error.
+        let (ack_tx, ack_rx) = workflow_core::channel::bounded(SYNCER_ACK_CAPACITY);
+        ack_syncer(&ack_tx, NotificationAck::Continue);
+        ack_syncer(&ack_tx, NotificationAck::Stop);
+        assert_eq!(ack_rx.len(), 2);
+        drop(ack_rx);
+        ack_syncer(&ack_tx, NotificationAck::Stop);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use sqlx::{PgPool, Row};
 use tracing::{error, info, warn};
 
 use crate::node::Node;
-use crate::{Args, Prefetched, Window, address_spk, spk_address};
+use crate::{Args, Prefetched, Window, address_spk, pg_options, spk_address};
 
 /// How often the operator's settings are reread.
 const SETTINGS_REFRESH: Duration = Duration::from_secs(15);
@@ -386,6 +386,91 @@ fn replace_priors(
         .collect()
 }
 
+/// What a reorg's removed blocks saved, read from `profile_saves` before they are undone: the
+/// undo journal lives in memory only, so after a restart it holds nothing for blocks accepted
+/// before it, and undoing them would leave their records served. These say what to fall back to.
+#[derive(Debug, Default)]
+struct UndoneSaves {
+    /// The ids of the records the removed blocks saved.
+    txids: HashSet<[u8; 32]>,
+    /// For each address they saved to: its newest record outside the removed blocks, not
+    /// tombstoned, and none if the address is blocked or timed out now (or has none left).
+    fallback: HashMap<Vec<u8>, Option<Profile>>,
+}
+
+/// Reads [`UndoneSaves`] for `removed` (chain blocks). An error leaves nothing changed (the caller
+/// retries the batch).
+async fn undone_saves(pool: &PgPool, removed: &[[u8; 32]], settings: &Settings, prefix: Prefix) -> Result<UndoneSaves> {
+    let blocks: Vec<Vec<u8>> = removed.iter().map(|b| b.to_vec()).collect();
+    let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>("SELECT tx_id, spk FROM profile_saves WHERE block = ANY($1)")
+        .bind(&blocks)
+        .fetch_all(pool)
+        .await?;
+    if rows.is_empty() {
+        return Ok(UndoneSaves::default());
+    }
+    let mut out = UndoneSaves::default();
+    let mut spks: Vec<Vec<u8>> = Vec::new();
+    for (txid, spk) in rows {
+        if let Ok(txid) = <[u8; 32]>::try_from(txid) {
+            out.txids.insert(txid);
+        }
+        if !spks.contains(&spk) {
+            spks.push(spk);
+        }
+    }
+    // The newest surviving record per address, by the same order the engine uses (DAA, txid).
+    let newest = |tombstones: bool| {
+        format!(
+            "SELECT DISTINCT ON (s.spk) s.spk, s.profile, s.daa, s.tx_id FROM profile_saves s \
+             WHERE s.spk = ANY($1) AND s.block <> ALL($2) AND s.profile IS NOT NULL {} \
+             ORDER BY s.spk, s.daa DESC, s.tx_id DESC",
+            if tombstones { "AND NOT EXISTS (SELECT 1 FROM kachat_removed_txs r WHERE r.transaction_id = s.tx_id)" } else { "" }
+        )
+    };
+    let fetch = |sql: String| {
+        let (spks, blocks) = (&spks, &blocks);
+        async move {
+            sqlx::query_as::<_, (Vec<u8>, String, i64, Vec<u8>)>(&sql).bind(spks).bind(blocks).fetch_all(pool).await
+        }
+    };
+    let found = match fetch(newest(true)).await {
+        Ok(rows) => rows,
+        // The names-only image has no transaction processor and so no tombstones.
+        Err(e) if undefined_table(&e) => fetch(newest(false)).await?,
+        Err(e) => return Err(e.into()),
+    };
+    let mut found: HashMap<Vec<u8>, Profile> = found
+        .into_iter()
+        .filter_map(|(spk, json, daa, txid)| Some((spk, (json, (daa as u64, <[u8; 32]>::try_from(txid).ok()?)))))
+        .collect();
+    for spk in spks {
+        let blocked = spk_address(prefix, &spk).is_none_or(|a| settings.is_blocked(&a));
+        let record = found.remove(&spk).filter(|_| !blocked);
+        out.fallback.insert(spk, record);
+    }
+    Ok(out)
+}
+
+/// After the journal undid what it could: every address still holding a record a removed block
+/// saved (the journal had no entry for it, as after a restart) takes its fallback. Returns the
+/// addresses changed.
+fn settle_undone(profiles: &mut HashMap<Vec<u8>, Profile>, undone: &UndoneSaves) -> Vec<Vec<u8>> {
+    let mut changed = Vec::new();
+    for (spk, fallback) in &undone.fallback {
+        let stale = profiles.get(spk).is_some_and(|(_, (_, txid))| undone.txids.contains(txid));
+        if !stale {
+            continue;
+        }
+        match fallback {
+            Some(record) => profiles.insert(spk.clone(), record.clone()),
+            None => profiles.remove(spk),
+        };
+        changed.push(spk.clone());
+    }
+    changed
+}
+
 /// Where the profiles follower stands (one row).
 #[derive(Debug, Default)]
 struct State {
@@ -619,18 +704,12 @@ pub async fn run(args: &Args) -> Result<()> {
     let prefix = if network == "mainnet" { Prefix::Mainnet } else { Prefix::Testnet };
     info!("[profiles] following address profiles on {network}");
 
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&format!(
-            "postgres://{}:{}@{}:{}/{}",
-            args.db_user, args.db_password, args.db_host, args.db_port, args.db_name
-        ))
-        .await
-        .context("connecting to Postgres")?;
+    let pool =
+        sqlx::postgres::PgPoolOptions::new().max_connections(4).connect_with(pg_options(args)).await.context("connecting to Postgres")?;
     create_schema(&pool).await?;
     let mut state = load_state(&pool, &network).await?;
 
-    let mut follower = Follower::new(args.journal_keep);
+    let mut follower = Follower::new(args.journal_keep_daa).with_max_entries(args.profiles_journal_max);
     for r in sqlx::query("SELECT spk, profile, daa, tx_id FROM names_profiles").fetch_all(&pool).await? {
         let txid: [u8; 32] = r.get::<Vec<u8>, _>("tx_id").try_into().unwrap_or_default();
         follower.registry.profiles.insert(r.get("spk"), (r.get("profile"), (r.get::<i64, _>("daa") as u64, txid)));
@@ -773,15 +852,53 @@ pub async fn run(args: &Args) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(args.poll_ms * 5)).await;
             continue;
         }
+        // What the removed blocks saved, for the records the journal can't undo (blocks accepted
+        // before a restart: the journal is memory only).
+        let undone = if batch.removed_blocks.is_empty() {
+            UndoneSaves::default()
+        } else {
+            match undone_saves(&pool, &batch.removed_blocks, &settings, prefix).await {
+                Ok(u) => u,
+                Err(e) => {
+                    warn!("[profiles] could not read what the reorged blocks saved ({e:#}); retrying the batch");
+                    tokio::time::sleep(Duration::from_millis(args.poll_ms * 5)).await;
+                    continue;
+                }
+            }
+        };
         batch.accepted.retain(|t| {
             !is_profile(t) || (settings.takes(profile_address(t).as_deref()) && !removed.contains(t.id.as_slice()))
         });
         let fetched_blocks = batch.tip.is_some();
         let has_profile_tx = batch.accepted.iter().any(|t| t.payload.starts_with(b"kchat:1:profile:"));
         let touches = !batch.removed_blocks.is_empty() || has_profile_tx;
-        // Only diffed when something could have changed: the map can be large on mainnet.
-        let before = touches.then(|| follower.registry.profiles.clone());
-        let (batch, applied) = follower.step_profiles(&mut Prefetched(Some(batch)))?;
+        // The only addresses this batch can change: those its records are stamped to, those the
+        // journal restores for the removed blocks, and those the removed blocks saved to. Only
+        // their prior values are kept and compared, never the whole (large on mainnet) map.
+        let mut touched: HashSet<Vec<u8>> = batch
+            .accepted
+            .iter()
+            .filter(|t| is_profile(t))
+            .filter_map(|t| t.outputs.first().map(|o| o.script_public_key.clone()))
+            .collect();
+        touched.extend(
+            follower
+                .registry
+                .journal()
+                .iter()
+                .filter(|e| batch.removed_blocks.contains(&e.block))
+                .filter_map(|e| e.profile.as_ref().map(|(spk, _)| spk.clone())),
+        );
+        touched.extend(undone.fallback.keys().cloned());
+        let before: Option<HashMap<Vec<u8>, Option<Profile>>> =
+            touches.then(|| touched.iter().map(|spk| (spk.clone(), follower.registry.profiles.get(spk).cloned())).collect());
+        let mut settled = Vec::new();
+        let (batch, applied) = follower.step_profiles_with(&mut Prefetched(Some(batch)), |reg, _| {
+            settled = settle_undone(&mut reg.profiles, &undone);
+        })?;
+        if !settled.is_empty() {
+            info!("[profiles] reorg: {} address(es) restored from the stored saves (blocks accepted before a restart)", settled.len());
+        }
 
         if let Some(d) = last_daa {
             state.indexed_daa = d;
@@ -816,11 +933,8 @@ pub async fn run(args: &Args) -> Result<()> {
                 .await?;
                 info!("[profiles] saved {address} tx {}", hex::encode(t.id));
             }
-            let changed: HashSet<&Vec<u8>> = before
-                .keys()
-                .chain(follower.registry.profiles.keys())
-                .filter(|spk| before.get(*spk) != follower.registry.profiles.get(*spk))
-                .collect();
+            let changed: Vec<&Vec<u8>> =
+                before.iter().filter(|(spk, held)| held.as_ref() != follower.registry.profiles.get(*spk)).map(|(spk, _)| spk).collect();
             for spk in changed {
                 match follower.registry.profiles.get(spk) {
                     Some((json, (daa, txid))) => {
@@ -890,6 +1004,7 @@ mod tests {
         let rec = |json: &str, daa: u64, id: u8| (json.to_string(), (daa, [id; 32]));
         let entry = |spk: &Vec<u8>, prior: Option<Profile>| UndoEntry {
             block: [9; 32],
+            daa: 0,
             added: Vec::new(),
             removed: Vec::new(),
             profile: Some((spk.clone(), prior)),
@@ -914,6 +1029,7 @@ mod tests {
         let rec = |json: &str, daa: u64, id: u8| (json.to_string(), (daa, [id; 32]));
         let entry = |block: u8, spk: &Vec<u8>, prior: Option<Profile>| UndoEntry {
             block: [block; 32],
+            daa: 0,
             added: Vec::new(),
             removed: Vec::new(),
             profile: Some((spk.clone(), prior)),
@@ -940,6 +1056,82 @@ mod tests {
         let priors: Vec<_> = scrubbed.iter().map(|e| e.profile.clone().unwrap().1).collect();
         assert_eq!(priors, vec![Some(rec("b0", 1, 9)), Some(rec("a0", 2, 1)), Some(rec("a0", 2, 1)), None, None]);
     }
+
+    #[test]
+    fn a_reorg_after_a_restart_falls_back_to_the_stored_saves() {
+        let (alice, bob, carol) = (b"alice".to_vec(), b"bob".to_vec(), b"carol".to_vec());
+        let rec = |json: &str, daa: u64, id: u8| (json.to_string(), (daa, [id; 32]));
+        // After a restart memory holds alice a2 and bob b1, both saved by the removed block;
+        // carol's c0 is older than it. The journal is empty.
+        let mut profiles = HashMap::from([
+            (alice.clone(), rec("a2", 9, 2)),
+            (bob.clone(), rec("b1", 9, 3)),
+            (carol.clone(), rec("c0", 1, 4)),
+        ]);
+        let undone = UndoneSaves {
+            txids: [[2; 32], [3; 32], [5; 32]].into(),
+            fallback: HashMap::from([
+                (alice.clone(), Some(rec("a1", 5, 1))), // an earlier save survives
+                (bob.clone(), None),                    // nothing left (or blocked now)
+                (carol.clone(), Some(rec("c0", 1, 4))), // its removed save was not the one held
+            ]),
+        };
+        let mut changed = settle_undone(&mut profiles, &undone);
+        changed.sort();
+        assert_eq!(changed, vec![alice.clone(), bob.clone()]);
+        assert_eq!(profiles.get(&alice), Some(&rec("a1", 5, 1)));
+        assert_eq!(profiles.get(&bob), None);
+        assert_eq!(profiles.get(&carol), Some(&rec("c0", 1, 4)), "not a removed record: untouched");
+        // Run again (the journal had already undone it): nothing more changes.
+        assert!(settle_undone(&mut profiles, &undone).is_empty());
+    }
+
+    /// Against a real Postgres (`NAMES_TEST_DATABASE_URL`): the fallback is the newest save
+    /// outside the removed blocks, skipping tombstoned ones (and without the tombstone table).
+    #[tokio::test]
+    #[ignore = "needs NAMES_TEST_DATABASE_URL"]
+    async fn undone_saves_reads_the_newest_surviving_record() {
+        let url = std::env::var("NAMES_TEST_DATABASE_URL").expect("NAMES_TEST_DATABASE_URL");
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        create_schema(&pool).await.unwrap();
+        sqlx::query("DROP TABLE IF EXISTS kachat_removed_txs").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM profile_saves").execute(&pool).await.unwrap();
+        let spk = |b: u8| [&[0x20u8][..], &[b; 32], &[0xac]].concat();
+        let (alice, bob) = (spk(1), spk(2));
+        let (old, removed) = ([0xb0u8; 32], [0xb9u8; 32]);
+        for (id, who, block, daa, profile) in [
+            (1u8, &alice, old, 5i64, Some("a1")),
+            (2, &alice, old, 6, Some("a2")),
+            (3, &alice, removed, 9, Some("a3")),
+            (4, &bob, removed, 9, Some("b3")),
+            (5, &alice, old, 7, None), // saved before the profile column: unusable
+        ] {
+            sqlx::query("INSERT INTO profile_saves (tx_id, spk, address, block, daa, block_time, profile) VALUES ($1,$2,'x',$3,$4,0,$5)")
+                .bind([id; 32].to_vec())
+                .bind(who)
+                .bind(block.to_vec())
+                .bind(daa)
+                .bind(profile)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let settings = Settings::default();
+        let u = undone_saves(&pool, &[removed], &settings, Prefix::Testnet).await.unwrap();
+        assert_eq!(u.txids, HashSet::from([[3; 32], [4; 32]]));
+        assert_eq!(u.fallback.get(&alice), Some(&Some(("a2".to_string(), (6, [2; 32])))));
+        assert_eq!(u.fallback.get(&bob), Some(&None));
+        // With tombstones: a2 removed by the operator, so a1.
+        sqlx::query(CREATE_REMOVED_TXS_FOR_TEST).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO kachat_removed_txs (transaction_id) VALUES ($1)").bind([2u8; 32].to_vec()).execute(&pool).await.unwrap();
+        let u = undone_saves(&pool, &[removed], &settings, Prefix::Testnet).await.unwrap();
+        assert_eq!(u.fallback.get(&alice), Some(&Some(("a1".to_string(), (5, [1; 32])))));
+        sqlx::query("DROP TABLE kachat_removed_txs").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM profile_saves").execute(&pool).await.unwrap();
+    }
+
+    const CREATE_REMOVED_TXS_FOR_TEST: &str =
+        "CREATE TABLE IF NOT EXISTS kachat_removed_txs (transaction_id BYTEA PRIMARY KEY, removed_at BIGINT NOT NULL DEFAULT 0)";
 
     #[test]
     fn only_addresses_whose_purge_counter_moved_are_checked() {

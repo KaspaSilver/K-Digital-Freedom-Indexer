@@ -9,6 +9,10 @@
 
 use crate::ingest::{Event, Registry, Templates, Tx};
 
+/// Kaspa's finality depth in DAA score (12 hours at 10 blocks a second). A chain block this
+/// far below the tip can no longer be reorged out.
+pub const FINALITY_DAA: u64 = 432_000;
+
 /// One virtual-chain batch: blocks removed by a reorg (undo these first), the transactions
 /// newly accepted since the last call (in chain order), and the new tip to checkpoint at.
 #[derive(Debug, Default)]
@@ -26,16 +30,40 @@ pub trait ChainSource {
 }
 
 /// The follower: the tracked registry, the current checkpoint (last processed chain block),
-/// and how many transactions of undo history to retain (past finality a reorg can't reach).
+/// and how deep (in DAA score below the newest accepted transaction) undo history is kept.
+/// By depth, not by count: a burst of transactions can't push out an entry a reorg could
+/// still need, and an entry past finality is never needed.
 pub struct Follower {
     pub registry: Registry,
     pub checkpoint: Option<[u8; 32]>,
-    finality_keep: usize,
+    keep_daa: u64,
+    /// A memory bound on the entries kept, whatever their depth (none by default).
+    max_entries: usize,
+    /// The highest accepting DAA score seen so far (0 until the first batch).
+    tip_daa: u64,
 }
 
 impl Follower {
-    pub fn new(finality_keep: usize) -> Self {
-        Self { registry: Registry::new(), checkpoint: None, finality_keep }
+    pub fn new(keep_daa: u64) -> Self {
+        Self { registry: Registry::new(), checkpoint: None, keep_daa, max_entries: usize::MAX, tip_daa: 0 }
+    }
+
+    /// Also keep at most `n` undo entries. For a follower that can undo a block without its
+    /// journal entries (the profiles follower falls back to its stored saves), so the bound
+    /// costs nothing in correctness.
+    pub fn with_max_entries(mut self, n: usize) -> Self {
+        self.max_entries = n;
+        self
+    }
+
+    /// Prune the undo journal to `keep_daa` below the newest accepted transaction seen (and
+    /// to `max_entries`).
+    fn prune(&mut self, accepted: &[Tx]) {
+        if let Some(daa) = accepted.iter().map(|t| t.accepting_daa).max() {
+            self.tip_daa = self.tip_daa.max(daa);
+        }
+        self.registry.prune_journal_before(self.tip_daa.saturating_sub(self.keep_daa));
+        self.registry.prune_journal(self.max_entries);
     }
 
     /// Seed the genesis gap and set the checkpoint to the manifest's scan-from block.
@@ -67,7 +95,7 @@ impl Follower {
         if let Some(tip) = batch.tip {
             self.checkpoint = Some(tip);
         }
-        self.registry.prune_journal(self.finality_keep);
+        self.prune(&batch.accepted);
         Ok((batch, events))
     }
 }
@@ -77,15 +105,28 @@ impl Follower {
     /// profile rules (no registry templates needed). Returns the batch and the ids of the
     /// transactions whose profile record was accepted.
     pub fn step_profiles<S: ChainSource>(&mut self, src: &mut S) -> Result<(VccBatch, Vec<[u8; 32]>), S::Error> {
+        self.step_profiles_with(src, |_, _| {})
+    }
+
+    /// [`Self::step_profiles`] with `after_undo` run between undoing the removed blocks and
+    /// applying the new transactions: the profiles follower uses it to correct what the undo
+    /// journal could not (a reorg of blocks accepted before a restart, whose entries were only
+    /// ever in memory), before newer records are applied on top.
+    pub fn step_profiles_with<S: ChainSource, F: FnOnce(&mut Registry, &VccBatch)>(
+        &mut self,
+        src: &mut S,
+        after_undo: F,
+    ) -> Result<(VccBatch, Vec<[u8; 32]>), S::Error> {
         let batch = src.next_batch(self.checkpoint)?;
         for block in &batch.removed_blocks {
             self.registry.undo_block(block);
         }
+        after_undo(&mut self.registry, &batch);
         let applied = batch.accepted.iter().filter(|tx| self.registry.apply_profile_only(tx)).map(|tx| tx.id).collect();
         if let Some(tip) = batch.tip {
             self.checkpoint = Some(tip);
         }
-        self.registry.prune_journal(self.finality_keep);
+        self.prune(&batch.accepted);
         Ok((batch, applied))
     }
 }
@@ -268,5 +309,82 @@ mod tests {
         f.step_profiles(&mut src).unwrap();
         assert_eq!(f.registry.profiles.get(&alice).map(|p| p.0.as_str()), Some(v1), "reorg restores the prior record");
         assert_eq!(f.checkpoint, Some(a));
+    }
+
+    #[test]
+    fn the_after_undo_hook_runs_between_undo_and_apply() {
+        let alice = b"alice-spk".to_vec();
+        let v1 = r#"{"v":1,"avatar":"https://x.com/alice"}"#;
+        let v2 = r#"{"v":1,"avatar":"https://github.com/alice"}"#;
+        let (a, b) = ([0xa1; 32], [0xb2; 32]);
+        // After a restart: memory holds v2 from block b, but the journal (memory only) is empty.
+        let mut f = Follower::new(100);
+        f.checkpoint = Some(b);
+        f.registry.profiles.insert(alice.clone(), (v2.to_string(), (20, [4; 32])));
+        let mut src = Fake {
+            batches: std::collections::VecDeque::from(vec![VccBatch {
+                removed_blocks: vec![b],
+                accepted: vec![profile_tx(5, a, 30, &alice, &alice, v1)],
+                tip: Some(a),
+            }]),
+            seen_from: vec![],
+        };
+        let (_, applied) = f
+            .step_profiles_with(&mut src, |reg, batch| {
+                assert_eq!(batch.removed_blocks, vec![b]);
+                // The undo left the stale record in place: the hook corrects it, and the batch's
+                // own record is applied afterwards.
+                assert_eq!(reg.profiles.get(&alice).map(|p| p.0.as_str()), Some(v2));
+                reg.profiles.remove(&alice);
+            })
+            .unwrap();
+        assert_eq!(applied, vec![[5; 32]]);
+        assert_eq!(f.registry.profiles.get(&alice).map(|p| p.0.as_str()), Some(v1));
+    }
+
+    #[test]
+    fn the_journal_is_pruned_by_depth_not_count() {
+        let alice = b"alice-spk".to_vec();
+        let v = |n: u32| format!(r#"{{"v":1,"avatar":"https://x.com/a{n}"}}"#);
+        // Keep 100 DAA. A burst of 500 records within that depth is all kept.
+        let mut f = Follower::new(100);
+        f.checkpoint = Some([0; 32]);
+        let burst: Vec<Tx> = (0..500u32).map(|i| profile_tx(1, [0xa0; 32], 1_000, &alice, &alice, &v(i))).collect();
+        let burst: Vec<Tx> = burst.into_iter().enumerate().map(|(i, mut t)| {
+            t.id = [0; 32];
+            t.id[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            t
+        }).collect();
+        let mut src = Fake {
+            batches: std::collections::VecDeque::from(vec![
+                VccBatch { removed_blocks: vec![], accepted: burst, tip: Some([0xa0; 32]) },
+                VccBatch { removed_blocks: vec![], accepted: vec![profile_tx(9, [0xb0; 32], 1_100, &alice, &alice, &v(9))], tip: Some([0xb0; 32]) },
+                VccBatch { removed_blocks: vec![], accepted: vec![profile_tx(8, [0xc0; 32], 1_101, &alice, &alice, &v(8))], tip: Some([0xc0; 32]) },
+            ]),
+            seen_from: vec![],
+        };
+        f.step_profiles(&mut src).unwrap();
+        assert_eq!(f.registry.journal_len(), 500, "a burst inside the depth is all kept");
+        f.step_profiles(&mut src).unwrap();
+        assert_eq!(f.registry.journal_len(), 501, "DAA 1000 is exactly 100 below 1100: still kept");
+        f.step_profiles(&mut src).unwrap();
+        assert_eq!(f.registry.journal().iter().map(|e| e.daa).collect::<Vec<_>>(), vec![1_100, 1_101]);
+
+        // With a memory bound as well, the newest entries are the ones kept.
+        let mut f = Follower::new(100).with_max_entries(1);
+        f.checkpoint = Some([0; 32]);
+        let mut src = Fake {
+            batches: std::collections::VecDeque::from(vec![VccBatch {
+                removed_blocks: vec![],
+                accepted: vec![
+                    profile_tx(1, [0xa0; 32], 1_000, &alice, &alice, &v(1)),
+                    profile_tx(2, [0xa0; 32], 1_001, &alice, &alice, &v(2)),
+                ],
+                tip: Some([0xa0; 32]),
+            }]),
+            seen_from: vec![],
+        };
+        f.step_profiles(&mut src).unwrap();
+        assert_eq!(f.registry.journal().iter().map(|e| e.daa).collect::<Vec<_>>(), vec![1_001]);
     }
 }

@@ -606,6 +606,73 @@ pub fn validate_kachat_message(base64_encoded_message: &str) -> Result<(), &'sta
     Ok(())
 }
 
+/// A vote, edit, poll vote or tip whose target (the content id it names) is not indexed (yet).
+/// Returned as the error of `process_k_transaction`, so the worker parks the transaction until
+/// the target comes (tx_retry.rs) instead of dropping it: workers run in parallel and a reindex
+/// queues a post and its likes microseconds apart. Nothing has been written when it is returned.
+#[derive(Debug)]
+pub struct TargetMissing(pub Vec<u8>);
+
+impl std::fmt::Display for TargetMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "its target {} is not indexed (yet)", hex::encode(&self.0))
+    }
+}
+
+impl std::error::Error for TargetMissing {}
+
+/// At most this many people are mentioned per post, reply, edit or poll: each mention is a
+/// notification row, a name lookup and a push, and a payload can carry about 1,200 of them. The
+/// signature still covers the list as sent; only the first `MAX_MENTIONS` distinct keys are
+/// used. No app offers more.
+pub const MAX_MENTIONS: usize = 20;
+
+/// The mentions used from a verified list: well-formed keys (64 or 66 hex) only, one per x-only
+/// key (`02+x` and `03+x` are one person), in order, at most `MAX_MENTIONS`. A malformed entry
+/// used to fail the whole post on its hex decode; it is now just not a mention.
+pub fn cap_mentions(mentioned: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    mentioned
+        .iter()
+        .filter(|pk| matches!(pk.len(), 64 | 66) && pk.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|pk| seen.insert(xonly_hex(pk)))
+        .take(MAX_MENTIONS)
+        .cloned()
+        .collect()
+}
+
+/// The K-network (`k:1:`) actions whose signed text KaChat verifies the same way: a follow, a
+/// block, a profile, a vote or a quote signed on K verifies under `kchat:1:` too.
+const K_REPLAYABLE_ACTIONS: [&str; 5] = ["broadcast", "follow", "block", "vote", "quote"];
+
+/// A K-network action's signature KaChat would also verify (`k:1:<action>:<pubkey>:<sig>:…`,
+/// action in `K_REPLAYABLE_ACTIONS`, sig 128 hex), as bytes. The same rule as the SQL
+/// `kachat_k_sig` the notify trigger uses (database.rs); the reindex walk uses this one.
+pub fn k_network_signature(payload: &[u8]) -> Option<Vec<u8>> {
+    if !payload.starts_with(b"k:1:") {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&payload[..payload.len().min(400)]);
+    let mut parts = head.split(':');
+    let action = parts.nth(2)?;
+    let sig = parts.nth(1)?;
+    if !K_REPLAYABLE_ACTIONS.contains(&action) || sig.len() != 128 {
+        return None;
+    }
+    hex::decode(sig).ok()
+}
+
+/// A `kchat:1:` action whose signature a K-network transaction carried this long BEFORE it is a
+/// copy of that K action, and refused (`begin_claimed`). Not a smaller gap: someone who copies a
+/// fresh KaChat action into a `k:1:` transaction gets it into a block at about the same time as
+/// the original, and must not get the original refused that way.
+pub const K_REPLAY_MIN_AGE_MS: i64 = 10 * 60_000;
+
+/// Whether a `kchat:1:` action at `block_time` replays a K-network action seen at `k_block_time`.
+pub fn is_k_replay(k_block_time: i64, block_time: i64) -> bool {
+    block_time - k_block_time >= K_REPLAY_MIN_AGE_MS
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum KActionType {
     Broadcast(KBroadcast),
@@ -914,8 +981,8 @@ pub struct KProtocolProcessor {
 /// How `process_broadcast` was reached (kachat-audits IDX-020).
 #[derive(Clone, Copy)]
 enum BcastMode<'a> {
-    /// From the transaction notification: look the sender up inline for a few seconds, then
-    /// hand an unresolved one to the pending queue (`bcast_pending.rs`).
+    /// From the transaction notification: one lookup, then an unresolved one goes to the pending
+    /// queue (`bcast_pending.rs`), so a worker never waits on the node.
     Live,
     /// From the pending queue, with the block hash it stored: one lookup per call.
     Retry(&'a [u8]),
@@ -1695,21 +1762,16 @@ impl KProtocolProcessor {
         // held any input/output address of the tx, so anyone could post as anyone).
         //
         // RACE: this worker is woken the instant the *transaction* row lands, usually before
-        // a chain block has accepted the tx, so the first lookups come back Unknown. Retry
-        // inline for up to ~12 s while the node is connected. Unknown is never final
-        // (kachat-audits IDX-020): a tx still unresolved goes to the durable pending queue
-        // (bcast_pending.rs), retried with backoff for at least an hour. Never guessed.
+        // a chain block has accepted the tx, so the first lookup often comes back Unknown.
+        // Live, it is asked once; a tx still unresolved goes to the durable pending queue
+        // (bcast_pending.rs), which asks again every second for the first seconds, then with
+        // backoff for at least an hour (kachat-audits IDX-020). It used to be retried here for
+        // up to 12 s, which held the worker, and everything queued behind it, that long.
+        // Never guessed.
         let block_hash: Vec<u8> = match mode {
             BcastMode::Retry(hash) => hash.to_vec(),
             BcastMode::Live => {
-                let block_hash: Option<Vec<u8>> = sqlx::query_scalar(
-                    "SELECT block_hash FROM transactions WHERE transaction_id = $1 UNION ALL SELECT block_hash FROM kachat_recovered_transactions WHERE transaction_id = $1 LIMIT 1",
-                )
-                .bind(&transaction_id_bytes)
-                .fetch_optional(&self.db_pool)
-                .await?
-                .flatten();
-                let Some(block_hash) = block_hash else {
+                let Some(block_hash) = self.block_hash_of(transaction, &transaction_id_bytes).await? else {
                     info!("Broadcast {} has no block hash, skipping", transaction_id);
                     return Ok(BcastOutcome::Done);
                 };
@@ -1717,25 +1779,11 @@ impl KProtocolProcessor {
             }
         };
         let mut verdict = crate::bcast_sender::Verdict::Unknown;
-        let attempts = if matches!(mode, BcastMode::Live) { 12u32 } else { 1 };
-        for attempt in 0..attempts {
-            // Disconnected: do not count down the attempts, the queue waits for the node.
-            if !crate::bcast_sender::is_connected() {
-                break;
-            }
+        // Disconnected: no lookup at all, the queue waits for the node.
+        if crate::bcast_sender::is_connected() {
             match crate::bcast_sender::resolve(&transaction_id_bytes, &block_hash).await {
-                Ok(crate::bcast_sender::Verdict::Unknown) => {}
-                Ok(v) => {
-                    verdict = v;
-                    break;
-                }
-                Err(e) if attempt == 0 => {
-                    debug!("Broadcast {} sender lookup failed: {e}", transaction_id)
-                }
-                Err(_) => {}
-            }
-            if attempt + 1 < attempts {
-                tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+                Ok(v) => verdict = v,
+                Err(e) => debug!("Broadcast {} sender lookup failed: {e}", transaction_id),
             }
         }
         let sender_address = match verdict {
@@ -2028,6 +2076,21 @@ impl KProtocolProcessor {
         Ok(())
     }
 
+    /// The block that holds `transaction`: as fetched with it, else looked up (the ingester's
+    /// row, or the copy a reindex recovered).
+    async fn block_hash_of(&self, transaction: &Transaction, transaction_id_bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(hash) = &transaction.block_hash {
+            return Ok(Some(hash.clone()));
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT block_hash FROM transactions WHERE transaction_id = $1 UNION ALL SELECT block_hash FROM kachat_recovered_transactions WHERE transaction_id = $1 LIMIT 1",
+        )
+        .bind(transaction_id_bytes)
+        .fetch_optional(&self.db_pool)
+        .await?
+        .flatten())
+    }
+
     /// KaPosts push helper: resolve the author (compressed pubkey hex) of an indexed content id.
     async fn content_author_pubkey(&self, content_id_hex: &str) -> Option<String> {
         let bytes = hex::decode(content_id_hex.trim()).ok()?;
@@ -2111,8 +2174,9 @@ impl KProtocolProcessor {
         // @mention notifications are kchat-network-only: a legacy `k:1:` post still indexes
         // normally (and its signature was verified over the ORIGINAL mentioned_pubkeys above),
         // but emits no mention rows. Only canonical `kchat:1:` posts notify mentioned users.
+        // At most `MAX_MENTIONS` (the signature, verified above, covers the list as sent).
         let k_post = if k_post.is_kchat {
-            k_post
+            KPost { mentioned_pubkeys: cap_mentions(&k_post.mentioned_pubkeys), ..k_post }
         } else {
             if !k_post.mentioned_pubkeys.is_empty() {
                 info!(
@@ -2143,7 +2207,7 @@ impl KProtocolProcessor {
         let inserted;
 
         // Every check passed: claim the signature in the transaction the post is written in.
-        let Some(mut db_tx) = self.begin_claimed(&k_post.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_post.sender_signature, transaction).await? else {
             return Ok(());
         };
 
@@ -2376,6 +2440,8 @@ impl KProtocolProcessor {
             info!("Reply {} rejected ({}), skipping", transaction_id, reason);
             return Ok(());
         }
+        // At most `MAX_MENTIONS` (the signature, verified above, covers the list as sent).
+        let k_reply = KReply { mentioned_pubkeys: cap_mentions(&k_reply.mentioned_pubkeys), ..k_reply };
 
         // Store values we need for logging before they're moved
         let post_id_for_log = k_reply.post_id.clone();
@@ -2396,7 +2462,7 @@ impl KProtocolProcessor {
         let inserted;
 
         // Every check passed: claim the signature in the transaction the reply is written in.
-        let Some(mut db_tx) = self.begin_claimed(&k_reply.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_reply.sender_signature, transaction).await? else {
             return Ok(());
         };
 
@@ -2671,7 +2737,7 @@ impl KProtocolProcessor {
         let inserted;
 
         // Every check passed: claim the signature in the transaction the quote is written in.
-        let Some(mut db_tx) = self.begin_claimed(&k_quote.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_quote.sender_signature, transaction).await? else {
             return Ok(());
         };
 
@@ -2848,9 +2914,13 @@ impl KProtocolProcessor {
         // DIFFERENT transaction is a replay (anyone can re-post an old broadcast of someone's,
         // which would revert their profile) and is refused. Re-processing the same transaction
         // stays a no-op, as before. The KaPosts signature claim is in the same transaction.
-        let Some(mut db_tx) = self.begin_claimed(&k_broadcast.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_broadcast.sender_signature, transaction).await? else {
             return Ok(());
         };
+        // One profile per x-only key: two updates by one key on different workers each saw no
+        // newer row and both inserted. With this lock the second waits for the first to commit,
+        // and its statement (which starts after the lock is held) sees that row.
+        lock_pair(&mut db_tx, LOCK_PROFILE, &sender_pubkey_bytes, &[]).await?;
         let first_use = sqlx::query(
             r#"
             INSERT INTO kachat_broadcast_signatures (sender_signature, transaction_id)
@@ -2954,7 +3024,7 @@ impl KProtocolProcessor {
             let sender_pubkey_bytes = hex::decode(&k_vote.sender_pubkey)?;
             let post_id_bytes = hex::decode(&k_vote.post_id)?;
             let block_time = transaction.block_time.unwrap_or(0);
-            let Some(mut db_tx) = self.begin_claimed(&k_vote.sender_signature, transaction_id).await? else {
+            let Some(mut db_tx) = self.begin_claimed(&k_vote.sender_signature, transaction).await? else {
                 return Ok(());
             };
             // Last write by block time wins, as for follows: an unvote older than a later vote
@@ -3013,19 +3083,16 @@ impl KProtocolProcessor {
 
         // Fresh KaChat-only network: index a vote only if it targets indexed KaChat content.
         // This keeps K-network engagement (votes on K-website posts, which are marker-filtered
-        // and never stored) out of the database entirely. KaChat posts are indexed before
-        // their votes arrive in normal operation, so legitimate KaChat votes are kept.
+        // and never stored) out of the database entirely. A vote processed before its post (a
+        // parallel worker, a reindex queueing both at once) is parked until the post comes
+        // (`TargetMissing`, tx_retry.rs), and given up if it never does.
         let target_author: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT sender_pubkey FROM k_contents WHERE transaction_id = $1 LIMIT 1")
                 .bind(&post_id_bytes)
                 .fetch_optional(&self.db_pool)
                 .await?;
         let Some(target_author) = target_author else {
-            info!(
-                "Vote {} targets non-KaChat content {}, skipping",
-                transaction_id, k_vote.post_id
-            );
-            return Ok(());
+            return Err(TargetMissing(post_id_bytes).into());
         };
         // The vote's notification row goes to the post's author, and only when the payload names
         // them (by x-only key): a vote can't drop a row into a third party's notifications.
@@ -3038,7 +3105,7 @@ impl KProtocolProcessor {
         }
 
         // Every check passed: claim the signature in the transaction the vote is written in.
-        let Some(mut db_tx) = self.begin_claimed(&k_vote.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_vote.sender_signature, transaction).await? else {
             return Ok(());
         };
         // Last write by block time wins: a vote older than a later unvote by this key changes
@@ -3174,7 +3241,7 @@ impl KProtocolProcessor {
 
         let sender_pubkey_bytes = hex::decode(&k_unquote.sender_pubkey)?;
         let content_id_bytes = hex::decode(&k_unquote.content_id)?;
-        let Some(mut db_tx) = self.begin_claimed(&k_unquote.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_unquote.sender_signature, transaction).await? else {
             return Ok(());
         };
 
@@ -3258,6 +3325,8 @@ impl KProtocolProcessor {
             info!("Edit {} rejected ({}), skipping", transaction_id, reason);
             return Ok(());
         }
+        // At most `MAX_MENTIONS` (the signature, verified above, covers the list as sent).
+        let k_edit = KEdit { mentioned_pubkeys: cap_mentions(&k_edit.mentioned_pubkeys), ..k_edit };
 
         let edit_block_time = transaction.block_time.unwrap_or(0);
         let transaction_id_bytes = hex::decode(transaction_id)?;
@@ -3272,15 +3341,9 @@ impl KProtocolProcessor {
         .bind(&post_id_bytes)
         .fetch_optional(&self.db_pool)
         .await?;
-        let original = match original {
-            Some(row) => row,
-            None => {
-                info!(
-                    "Edit {} targets content {} that is not indexed, skipping",
-                    transaction_id, k_edit.post_id
-                );
-                return Ok(());
-            }
+        // Not indexed (yet): parked until it is (`TargetMissing`).
+        let Some(original) = original else {
+            return Err(TargetMissing(post_id_bytes).into());
         };
         let original_author: Vec<u8> = original.get("sender_pubkey");
         let original_time: i64 = original.get("block_time");
@@ -3316,7 +3379,7 @@ impl KProtocolProcessor {
         }
 
         // Every check passed: claim the signature in the transaction the edit is applied in.
-        let Some(mut db_tx) = self.begin_claimed(&k_edit.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_edit.sender_signature, transaction).await? else {
             return Ok(());
         };
 
@@ -3439,7 +3502,7 @@ impl KProtocolProcessor {
         // process the post AFTER its delete, and the post's save then finds this and drops it.
         // Keyed by the signer, so a forged delete only matches the forger's own posts. The
         // signature is claimed in the same transaction.
-        let Some(mut db_tx) = self.begin_claimed(&k_delete.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_delete.sender_signature, transaction).await? else {
             return Ok(());
         };
         sqlx::query(
@@ -3452,29 +3515,27 @@ impl KProtocolProcessor {
         .bind(block_time)
         .execute(&mut *db_tx)
         .await?;
-        db_tx.commit().await?;
 
         // The target must be indexed and authored by the deleter. Without the original row we can't
         // verify ownership, so an unindexed target is skipped (rejects a forged delete of another's
-        // post).
-        let original = sqlx::query(
-            "SELECT sender_pubkey FROM k_contents WHERE transaction_id = $1 LIMIT 1",
-        )
-        .bind(&post_id_bytes)
-        .fetch_optional(&self.db_pool)
-        .await?;
-        let original = match original {
-            Some(row) => row,
-            None => {
-                info!(
-                    "Delete {} targets content {} that is not indexed yet; its tombstone drops it if it comes",
-                    transaction_id, k_delete.post_id
-                );
-                return Ok(());
-            }
+        // post). The tombstone, the claim, the audit row and the hard delete are one transaction:
+        // with the tombstone committed first, an error before the hard delete left the post up
+        // for good (a reindex then took the delete as done).
+        let original: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT sender_pubkey FROM k_contents WHERE transaction_id = $1 LIMIT 1")
+                .bind(&post_id_bytes)
+                .fetch_optional(&mut *db_tx)
+                .await?;
+        let Some(original_author) = original else {
+            db_tx.commit().await?;
+            info!(
+                "Delete {} targets content {} that is not indexed yet; its tombstone drops it if it comes",
+                transaction_id, k_delete.post_id
+            );
+            return Ok(());
         };
-        let original_author: Vec<u8> = original.get("sender_pubkey");
         if original_author != sender_pubkey_bytes {
+            db_tx.commit().await?;
             info!(
                 "Delete {} is not by the author of {}, skipping",
                 transaction_id, k_delete.post_id
@@ -3494,10 +3555,16 @@ impl KProtocolProcessor {
         .bind(block_time)
         .bind(&sender_pubkey_bytes)
         .bind(&post_id_bytes)
-        .execute(&self.db_pool)
+        .execute(&mut *db_tx)
         .await?;
 
-        let mentions = self.hard_delete_content(&post_id_bytes, &sender_pubkey_bytes).await?;
+        let mentions = sqlx::query(crate::author_purge::HARD_DELETE_CONTENT_SQL)
+            .bind(&post_id_bytes)
+            .bind(&sender_pubkey_bytes)
+            .execute(&mut *db_tx)
+            .await?
+            .rows_affected();
+        db_tx.commit().await?;
 
         info!(
             "Applied K delete: {} deleted {} (removed content + votes + {} mention rows)",
@@ -3585,6 +3652,8 @@ impl KProtocolProcessor {
             info!("Poll {} question rejected ({}), skipping", transaction_id, reason);
             return Ok(());
         }
+        // At most `MAX_MENTIONS` (the signature, verified above, covers the list as sent).
+        let k_poll = KPoll { mentioned_pubkeys: cap_mentions(&k_poll.mentioned_pubkeys), ..k_poll };
 
         // Options: 2–4, each base64 of 1–40 chars of UTF-8, no two identical (§5.9).
         use base64::{Engine as _, engine::general_purpose};
@@ -3638,7 +3707,7 @@ impl KProtocolProcessor {
         let sender_signature_bytes = hex::decode(&k_poll.sender_signature)?;
 
         // Every check passed: claim the signature in the transaction the poll is written in.
-        let Some(mut db_tx) = self.begin_claimed(&k_poll.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_poll.sender_signature, transaction).await? else {
             return Ok(());
         };
 
@@ -3747,12 +3816,9 @@ impl KProtocolProcessor {
             .bind(&poll_id_bytes)
             .fetch_optional(&self.db_pool)
             .await?;
-        let poll = match poll {
-            Some(row) => row,
-            None => {
-                info!("Pollvote {} targets unknown poll {}, skipping", transaction_id, k_vote.poll_id);
-                return Ok(());
-            }
+        // Not indexed (yet): parked until it is (`TargetMissing`).
+        let Some(poll) = poll else {
+            return Err(TargetMissing(poll_id_bytes).into());
         };
         let options_csv: String = poll.get("options");
         let closes_at: i64 = poll.get("closes_at");
@@ -3777,7 +3843,7 @@ impl KProtocolProcessor {
         let sender_signature_bytes = hex::decode(&k_vote.sender_signature)?;
 
         // Every check passed: claim the signature in the transaction the vote is written in.
-        let Some(mut db_tx) = self.begin_claimed(&k_vote.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_vote.sender_signature, transaction).await? else {
             return Ok(());
         };
         // One current vote per voter by x-only key: `02x`, `03x` and bare `x` are one voter, and
@@ -3840,8 +3906,9 @@ impl KProtocolProcessor {
 
     /// Process a tip (§5.11). Accepted only when the signature verifies, the tipped content is
     /// indexed with `sender_pubkey = <author_pubkey>`, the tipper is not the author (x-only), and
-    /// the transaction's outputs pay the author's p2pk address more than 0 (read from the node,
-    /// see tips.rs). Stored once per signature in `k_tips`; a new tip pushes the author.
+    /// the transaction, once accepted, pays the author's p2pk address more than 0 (read from the
+    /// node, see tips.rs). Stored once per signature in `k_tips` (a later accepted copy that pays
+    /// more replaces a smaller one); a new tip pushes the author.
     pub async fn process_k_tip_in_database(
         &self,
         transaction: &Transaction,
@@ -3864,9 +3931,9 @@ impl KProtocolProcessor {
         self.process_k_tip_mode(transaction, k_tip, BcastMode::Retry(block_hash)).await
     }
 
-    /// A tip, live or from the pending queue. Live, a tip whose outputs the node cannot give
-    /// within ~10 s is parked in the pending queue (bcast_pending.rs) instead of being dropped;
-    /// a retry asks once and says `StillUnknown` when the node still has no answer.
+    /// A tip, live or from the pending queue. Either way the node is asked once: live, a tip not
+    /// accepted yet (or a node that does not answer) is parked in the pending queue
+    /// (bcast_pending.rs) instead of being dropped; a retry says `StillUnknown` then.
     async fn process_k_tip_mode(
         &self,
         transaction: &Transaction,
@@ -3918,34 +3985,32 @@ impl KProtocolProcessor {
         // k_contents.sender_pubkey, which stores the author's key as the payload carried it).
         let post_id_bytes = hex::decode(&k_tip.post_id)?;
         let author_pubkey_bytes = hex::decode(&k_tip.author_pubkey)?;
-        let target_ok = sqlx::query(
-            "SELECT 1 FROM k_contents WHERE transaction_id = $1 AND sender_pubkey = $2 LIMIT 1",
-        )
-        .bind(&post_id_bytes)
-        .bind(&author_pubkey_bytes)
-        .fetch_optional(&self.db_pool)
-        .await?
-        .is_some();
-        if !target_ok {
+        // Not indexed (yet): parked until it is (`TargetMissing`); by someone else: dropped.
+        let target_author: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT sender_pubkey FROM k_contents WHERE transaction_id = $1 LIMIT 1")
+                .bind(&post_id_bytes)
+                .fetch_optional(&self.db_pool)
+                .await?;
+        let Some(target_author) = target_author else {
+            return Err(TargetMissing(post_id_bytes).into());
+        };
+        if target_author != author_pubkey_bytes {
             info!(
-                "Tip {} targets {} which is not indexed content by {}, skipping",
+                "Tip {} targets {} which is not content by {}, skipping",
                 transaction_id, k_tip.post_id, k_tip.author_pubkey
             );
             return Ok(BcastOutcome::Done);
         }
 
-        // The amount: what the outputs pay the author's address. Output amounts are not in the
-        // ingest database, so ask the node for the block that holds this tx.
+        // The amount: what the outputs pay the author's address, read from the node as the tx
+        // was ACCEPTED (getVirtualChainFromBlockV2 from the block that holds it, tips.rs). Output
+        // amounts are not in the ingest database. A tx a block merely includes may never be
+        // accepted (a double spend: a large tip and a self-payment of the same coin in parallel
+        // blocks), so inclusion alone counts nothing.
         let transaction_id_bytes = hex::decode(transaction_id)?;
         let block_hash: Option<Vec<u8>> = match mode {
             BcastMode::Retry(hash) => Some(hash.to_vec()),
-            BcastMode::Live => sqlx::query_scalar(
-                "SELECT block_hash FROM transactions WHERE transaction_id = $1 UNION ALL SELECT block_hash FROM kachat_recovered_transactions WHERE transaction_id = $1 LIMIT 1",
-            )
-            .bind(&transaction_id_bytes)
-            .fetch_optional(&self.db_pool)
-            .await?
-            .flatten(),
+            BcastMode::Live => self.block_hash_of(transaction, &transaction_id_bytes).await?,
         };
         let Some(block_hash) = block_hash else {
             info!("Tip {} has no block hash, skipping", transaction_id);
@@ -3959,35 +4024,22 @@ impl KProtocolProcessor {
             return Ok(BcastOutcome::Done);
         }
         let payload = hex::decode(transaction.payload.as_deref().unwrap_or_default())?;
-        let mut outputs = None;
-        // The block is already known to the node (the ingester got it from there), so one call
-        // normally answers; live, retry only while the connection is (re)establishing, and the
-        // pending queue retries once per pass.
-        let tries = if matches!(mode, BcastMode::Retry(_)) { 1 } else { 10u32 };
-        for attempt in 0..tries {
-            match crate::tips::fetch_tx_outputs(&transaction_id_bytes, &block_hash, &payload).await {
-                Ok(found) => {
-                    outputs = Some(found);
-                    break;
-                }
-                Err(e) if attempt == 0 => debug!("Tip {} outputs lookup failed: {e}", transaction_id),
-                Err(_) => {}
+        // Asked once, live or from the pending queue: a tip not accepted yet (usually a few
+        // seconds after the block holding it) or a node that does not answer goes to the
+        // pending queue (bcast_pending.rs), which asks every second for the first seconds and
+        // then with backoff for at least an hour. It used to wait here for up to 10 s, holding
+        // the worker.
+        let outputs = match crate::tips::fetch_accepted_outputs(&transaction_id_bytes, &block_hash).await {
+            Ok(found) => found,
+            Err(e) => {
+                debug!("Tip {} outputs lookup failed: {e}", transaction_id);
+                None
             }
-            if attempt + 1 < tries {
-                tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
-            }
-        }
-        let outputs = match outputs {
-            Some(Some(outputs)) => outputs,
-            Some(None) => {
-                info!("Tip {} not found in its block on the node, skipping", transaction_id);
-                return Ok(BcastOutcome::Done);
-            }
-            None => match mode {
-                BcastMode::Retry(_) => return Ok(BcastOutcome::StillUnknown),
+        };
+        let Some(outputs) = outputs else {
+            return match mode {
+                BcastMode::Retry(_) => Ok(BcastOutcome::StillUnknown),
                 BcastMode::Live => {
-                    // node restarting or wRPC reconnecting: retried from the pending queue
-                    // instead of dropped for good (IDX-027)
                     crate::bcast_pending::enqueue(
                         &self.db_pool,
                         &transaction_id_bytes,
@@ -3996,10 +4048,10 @@ impl KProtocolProcessor {
                         transaction.block_time.unwrap_or(0),
                     )
                     .await?;
-                    info!("Tip {}: outputs not read yet, queued for retry", transaction_id);
-                    return Ok(BcastOutcome::Done);
+                    info!("Tip {}: not accepted yet (or the node did not answer), queued for retry", transaction_id);
+                    Ok(BcastOutcome::Done)
                 }
-            },
+            };
         };
         let amount = crate::tips::amount_paid_to(&outputs, &author_x);
         if amount == 0 {
@@ -4018,8 +4070,19 @@ impl KProtocolProcessor {
         // transaction the tip is written in. The signature does not cover the payment, so a
         // copy of it in a tx that pays the author nothing is dropped above without burning it,
         // and the real tip still counts.
-        let Some(mut db_tx) = self.begin_claimed(&k_tip.sender_signature, transaction_id).await? else {
-            return Ok(BcastOutcome::Done);
+        let Some(mut db_tx) = self.begin_claimed(&k_tip.sender_signature, transaction).await? else {
+            // A copy that pays the author less got here first (a front-run: someone saw the tip
+            // in the mempool and sent its payload with a minimal payment). The accepted copy that
+            // pays the author the most is the tip.
+            if self.replace_smaller_tip(transaction, &sender_signature_bytes, &sender_pubkey_bytes, amount_i64).await? {
+                info!(
+                    "Tip {} replaces an earlier copy of it that paid the author less: {} sompi to {} for {}",
+                    transaction_id, amount, k_tip.author_pubkey, k_tip.post_id
+                );
+            } else {
+                return Ok(BcastOutcome::Done);
+            }
+            return self.push_tip(&k_tip, mode, block_time, amount, transaction_id);
         };
         // The k_mentions row (content_type 'tip', content_id = the tip tx) lists the tip in the
         // author's KaPosts notifications (get-notifications); written in the same statement so a
@@ -4057,7 +4120,68 @@ impl KProtocolProcessor {
             "Saved tip {}: {} sompi to {} for {}",
             transaction_id, amount, k_tip.author_pubkey, k_tip.post_id
         );
+        self.push_tip(&k_tip, mode, block_time, amount, transaction_id)
+    }
 
+    /// The tip signed by `signature` is stored for another transaction that paid the author
+    /// less than `amount`: this transaction becomes the tip (its amount, block time and id, the
+    /// notification row and the signature claim moved with it). False when no such smaller copy
+    /// is stored (this one is the smaller copy, or a repeat). The row is locked first, so two
+    /// copies processed at once can't both replace it.
+    async fn replace_smaller_tip(
+        &self,
+        transaction: &Transaction,
+        signature: &[u8],
+        sender_pubkey: &[u8],
+        amount: i64,
+    ) -> Result<bool> {
+        let tx_id = hex::decode(&transaction.transaction_id)?;
+        let block_time = transaction.block_time.unwrap_or(0);
+        let mut db_tx = self.db_pool.begin().await?;
+        let stored: Option<(Vec<u8>, i64)> =
+            sqlx::query_as("SELECT transaction_id, amount FROM k_tips WHERE sender_signature = $1 FOR UPDATE")
+                .bind(signature)
+                .fetch_optional(&mut *db_tx)
+                .await?;
+        let Some((old_id, old_amount)) = stored.filter(|(old_id, old_amount)| *old_id != tx_id && *old_amount < amount) else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE k_tips SET transaction_id = $1, block_time = $2, sender_pubkey = $3, amount = $4 \
+             WHERE sender_signature = $5",
+        )
+        .bind(&tx_id)
+        .bind(block_time)
+        .bind(sender_pubkey)
+        .bind(amount)
+        .bind(signature)
+        .execute(&mut *db_tx)
+        .await?;
+        sqlx::query("UPDATE k_mentions SET content_id = $1, block_time = $2 WHERE content_type = 'tip' AND content_id = $3")
+            .bind(&tx_id)
+            .bind(block_time)
+            .bind(&old_id)
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("UPDATE kachat_used_signatures SET transaction_id = $1 WHERE sender_signature = $2")
+            .bind(&tx_id)
+            .bind(signature)
+            .execute(&mut *db_tx)
+            .await?;
+        db_tx.commit().await?;
+        debug!("Tip copy {} ({} sompi) replaced by {}", hex::encode(&old_id), old_amount, transaction.transaction_id);
+        Ok(true)
+    }
+
+    /// The author's push for a stored tip.
+    fn push_tip(
+        &self,
+        k_tip: &crate::tips::KTip,
+        mode: BcastMode<'_>,
+        block_time: i64,
+        amount: u64,
+        transaction_id: &str,
+    ) -> Result<BcastOutcome> {
         // KaPosts push to the author (PUSH_EXTENSIONS.md §3, kind "tip") - not for a tip a late
         // retry saved: by then the payment push has told them, and it is history.
         let late = matches!(mode, BcastMode::Retry(_))
@@ -4171,7 +4295,7 @@ impl KProtocolProcessor {
         // Last write by block time wins (kachat-audits IDX-035): an older block or unblock
         // processed after a newer opposing one (a reindex, a catch-up) changes nothing. The
         // signature claim, this guard and the write share one transaction.
-        let Some(mut db_tx) = self.begin_claimed(&k_block.sender_signature, transaction_id).await? else {
+        let Some(mut db_tx) = self.begin_claimed(&k_block.sender_signature, transaction).await? else {
             return Ok(());
         };
         if !Self::relation_is_newest(
@@ -4365,7 +4489,7 @@ impl KProtocolProcessor {
                 }
                 // Every check passed: the signature claim, the ordering guard and the write
                 // share one transaction. Last write by block time wins (kachat-audits IDX-035).
-                let Some(mut db_tx) = self.begin_claimed(&k_follow.sender_signature, transaction_id).await? else {
+                let Some(mut db_tx) = self.begin_claimed(&k_follow.sender_signature, transaction).await? else {
                     return Ok(());
                 };
                 if !Self::relation_is_newest(
@@ -4453,7 +4577,7 @@ impl KProtocolProcessor {
             "unfollow" => {
                 // Last write by block time wins (kachat-audits IDX-035): an unfollow older than
                 // a later follow of the same person changes nothing.
-                let Some(mut db_tx) = self.begin_claimed(&k_follow.sender_signature, transaction_id).await? else {
+                let Some(mut db_tx) = self.begin_claimed(&k_follow.sender_signature, transaction).await? else {
                     return Ok(());
                 };
                 if !Self::relation_is_newest(
@@ -4525,13 +4649,35 @@ impl KProtocolProcessor {
     /// signature and so make the real action read as the replay. The claim commits with the
     /// write. An action an ordering guard then refuses (older than a newer one by the same key)
     /// still commits the claim: it is the real one, and its signature stays used.
+    ///
+    /// Also None for a copy of an older K-network action (kachat-audits, fourth pass, P2 #7): K
+    /// signs the same strings KaChat verifies for follows, blocks, profiles, votes and quotes,
+    /// so anyone could put a user's old `k:1:` action into a new `kchat:1:` transaction, where
+    /// it verified and, being newer, won (a profile reverted, a follow or block flipped). A
+    /// signature a `k:1:` transaction carried at least `K_REPLAY_MIN_AGE_MS` before this one's
+    /// block time (`kachat_k_signatures`, filled by the notify trigger and the reindex walk) is
+    /// refused. Not claimed: it is not this user's KaChat action.
     async fn begin_claimed(
         &self,
         signature_hex: &str,
-        transaction_id: &str,
+        transaction: &Transaction,
     ) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
+        let transaction_id = &transaction.transaction_id;
         let signature = hex::decode(signature_hex)?;
         let tx_id = hex::decode(transaction_id)?;
+        let k_seen: Option<i64> =
+            sqlx::query_scalar("SELECT block_time FROM kachat_k_signatures WHERE sender_signature = $1")
+                .bind(&signature)
+                .fetch_optional(&self.db_pool)
+                .await?;
+        if let Some(k_seen) = k_seen.filter(|k_seen| is_k_replay(*k_seen, transaction.block_time.unwrap_or(0))) {
+            warn!(
+                "KaPosts tx {}: its signature was used on the K network {} s earlier, a copied K action; skipping",
+                transaction_id,
+                (transaction.block_time.unwrap_or(0) - k_seen) / 1000
+            );
+            return Ok(None);
+        }
         let mut db_tx = self.db_pool.begin().await?;
         let first: Option<Vec<u8>> = sqlx::query_scalar(
             r#"
@@ -4739,9 +4885,10 @@ fn relation_target(pk: &[u8]) -> &[u8] {
     pk.get(1..).unwrap_or_default()
 }
 
-/// Advisory-lock namespaces for `lock_pair` ("KF" follows, "KP" poll votes).
+/// Advisory-lock namespaces for `lock_pair` ("KF" follows, "KP" poll votes, "KB" profiles).
 const LOCK_FOLLOW: i32 = 0x4B46_0001;
 const LOCK_POLLVOTE: i32 = 0x4B50_0001;
+const LOCK_PROFILE: i32 = 0x4B42_0001;
 
 /// The second key of a `lock_pair` lock: FNV-1a over the x-only key and the target. A collision
 /// only makes two unrelated writes wait for each other.
@@ -5454,5 +5601,291 @@ mod author_delete_tests {
             .await
             .unwrap();
         assert_eq!(mentions, vec![vec![2u8], vec![0x12], vec![0x41]]);
+    }
+}
+
+#[cfg(test)]
+mod fourth_pass_tests {
+    use super::*;
+
+    #[test]
+    fn k_network_signatures_are_read_for_replayable_actions_only() {
+        let (pk, sig) = (format!("02{}", "a".repeat(64)), "B".repeat(128));
+        for action in K_REPLAYABLE_ACTIONS {
+            let payload = format!("k:1:{action}:{pk}:{sig}:rest:of:it");
+            assert_eq!(k_network_signature(payload.as_bytes()), Some(vec![0xbb; 64]), "{action}");
+        }
+        for other in [
+            format!("k:1:post:{pk}:{sig}:aGk=:[]"),
+            format!("kchat:1:follow:{pk}:{sig}:follow:{pk}"),
+            format!("k:1:follow:{pk}:{}:follow:{pk}", "b".repeat(127)),
+            format!("k:1:follow:{pk}:{}:follow:{pk}", "z".repeat(128)),
+            "k:1:follow".to_string(),
+        ] {
+            assert_eq!(k_network_signature(other.as_bytes()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_a_clearly_older_k_signature_is_a_replay() {
+        let t = 1_000_000_000;
+        assert!(is_k_replay(t, t + K_REPLAY_MIN_AGE_MS));
+        assert!(is_k_replay(t, t + 30 * 86_400_000));
+        assert!(!is_k_replay(t, t + K_REPLAY_MIN_AGE_MS - 1), "a front-run copy lands at about the same time");
+        assert!(!is_k_replay(t, t - 60_000), "a K copy made after the KaChat action");
+    }
+
+    #[test]
+    fn mentions_are_capped_deduped_and_well_formed() {
+        let key = |n: usize| format!("02{:064x}", n);
+        let mut list: Vec<String> = (0..50).map(key).collect();
+        list.insert(1, key(0).replacen("02", "03", 1)); // the same person, other parity
+        list.insert(2, "not-a-key".to_string());
+        let capped = cap_mentions(&list);
+        assert_eq!(capped.len(), MAX_MENTIONS);
+        assert_eq!(capped[0], key(0));
+        assert_eq!(capped[1], key(1));
+        assert_eq!(cap_mentions(&[]), Vec::<String>::new());
+        assert_eq!(cap_mentions(&["a".repeat(64)]), vec!["a".repeat(64)]);
+    }
+
+    #[test]
+    fn a_missing_target_survives_the_error_chain() {
+        let err: anyhow::Error = TargetMissing(vec![7; 32]).into();
+        assert_eq!(err.downcast_ref::<TargetMissing>().map(|m| m.0.clone()), Some(vec![7; 32]));
+        assert!(err.to_string().contains(&hex::encode([7u8; 32])));
+    }
+}
+
+/// The fourth-pass fixes against a real Postgres, on the full schema as a start creates it:
+/// `KACHAT_TEST_DB=postgres://… cargo test fourth_pass_db -- --ignored`. Creates (and drops
+/// again first) its own database, `kachat_fourth_pass_test`, next to the one in the URL.
+#[cfg(test)]
+mod fourth_pass_db_tests {
+    use super::*;
+    use crate::tx_retry;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use kaspa_wallet_core::message::{SignMessageOptions, sign_message};
+
+    const SECRET: [u8; 32] = [7; 32];
+
+    fn pubkey_hex() -> String {
+        let keypair = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &SECRET).unwrap();
+        hex::encode(keypair.public_key().serialize())
+    }
+
+    fn sign(message: &str) -> String {
+        hex::encode(sign_message(&PersonalMessage(message), &SECRET, &SignMessageOptions { no_aux_rand: false }).unwrap())
+    }
+
+    fn tx(n: u8, payload: &str, block_time: i64) -> Transaction {
+        Transaction {
+            transaction_id: hex::encode([n; 32]),
+            payload: Some(hex::encode(payload.as_bytes())),
+            block_time: Some(block_time),
+            ..Default::default()
+        }
+    }
+
+    async fn count(pool: &DbPool, sql: &str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    async fn database() -> DbPool {
+        let url = std::env::var("KACHAT_TEST_DB").expect("KACHAT_TEST_DB");
+        let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        sqlx::query("DROP DATABASE IF EXISTS kachat_fourth_pass_test").execute(&admin).await.unwrap();
+        sqlx::query("CREATE DATABASE kachat_fourth_pass_test").execute(&admin).await.unwrap();
+        let (base, _) = url.rsplit_once('/').unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&format!("{base}/kachat_fourth_pass_test"))
+            .await
+            .unwrap();
+        // The ingester's table, as simply-kaspa creates the columns the processor reads.
+        sqlx::query(
+            "CREATE TABLE transactions (transaction_id BYTEA PRIMARY KEY, payload BYTEA, block_time BIGINT, block_hash BYTEA)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn fourth_pass_db() {
+        let pool = database().await;
+        let now = crate::bcast_pending::now_ms();
+        // A K-network profile from two hours ago, in `transactions` before the schema exists:
+        // the start's one-hour backfill does not reach it, the reindex walk would.
+        let pk = pubkey_hex();
+        let (nick, msg) = (STANDARD.encode("alice"), STANDARD.encode("hi"));
+        let k_sig = sign(&format!("{nick}::{msg}"));
+        sqlx::query("INSERT INTO transactions VALUES ($1, $2, $3, NULL)")
+            .bind(vec![0x90u8; 32])
+            .bind(format!("k:1:broadcast:{pk}:{k_sig}:{nick}::{msg}").as_bytes())
+            .bind(now - 30 * 60_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let client = crate::database::KDbClient::new(pool.clone()).with_channel("fourth_pass");
+        client.create_schema(false).await.unwrap();
+        // Idempotent: a second start changes nothing and still verifies.
+        client.create_schema(false).await.unwrap();
+        let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE proname = 'notify_transaction'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(body.contains("pg_notify('fourth_pass'"), "the trigger follows --channel");
+
+        // #7: the start's backfill read the last hour; the trigger records new K actions.
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM kachat_k_signatures").await, 1);
+        let k_follow_sig = sign(&format!("follow:{pk}"));
+        sqlx::query("INSERT INTO transactions VALUES ($1, $2, $3, NULL)")
+            .bind(vec![0x91u8; 32])
+            .bind(format!("k:1:follow:{pk}:{k_follow_sig}:follow:{pk}").as_bytes())
+            .bind(now - 20 * 60_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO transactions VALUES ($1, $2, $3, NULL)")
+            .bind(vec![0x92u8; 32])
+            .bind(format!("k:1:post:{pk}:{}:aGk=:[]", "c".repeat(128)).as_bytes())
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM kachat_k_signatures").await, 2, "posts are not recorded");
+        // The trigger notifies the configured channel, for KaChat payloads only.
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await.unwrap();
+        listener.listen("fourth_pass").await.unwrap();
+        for (n, payload) in [
+            (0x93u8, Some(b"k:1:vote:x".to_vec())),
+            (0x94, None),
+            (0x95, Some(b"ciph_msg:1:bcast:kaspa:hi".to_vec())),
+            (0x96, Some(b"kchat:1:comm:x".to_vec())),
+        ] {
+            sqlx::query("INSERT INTO transactions VALUES ($1, $2, $3, NULL)")
+                .bind(vec![n; 32])
+                .bind(payload)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for n in [0x95u8, 0x96] {
+            let heard = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await.unwrap().unwrap();
+            assert_eq!(heard.payload(), hex::encode([n; 32]));
+        }
+        drop(listener);
+
+        let p = KProtocolProcessor::new(pool.clone());
+        let run = |t: Transaction| {
+            let p = &p;
+            async move { crate::push_notify::QUIET.scope(true, p.process_k_transaction(&t)).await }
+        };
+        // The K profile copied into a kchat:1: transaction now is refused...
+        run(tx(1, &format!("kchat:1:broadcast:{pk}:{k_sig}:{nick}::{msg}"), now)).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_broadcasts").await, 0);
+        // ...a KaChat profile of its own is stored...
+        let (nick2, msg2) = (STANDARD.encode("bob"), STANDARD.encode("yo"));
+        let own = sign(&format!("{nick2}::{msg2}"));
+        run(tx(2, &format!("kchat:1:broadcast:{pk}:{own}:{nick2}::{msg2}"), now)).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_broadcasts").await, 1);
+        // ...and a K copy made after a KaChat action does not make the KaChat one a replay.
+        let fresh = sign(&format!("{}::{}", STANDARD.encode("carol"), msg2));
+        sqlx::query("INSERT INTO kachat_k_signatures VALUES ($1, $2)")
+            .bind(hex::decode(&fresh).unwrap())
+            .bind(now + 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        run(tx(3, &format!("kchat:1:broadcast:{pk}:{fresh}:{}::{msg2}", STANDARD.encode("carol")), now + 2))
+            .await
+            .unwrap();
+        let nick_now: String = sqlx::query_scalar("SELECT nickname_text FROM k_broadcasts").fetch_one(&pool).await.unwrap();
+        assert_eq!(nick_now, "carol");
+
+        // #8: a vote before its post is a TargetMissing, parked, not consumed.
+        let post_id = hex::encode([4u8; 32]);
+        let vote_sig = sign(&format!("{post_id}:upvote:{pk}"));
+        let vote = tx(5, &format!("kchat:1:vote:{pk}:{vote_sig}:{post_id}:upvote:{pk}"), now);
+        let err = run(vote.clone()).await.unwrap_err();
+        let missing = err.downcast_ref::<TargetMissing>().expect("target missing");
+        assert_eq!(missing.0, vec![4u8; 32]);
+        assert_eq!(
+            tx_retry::park(&pool, &vote, tx_retry::REASON_TARGET, Some(&missing.0), false, "test").await.unwrap(),
+            tx_retry::Parked::Kept
+        );
+        // Not in `transactions` (pruned): read from the retry table, marked parked.
+        let fetched = crate::database::fetch_transaction(&pool, &vote.transaction_id).await.unwrap().unwrap();
+        assert!(fetched.parked && !fetched.recovered);
+        assert_eq!(fetched.payload, vote.payload);
+        // The post comes (with 30 mentions: 20 are kept); what waits for it is due at once.
+        let message = STANDARD.encode(format!("{KACHAT_MARKER}hello"));
+        let mentions: Vec<String> = (0..30).map(|n| format!("02{:064x}", n + 1)).collect();
+        let mentions_json = serde_json::to_string(&mentions).unwrap();
+        let post_sig = sign(&format!("{message}:{mentions_json}"));
+        run(tx(4, &format!("kchat:1:post:{pk}:{post_sig}:{message}:{mentions_json}"), now)).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_mentions WHERE content_type = 'post'").await, MAX_MENTIONS as i64);
+        tx_retry::target_arrived(&pool, &[4u8; 32]).await.unwrap();
+        assert_eq!(count(&pool, "SELECT next_at FROM kachat_tx_retry").await, 0);
+        run(fetched).await.unwrap();
+        tx_retry::done(&pool, &vote.transaction_id).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_votes").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM kachat_tx_retry").await, 0);
+        // A database error is given up after its tries.
+        let mut kept = 0;
+        while tx_retry::park(&pool, &vote, tx_retry::REASON_ERROR, None, false, "test").await.unwrap() == tx_retry::Parked::Kept {
+            kept += 1;
+        }
+        assert_eq!(kept, tx_retry::MAX_ERROR_ATTEMPTS - 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM kachat_tx_retry").await, 0);
+
+        // P3: a signed delete takes the post, its vote and its mentions in one transaction.
+        let delete_sig = sign(&format!("delete:{post_id}"));
+        run(tx(6, &format!("kchat:1:delete:{pk}:{delete_sig}:{post_id}"), now)).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_contents").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_votes").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_deletes").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM kachat_delete_tombstones").await, 1);
+
+        // P3: a front-run tip (a copy that paid less) is replaced by the copy that paid more.
+        let tip_sig = vec![0x55u8; 64];
+        for sql in [
+            "INSERT INTO k_tips (transaction_id, block_time, sender_pubkey, sender_signature, post_id, author_pubkey, amount) \
+             VALUES ('\\x0101', 1, '\\x02', $1, '\\x04', '\\x03', 1)",
+            "INSERT INTO k_mentions (content_id, content_type, mentioned_pubkey, block_time, sender_pubkey) \
+             VALUES ('\\x0101', 'tip', '\\x03', 1, '\\x02')",
+            "INSERT INTO kachat_used_signatures VALUES ($1, '\\x0101')",
+        ] {
+            sqlx::query(sql).bind(&tip_sig).execute(&pool).await.unwrap();
+        }
+        let real = Transaction { transaction_id: "0202".into(), block_time: Some(2), ..Default::default() };
+        assert!(!p.replace_smaller_tip(&real, &tip_sig, &[2], 1).await.unwrap(), "not more");
+        assert!(p.replace_smaller_tip(&real, &tip_sig, &[2], 500).await.unwrap());
+        assert!(!p.replace_smaller_tip(&real, &tip_sig, &[2], 900).await.unwrap(), "the same tx again");
+        let (id, amount): (Vec<u8>, i64) =
+            sqlx::query_as("SELECT transaction_id, amount FROM k_tips").fetch_one(&pool).await.unwrap();
+        assert_eq!((id, amount), (vec![2, 2], 500));
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_mentions WHERE content_type = 'tip' AND content_id = '\\x0202'").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM kachat_used_signatures WHERE transaction_id = '\\x0202'").await, 1);
+
+        // P3: duplicate profile rows from before the lock are cleaned up once, newest kept.
+        sqlx::query("DELETE FROM k_vars WHERE key = 'profiles_deduped'").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO k_broadcasts (transaction_id, block_time, sender_pubkey, sender_signature, base64_encoded_message) \
+             SELECT '\\x0909', 0, '\\x03' || substring(sender_pubkey from 2), '\\x09', '' FROM k_broadcasts",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_broadcasts").await, 2);
+        client.create_schema(false).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM k_broadcasts").await, 1);
+        let nick_now: String = sqlx::query_scalar("SELECT nickname_text FROM k_broadcasts").fetch_one(&pool).await.unwrap();
+        assert_eq!(nick_now, "carol");
     }
 }

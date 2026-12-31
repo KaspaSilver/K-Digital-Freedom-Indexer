@@ -3,7 +3,7 @@ use axum::{
     extract::{ConnectInfo, Query, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
-    response::{Json, Response},
+    response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
 use axum_prometheus::PrometheusMetricLayer;
@@ -52,9 +52,10 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Separate per-IP limiter for /translate (requests + posts).
     pub translate_rate_limit_map: crate::translate::TranslateRateLimitMap,
-    /// Chess leaderboard: replaying the whole arena is expensive, so cache the derived views
-    /// (one refresh at a time, never a failed one: crate::snapshot).
-    pub chess_cache: Arc<SnapshotCache<ChessSnapshot>>,
+    /// Chess leaderboard: the derived views, cached (one refresh at a time, never a failed one:
+    /// crate::snapshot). The arena rooms' memo and tournaments carry over between refreshes, so
+    /// each reads only the rows added since and replays only the tournaments they touch.
+    pub chess_cache: Arc<SnapshotCache<ChessSnapshot, ArenaMemo>>,
     /// Chess bot leaderboards: each chess-bots and kplay-arcade row judged once (RowMemo), cached the
     /// same way.
     pub chess_bots_cache: Arc<SnapshotCache<ChessBotsSnapshot, RowMemo<crate::chess::BotClaim>>>,
@@ -128,11 +129,19 @@ fn board_unavailable() -> (StatusCode, Json<ApiError>) {
     )
 }
 
+/// The chess arena's refresh state: every judged row of its rooms, and the tournaments folded
+/// from them.
+#[derive(Default)]
+pub struct ArenaMemo {
+    rows: RowMemo<crate::chess::ArenaClaim>,
+    replay: crate::chess::ArenaReplay,
+}
+
 /// Run `f` on the room's memo on the blocking pool (replays are CPU work). The memo moves there
 /// and back; if the task fails it is left empty, and the next refresh reads the room afresh.
-async fn on_memo<V: Send + 'static, R: Send + 'static>(
-    memo: &mut RowMemo<V>,
-    f: impl FnOnce(&mut RowMemo<V>) -> R + Send + 'static,
+async fn on_memo<M: Default + Send + 'static, R: Send + 'static>(
+    memo: &mut M,
+    f: impl FnOnce(&mut M) -> R + Send + 'static,
 ) -> Result<R, String> {
     let mut taken = std::mem::take(memo);
     let (taken, out) = tokio::task::spawn_blocking(move || {
@@ -154,6 +163,19 @@ async fn refresh_room<V: Send + 'static, T: Send + 'static>(
     judge: fn(&crate::chess::ArenaRow) -> Option<V>,
     build: fn(&RowMemo<V>, i64) -> T,
 ) -> Result<T, String> {
+    sync_room(db, channels, memo, judge).await?;
+    let now = now_ms();
+    on_memo(memo, move |m| build(m, now)).await
+}
+
+/// Bring a room memo up to date: judge only the rows added since the last refresh (and any the
+/// count says were missed), and forget deleted ones.
+async fn sync_room<V: Send + 'static>(
+    db: &Arc<dyn DatabaseInterface>,
+    channels: &'static [&'static str],
+    memo: &mut RowMemo<V>,
+    judge: fn(&crate::chess::ArenaRow) -> Option<V>,
+) -> Result<(), String> {
     let mut after = memo.fetch_after();
     loop {
         let page = db.get_channel_rows_after(channels, after, ROOM_PAGE_ROWS).await.map_err(|e| format!("{e:?}"))?;
@@ -185,8 +207,7 @@ async fn refresh_room<V: Send + 'static, T: Send + 'static>(
         })
         .await?;
     }
-    let now = now_ms();
-    on_memo(memo, move |m| build(m, now)).await
+    Ok(())
 }
 
 /// Serve the arcade boards from cache, bringing the kplay-arcade memo up to date when stale.
@@ -250,24 +271,6 @@ impl ChessSnapshot {
         }
     }
 
-    /// The arena replay (the reducer folds every event in order, so the whole room each time),
-    /// on the blocking pool.
-    async fn compute(db: Arc<dyn DatabaseInterface>) -> Result<ChessSnapshot, String> {
-        let rows = db.get_chess_arena_rows().await.map_err(|e| format!("{e:?}"))?;
-        let arena: Vec<crate::chess::ArenaRow> = rows
-            .into_iter()
-            .map(|(tx_id, sender, block_time, content)| crate::chess::ArenaRow {
-                tx_id,
-                sender,
-                block_time,
-                content,
-            })
-            .collect();
-        tokio::task::spawn_blocking(move || Self::from_arena(crate::chess::compute_all(arena, now_ms())))
-            .await
-            .map_err(|e| format!("replay task: {e}"))
-    }
-
     fn from_arena(snap: crate::chess::ArenaSnapshot) -> Self {
         let to_rows = |board: Vec<crate::chess::LeaderboardRow>| -> Vec<ChessPlayerRow> {
             board
@@ -310,12 +313,24 @@ impl ChessSnapshot {
     }
 }
 
-/// Serve the leaderboard + lobby from cache, recomputing from the DB when stale.
+/// Serve the leaderboard + lobby from cache, bringing the arena memo up to date when stale:
+/// the rows added since the last refresh are read and judged, and only the tournaments they
+/// touch are replayed (on the blocking pool), like the bot and arcade boards.
 async fn chess_snapshot(state: &AppState) -> Option<ChessSnapshot> {
     let db = state.db.clone();
     state
         .chess_cache
-        .get(CHESS_CACHE_TTL, "chess leaderboard", move |_| Box::pin(ChessSnapshot::compute(db)))
+        .get(CHESS_CACHE_TTL, "chess leaderboard", move |memo| {
+            Box::pin(async move {
+                sync_room(&db, &crate::chess::ARENA_ROOMS, &mut memo.rows, crate::chess::arena_claim).await?;
+                let now = now_ms();
+                on_memo(memo, move |m| {
+                    m.replay.update(m.rows.counted());
+                    ChessSnapshot::from_arena(m.replay.snapshot(now))
+                })
+                .await
+            })
+        })
         .await
 }
 
@@ -591,7 +606,7 @@ impl WebServer {
             db,
             http,
             translate_rate_limit_map,
-            chess_cache: Arc::new(SnapshotCache::new(())),
+            chess_cache: Arc::new(SnapshotCache::new(ArenaMemo::default())),
             chess_bots_cache: Arc::new(SnapshotCache::new(RowMemo::default())),
             arcade_cache: Arc::new(SnapshotCache::new(RowMemo::default())),
             scheduled_pool,
@@ -684,7 +699,7 @@ impl WebServer {
                 .merge(names)
                 .route(
                     "/metrics",
-                    get(move || async move { metric_handle.render() }),
+                    get(move |req: Request| async move { serve_metrics(&req, &metric_handle) }),
                 )
         } else {
             Router::new()
@@ -694,7 +709,7 @@ impl WebServer {
                 .merge(names)
                 .route(
                     "/metrics",
-                    get(move || async move { metric_handle.render() }),
+                    get(move |req: Request| async move { serve_metrics(&req, &metric_handle) }),
                 )
                 .route("/get-posts", get(handle_get_posts))
                 .route("/get-post-details", get(handle_get_post_details))
@@ -770,6 +785,8 @@ impl WebServer {
                     .allow_methods(Any)
                     .allow_headers(Any),
             )
+            // A malformed feed cursor is a 400 (it used to fall back to the first page).
+            .layer(middleware::from_fn(reject_malformed_cursors))
             // Resolve the real client IP from proxy headers BEFORE handlers rate-limit on it.
             .layer(middleware::from_fn_with_state(self.app_state.clone(), resolve_client_ip))
             .with_state(self.app_state.clone())
@@ -903,9 +920,116 @@ async fn resolve_client_ip(State(state): State<Arc<AppState>>, mut req: Request,
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
     if let Some(peer) = peer_ip {
+        // The TCP peer itself, for the routes that must tell a local caller from a proxied one.
+        req.extensions_mut().insert(TcpPeer(peer));
         let ip = rate_limit_key(peer, req.headers(), &state.server_config.trusted_proxies);
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(ip, 0)));
+    }
+    next.run(req).await
+}
+
+/// The TCP peer of a request, before `resolve_client_ip` swaps in the forwarded client.
+#[derive(Clone, Copy, Debug)]
+struct TcpPeer(IpAddr);
+
+/// Headers a proxy adds for the client it forwards.
+const FORWARDING_HEADERS: [&str; 4] = ["x-forwarded-for", "x-real-ip", "forwarded", "cf-connecting-ip"];
+
+/// Whether a caller may read the Prometheus metrics: a local process talking to the port
+/// directly (loopback peer, nothing forwarded), or anyone with the internal secret
+/// (`x-internal-secret` = INTERNAL_PUSH_SECRET, as the chat indexer's internal routes). The
+/// public `/metrics` the apps use as a liveness check is the chat indexer's, which the proxy
+/// sends to port 8600 (docs/METRICS_502.md); this one only describes the webserver's own
+/// traffic and was open to anyone who reached it.
+fn metrics_allowed(peer: Option<IpAddr>, headers: &HeaderMap, secret: Option<&str>) -> bool {
+    let local = peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+        && FORWARDING_HEADERS.iter().all(|h| !headers.contains_key(*h));
+    let has_secret = secret.is_some_and(|s| {
+        headers
+            .get("x-internal-secret")
+            .is_some_and(|v| secrets_match(v.as_bytes(), s.as_bytes()))
+    });
+    local || has_secret
+}
+
+/// Compare two secrets without stopping at the first differing byte.
+fn secrets_match(given: &[u8], expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    // Equal-length digests, so the loop runs the same whatever the lengths.
+    let (a, b) = (Sha256::digest(given), Sha256::digest(expected));
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn serve_metrics(req: &Request, handle: &axum_prometheus::metrics_exporter_prometheus::PrometheusHandle) -> Response {
+    let secret = std::env::var("INTERNAL_PUSH_SECRET").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let peer = req.extensions().get::<TcpPeer>().map(|p| p.0);
+    if !metrics_allowed(peer, req.headers(), secret.as_deref()) {
+        let error = ApiError { error: "Not found".to_string(), code: "NOT_FOUND".to_string() };
+        return (StatusCode::NOT_FOUND, Json(error)).into_response();
+    }
+    handle.render().into_response()
+}
+
+/// The feeds whose `before`/`after` are compound cursors ("<timestamp>_<id>", or a bare
+/// timestamp). /get-broadcasts is not one: its `before` is a block time its own query parses.
+const CURSOR_ROUTES: [&str; 18] = [
+    "/get-posts",
+    "/get-posts-watching",
+    "/get-contents-following",
+    "/get-replies",
+    "/get-post-engagement",
+    "/get-post-tippers",
+    "/get-mentions",
+    "/get-users",
+    "/get-most-active-users",
+    "/search-users",
+    "/search",
+    "/get-followed-users",
+    "/get-users-following",
+    "/get-users-followers",
+    "/get-blocked-users",
+    "/get-notifications-count",
+    "/get-notifications",
+    "/get-hashtag-content",
+];
+
+/// The first malformed cursor in a feed request's query string, if any. An empty value is no
+/// cursor, as it always was.
+fn malformed_cursor(uri: &axum::http::Uri) -> Option<&'static str> {
+    if !CURSOR_ROUTES.contains(&uri.path()) {
+        return None;
+    }
+    // Decoded the way the handlers' Query extractor decodes them; a query string that doesn't
+    // decode at all is left for the handler to refuse.
+    let Ok(Query(pairs)) = Query::<Vec<(String, String)>>::try_from_uri(uri) else {
+        return None;
+    };
+    for (key, value) in pairs {
+        let name = match key.as_str() {
+            "before" => "before",
+            "after" => "after",
+            _ => continue,
+        };
+        if !value.trim().is_empty()
+            && !crate::database_postgres_impl::PostgresDbManager::is_valid_cursor(&value)
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Middleware: answer a feed request whose `before` or `after` cursor can't be parsed with 400
+/// INVALID_CURSOR. Before, the database layer dropped such a cursor and served the first page,
+/// which a client can't tell from a real answer.
+async fn reject_malformed_cursors(req: Request, next: Next) -> Response {
+    if let Some(name) = malformed_cursor(req.uri()) {
+        let error = ApiError {
+            error: format!("Invalid {name} cursor. Expected <timestamp>_<id>."),
+            code: "INVALID_CURSOR".to_string(),
+        };
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     next.run(req).await
 }
@@ -1225,7 +1349,12 @@ async fn handle_get_poll(
         }
     };
     // requesterPubkey is optional here (a poll's numbers are public); myVote is null without it.
-    let requester_pubkey = params.requester_pubkey.unwrap_or_default();
+    // The post lookup wants a well-formed key, so a missing one stands in as a key nobody holds:
+    // it has no votes and blocks no one.
+    let requester_pubkey = params
+        .requester_pubkey
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| NO_REQUESTER_PUBKEY.to_string());
 
     match app_state
         .api_handlers
@@ -1251,13 +1380,34 @@ async fn handle_get_poll(
                 }),
             )),
         },
-        Err(_) => Err((
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: "Poll not found".to_string(),
-                code: "NOT_FOUND".to_string(),
-            }),
-        )),
+        // Only a missing post is a 404: a bad id or key is the caller's mistake, and a database
+        // failure says nothing about whether the poll exists.
+        Err(error_json) => {
+            let api_error = serde_json::from_str::<ApiError>(&error_json).unwrap_or(ApiError {
+                error: "Internal server error".to_string(),
+                code: "INTERNAL_ERROR".to_string(),
+            });
+            let status = poll_error_status(&api_error.code);
+            let api_error = if status == StatusCode::NOT_FOUND {
+                ApiError { error: "Poll not found".to_string(), code: "NOT_FOUND".to_string() }
+            } else {
+                api_error
+            };
+            Err((status, Json(api_error)))
+        }
+    }
+}
+
+/// A well-formed compressed key (x = 0) that no one is known to hold, used where a lookup needs a
+/// requester and none was given: it has no votes, follows or blocks.
+const NO_REQUESTER_PUBKEY: &str = "020000000000000000000000000000000000000000000000000000000000000000";
+
+/// The HTTP status for an error code from the post lookup behind /get-poll.
+fn poll_error_status(code: &str) -> StatusCode {
+    match code {
+        "NOT_FOUND" => StatusCode::NOT_FOUND,
+        "MISSING_PARAMETER" | "INVALID_POST_ID" | "INVALID_USER_KEY" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -3633,6 +3783,51 @@ mod tests {
         assert_eq!(rate_limit_key(ip("2001:db8:1:2:aaaa::1"), &HeaderMap::new(), &trusted), ip("2001:db8:1:2::"));
         assert_eq!(rate_limit_key(ip("::ffff:9.9.9.9"), &HeaderMap::new(), &trusted), ip("9.9.9.9"));
         assert_eq!(rate_limit_key(ip("127.0.0.1"), &headers("2001:db8::5"), &trusted), ip("2001:db8::"));
+    }
+
+    #[test]
+    fn metrics_are_for_local_callers_and_the_internal_secret() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let none = HeaderMap::new();
+        assert!(metrics_allowed(ip("127.0.0.1"), &none, None));
+        assert!(metrics_allowed(ip("::1"), &none, None));
+        // Through a proxy, even one on loopback, or from anywhere else: no.
+        assert!(!metrics_allowed(ip("127.0.0.1"), &headers("8.8.8.8"), None));
+        assert!(!metrics_allowed(ip("127.0.0.1"), &with_xff(HeaderMap::new(), "8.8.8.8"), None));
+        assert!(!metrics_allowed(ip("172.18.0.3"), &none, None));
+        assert!(!metrics_allowed(None, &none, None));
+        // The internal secret opens it from anywhere; a wrong one, or none configured, doesn't.
+        let mut with_secret = headers("8.8.8.8");
+        with_secret.insert("x-internal-secret", "s3cret".parse().unwrap());
+        assert!(metrics_allowed(ip("172.18.0.3"), &with_secret, Some("s3cret")));
+        assert!(!metrics_allowed(ip("172.18.0.3"), &with_secret, Some("other")));
+        assert!(!metrics_allowed(ip("172.18.0.3"), &with_secret, None));
+    }
+
+    #[test]
+    fn a_malformed_feed_cursor_is_refused() {
+        let uri = |s: &str| s.parse::<axum::http::Uri>().unwrap();
+        assert_eq!(malformed_cursor(&uri("/get-posts?user=02ab&after=1700_5")), None);
+        assert_eq!(malformed_cursor(&uri("/get-posts?before=1700")), None);
+        // An empty cursor is no cursor, as it always was.
+        assert_eq!(malformed_cursor(&uri("/get-posts?after=&before=")), None);
+        assert_eq!(malformed_cursor(&uri("/get-posts?after=1700_x")), Some("after"));
+        assert_eq!(malformed_cursor(&uri("/get-notifications?before=abc")), Some("before"));
+        assert_eq!(malformed_cursor(&uri("/get-notifications-count?after=1_2_3")), Some("after"));
+        assert_eq!(malformed_cursor(&uri("/get-replies?after=1700%5F5")), None, "percent-decoded");
+        // Not a cursor route: /get-broadcasts parses its own `before`.
+        assert_eq!(malformed_cursor(&uri("/get-broadcasts?before=-5")), None);
+    }
+
+    #[test]
+    fn a_poll_lookup_error_keeps_its_status() {
+        assert_eq!(poll_error_status("NOT_FOUND"), StatusCode::NOT_FOUND);
+        assert_eq!(poll_error_status("INVALID_POST_ID"), StatusCode::BAD_REQUEST);
+        assert_eq!(poll_error_status("INVALID_USER_KEY"), StatusCode::BAD_REQUEST);
+        assert_eq!(poll_error_status("DATABASE_ERROR"), StatusCode::INTERNAL_SERVER_ERROR);
+        // The stand-in requester passes the post lookup's key check.
+        assert_eq!(NO_REQUESTER_PUBKEY.len(), 66);
+        assert!(NO_REQUESTER_PUBKEY.starts_with("02") && NO_REQUESTER_PUBKEY.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     fn with_xff(mut h: HeaderMap, xff: &str) -> HeaderMap {

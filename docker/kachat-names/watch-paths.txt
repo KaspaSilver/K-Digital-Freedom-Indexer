@@ -24,6 +24,8 @@ kachat-webserver/src/names_api.rs
 # - The rest of kachat-webserver/src (KaPosts, chess, arcade, rooms, translation, scheduled
 #   posts). The names-only router never serves them. database_postgres_impl.rs is used only to
 #   open the connection pool.
-# - The root Cargo.toml and Cargo.lock. The image rewrites the workspace members, and their
-#   changes are almost always other crates' dependencies. A dependency change for the names
-#   server shows up in kachat-webserver/Cargo.toml or the two names crates above.
+# - The root Cargo.toml and Cargo.lock, and kachat-transaction-processor/Cargo.toml and
+#   kachat-admin/Cargo.toml (copied only so the build can be --locked; those two crates are
+#   never compiled here). Their changes are almost always other crates' dependencies. A
+#   dependency change for the names server shows up in kachat-webserver/Cargo.toml or the two
+#   names crates above.

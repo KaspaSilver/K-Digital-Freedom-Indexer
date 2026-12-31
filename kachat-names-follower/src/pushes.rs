@@ -161,6 +161,44 @@ pub fn event_pushes(
     out
 }
 
+/// The window of [`OfferThrottle`]: an hour.
+pub const OFFER_PUSH_WINDOW_MS: i64 = 60 * 60_000;
+/// At most this many offer pushes to one owner per window, whichever of their names.
+pub const OFFER_PUSHES_PER_OWNER: usize = 5;
+
+/// Rate limit for `name_offer` pushes. Making an offer costs only a network fee (the offered
+/// KAS comes back on a withdraw), so without a limit anyone could buzz a name's owner as often
+/// as they like. Rule: at most one offer push per name per hour, and at most
+/// [`OFFER_PUSHES_PER_OWNER`] per owner per hour across all their names. A muted offer is still
+/// indexed and shown in the app; only the push is skipped. Kept in memory: a restart can let
+/// one more through, which is harmless.
+#[derive(Debug, Default)]
+pub struct OfferThrottle {
+    /// Name -> when its last offer push went out.
+    by_name: HashMap<String, i64>,
+    /// Owner key -> when their offer pushes in the current window went out.
+    by_owner: HashMap<[u8; 32], Vec<i64>>,
+}
+
+impl OfferThrottle {
+    /// Whether an offer push for `name` to `owner` may go out at `now` (ms); records it if so.
+    pub fn allow(&mut self, name: &str, owner: &[u8; 32], now: i64) -> bool {
+        let since = now - OFFER_PUSH_WINDOW_MS;
+        // Forget what is out of the window, so the maps stay as small as the last hour's offers.
+        self.by_name.retain(|_, at| *at > since);
+        self.by_owner.retain(|_, sent| {
+            sent.retain(|at| *at > since);
+            !sent.is_empty()
+        });
+        if self.by_name.contains_key(name) || self.by_owner.get(owner).is_some_and(|s| s.len() >= OFFER_PUSHES_PER_OWNER) {
+            return false;
+        }
+        self.by_name.insert(name.to_string(), now);
+        self.by_owner.entry(*owner).or_default().push(now);
+        true
+    }
+}
+
 /// How long after a name lapses a `name_lapsed` push is still worth sending (a follower that
 /// syncs long afterwards does not announce old news).
 const LAPSED_NEWS_MS: i64 = 7 * DAY_MS;
@@ -320,6 +358,24 @@ mod tests {
         e.from = None;
         let p = event_pushes(&[e], &HashMap::new(), &after, &values, &names, &HashMap::new());
         assert_eq!(p.iter().map(|x| x.to_key).collect::<Vec<_>>(), vec![bob]);
+    }
+
+    #[test]
+    fn offer_pushes_are_rate_limited_per_name_and_owner() {
+        let (bob, carol) = ([2u8; 32], [3u8; 32]);
+        let mut t = OfferThrottle::default();
+        assert!(t.allow("alice", &bob, NOW), "the first offer is pushed");
+        assert!(!t.allow("alice", &bob, NOW + 1), "a second within the hour is not");
+        assert!(!t.allow("alice", &bob, NOW + OFFER_PUSH_WINDOW_MS - 1));
+        assert!(t.allow("alice", &bob, NOW + OFFER_PUSH_WINDOW_MS), "an hour later it is again");
+        // One owner's names together: at most OFFER_PUSHES_PER_OWNER an hour.
+        let later = NOW + 10 * OFFER_PUSH_WINDOW_MS;
+        for i in 0..OFFER_PUSHES_PER_OWNER {
+            assert!(t.allow(&format!("name{i}"), &bob, later));
+        }
+        assert!(!t.allow("another", &bob, later + 1), "the owner's hourly cap");
+        assert!(t.allow("another", &carol, later + 1), "another owner is not affected");
+        assert!(t.allow("another2", &bob, later + OFFER_PUSH_WINDOW_MS));
     }
 
     #[test]

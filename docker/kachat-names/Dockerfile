@@ -7,14 +7,18 @@
 FROM rust:1.91-alpine AS build
 RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static
 WORKDIR /src
-# The committed lockfile pins dependency versions (kachat-audits IDX-010). No --locked: this image
-# builds a subset of the workspace, so cargo drops the other members' entries from its copy.
+# The committed lockfile pins every dependency (kachat-audits IDX-010); --locked fails the build
+# rather than resolving fresh versions. --locked needs the whole workspace the lockfile was made
+# for, so the two members this image does not build are here as their manifests with an empty
+# main: they resolve exactly as in the lockfile and are never compiled.
 COPY Cargo.toml Cargo.lock ./
-RUN sed -i '/members = \[/,/\]/c\members = ["kachat-webserver","kachat-names","kachat-names-follower"]' Cargo.toml
 COPY kachat-webserver ./kachat-webserver
 COPY kachat-names ./kachat-names
 COPY kachat-names-follower ./kachat-names-follower
-RUN cargo build --release --bin kachat-webserver --bin kachat-names-follower
+COPY kachat-transaction-processor/Cargo.toml ./kachat-transaction-processor/
+COPY kachat-admin/Cargo.toml ./kachat-admin/
+RUN for c in kachat-transaction-processor kachat-admin; do mkdir -p "$c/src" && echo 'fn main() {}' > "$c/src/main.rs"; done
+RUN cargo build --release --locked --bin kachat-webserver --bin kachat-names-follower
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates libssl3 libcrypto3 libgcc supervisor

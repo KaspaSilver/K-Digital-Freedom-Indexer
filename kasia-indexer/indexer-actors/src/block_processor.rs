@@ -2,7 +2,7 @@ mod message;
 
 use crate::BlockGap;
 use crate::block_gap_filler::BlockGapFiller;
-use crate::data_source::{Command, Request};
+use crate::data_source::{Command, SenderLookup};
 use crate::metrics::SharedMetrics;
 use crate::push::{
     FundsPushEvent, GiftOpenedEvent, GiftPushEvent, GiftRequestEvent, PushEvent, PushEventKind,
@@ -24,7 +24,7 @@ use indexer_db::messages::group_control::{
 };
 use indexer_db::messages::group_message::{
     BLINDED_GROUP_ID_LEN, GroupMessageByBlindedGroupIdPartition, GroupMessageKeyByBlindedGroupId,
-    GroupSenderBindingPartition, TxIdToGroupMessagePartition,
+    TxIdToGroupMessagePartition,
 };
 use indexer_db::messages::handshake::{
     HandshakeByReceiverPartition, HandshakeBySenderPartition, HandshakeKeyByReceiver,
@@ -73,6 +73,9 @@ pub struct BlockProcessor {
     gap_result_tx: flume::Sender<GapFillingProgress>,
     processed_block_tx: flume::Sender<CompactHeader>,
     command_tx: workflow_core::channel::Sender<Command>,
+    /// Sender lookups for the data source. Unbounded (see `sender_lookup_channel`): a lookup is
+    /// never dropped and the send never blocks.
+    sender_lookup_tx: flume::Sender<SenderLookup>,
     tx_keyspace: TxKeyspace,
     blocks_gap_partition: BlockGapsPartition,
     runtime_handle: tokio::runtime::Handle,
@@ -92,12 +95,12 @@ pub struct BlockProcessor {
     tx_id_to_payment_partition: TxIdToPaymentPartition,
     group_message_by_blinded_group_id_partition: GroupMessageByBlindedGroupIdPartition,
     tx_id_to_group_message_partition: TxIdToGroupMessagePartition,
-    group_sender_binding_partition: GroupSenderBindingPartition,
     group_control_by_sender_partition: GroupControlBySenderPartition,
     group_control_by_recipient_partition: GroupControlByRecipientPartition,
     tx_id_to_group_control_partition: TxIdToGroupControlPartition,
     tx_id_to_acceptance_partition: TxIDToAcceptancePartition,
-    // Who owns output 0 of a tx when that isn't its receiver, so sender resolution is exact.
+    // Who owns output 0 of a tx when that isn't its receiver, so sender resolution is exact; and
+    // the sender a tx takes from its parent's output 0, held until the tx is accepted.
     tx_output0_owner_partition: TxOutput0OwnerPartition,
     // Where a tx indexed with an unknown sender is moved if output 0 turns out to be the sender's.
     tx_alt_receiver_partition: TxAltReceiverPartition,
@@ -154,10 +157,18 @@ impl BlockProcessor {
     pub fn process(&mut self) -> anyhow::Result<()> {
         info!("Block worker started");
         let mut has_first_connect = false;
-        let mut gaps_fillers = HashMap::new();
+        let mut connected = false;
+        // One filler per stored gap, by its target. An entry stays until its filler reports that
+        // it stopped (finished, failed or interrupted), so a gap never has two at once; its
+        // interrupt is taken when sent.
+        let mut gaps_fillers: HashMap<[u8; 32], Option<tokio::sync::oneshot::Sender<()>>> =
+            HashMap::new();
+        // Failures in a row of each gap's fillers, for the retry backoff.
+        let mut gap_failures: HashMap<[u8; 32], usize> = HashMap::new();
         let mut is_shutdown = false;
         let mut last_processed_block: Option<[u8; 32]> = None;
-        // let mut gaps_filling_in_progress = 0;
+        // The sink at the last connect: where a reconnect's gap starts when no live block came.
+        let mut last_connect_sink: Option<[u8; 32]> = None;
         loop {
             match self.select_input()? {
                 NotificationOrGapResult::Notification(BlockNotification::Connected {
@@ -165,80 +176,44 @@ impl BlockProcessor {
                     pp,
                 }) => {
                     info!(sink = %sink.to_hex_64(), pp = %pp.to_hex_64(), "Received connection notification");
+                    connected = true;
                     if !has_first_connect {
                         has_first_connect = true;
                         info!("Handling first connection");
-                        let gaps = self.handle_first_connect(sink, pp)?;
-                        info!(gap_count = gaps.len(), "Found gaps to fill");
-                        gaps_fillers = gaps
-                            .into_iter()
-                            .map(|gap| {
-                                let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel();
-                                self.runtime_handle.spawn({
-                                    let filler = BlockGapFiller::new(
-                                        gap.from_block,
-                                        gap.to_block,
-                                        self.gap_result_tx.clone(),
-                                        self.command_tx.clone(),
-                                        interrupt_rx,
-                                    );
-                                    async move {
-                                        _ = filler.sync().await.inspect_err(
-                                            |err| error!(%err, "Error in block gap filler"),
-                                        );
-                                    }
-                                });
-                                (gap.to_block, interrupt_tx)
-                            })
-                            .collect();
-                        self.gaps_filling_in_progress = gaps_fillers.len();
-                        info!(self.gaps_filling_in_progress, "Started gap filling tasks");
-                    } else if let Some(last_processed_block) = last_processed_block.take() {
-                        info!(from = %last_processed_block.to_hex_64(), to = %sink.to_hex_64(), "Creating gap for reconnection");
-                        self.insert_gap(last_processed_block, sink)?;
-                        let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel();
-                        self.runtime_handle.spawn({
-                            let filler = BlockGapFiller::new(
-                                last_processed_block,
-                                sink,
-                                self.gap_result_tx.clone(),
-                                self.command_tx.clone(),
-                                interrupt_rx,
-                            );
-                            async move {
-                                _ = filler
-                                    .sync()
-                                    .await
-                                    .inspect_err(|err| error!(%err, "Error in block gap filler"));
-                            }
-                        });
-                        gaps_fillers.insert(sink, interrupt_tx);
-                        self.gaps_filling_in_progress += 1;
-                        info!(self.gaps_filling_in_progress, "New block gap added");
+                        self.handle_first_connect(sink, pp)?;
+                    } else if let Some(from) = last_processed_block.take().or(last_connect_sink)
+                        && from != sink
+                    {
+                        info!(from = %from.to_hex_64(), to = %sink.to_hex_64(), "Creating gap for reconnection");
+                        self.insert_gap(from, sink)?;
                     }
+                    last_connect_sink = Some(sink);
+                    // Every stored gap gets a filler: the disconnect interrupted the ones that
+                    // ran, and a failed one was dropped. One still stopping is started again when
+                    // it reports (below).
+                    let gaps = self
+                        .blocks_gap_partition
+                        .get_all_gaps()
+                        .collect::<Result<Vec<_>, _>>()?;
+                    info!(gap_count = gaps.len(), "Found gaps to fill");
+                    for gap in gaps {
+                        if !is_shutdown && !gaps_fillers.contains_key(&gap.to) {
+                            let interrupt = self.spawn_gap_filler(gap.from, gap.to, Duration::ZERO);
+                            gaps_fillers.insert(gap.to, Some(interrupt));
+                        }
+                    }
+                    self.gaps_filling_in_progress = gaps_fillers.len();
+                    info!(self.gaps_filling_in_progress, "Started gap filling tasks");
                 }
                 NotificationOrGapResult::Notification(BlockNotification::Disconnected) => {
                     info!("Received disconnection notification, stopping gap fillers");
-                    std::mem::take(&mut gaps_fillers)
-                        .into_iter()
-                        .for_each(|(_to, interrupt_tx)| {
-                            info!("send interruption signal");
-                            let _ = interrupt_tx.send(()).inspect_err(|_err| {
-                                error!("Error sending interrupt to block gap filler")
-                            });
-                        })
+                    connected = false;
+                    interrupt_gap_fillers(&mut gaps_fillers);
                 }
                 NotificationOrGapResult::Notification(BlockNotification::Shutdown) => {
                     info!("Received shutdown notification");
                     is_shutdown = true;
-                    std::mem::take(&mut gaps_fillers)
-                        .into_iter()
-                        .for_each(|(_to, interrupt_tx)| {
-                            info!("send interruption signal");
-                            let _ = interrupt_tx.send(()).inspect_err(|_err| {
-                                error!("Error sending interrupt to block gap filler")
-                            });
-                        })
+                    interrupt_gap_fillers(&mut gaps_fillers);
                 }
                 NotificationOrGapResult::Notification(BlockNotification::Notification(block)) => {
                     let hash = block.header.hash.as_bytes();
@@ -272,15 +247,35 @@ impl BlockProcessor {
                 }) => {
                     info!(to = %to.to_hex_64(), "Gap filler interrupted");
                     gaps_fillers.remove(&to);
-                    self.gaps_filling_in_progress -= 1;
+                    // Reconnected before it stopped: the connect left this gap to it.
+                    if connected
+                        && !is_shutdown
+                        && let Some(gap) = self.blocks_gap_partition.get_gap(&to)?
+                    {
+                        let interrupt = self.spawn_gap_filler(gap.from, gap.to, Duration::ZERO);
+                        gaps_fillers.insert(to, Some(interrupt));
+                    }
+                    self.gaps_filling_in_progress = gaps_fillers.len();
                 }
                 NotificationOrGapResult::GapFilling(GapFillingProgress::Error {
                     target: to,
                     err,
                 }) => {
-                    error!(to = %to.to_hex_64(), %err, "Error in block gap filler");
                     gaps_fillers.remove(&to);
-                    self.gaps_filling_in_progress -= 1;
+                    // Tried again with a growing wait. While disconnected the next connect
+                    // starts it.
+                    let failures = gap_failures.entry(to).or_default();
+                    *failures += 1;
+                    let delay = gap_retry_delay(*failures);
+                    error!(to = %to.to_hex_64(), %err, failures = *failures, retry_in_secs = delay.as_secs(), "Error in block gap filler");
+                    if connected
+                        && !is_shutdown
+                        && let Some(gap) = self.blocks_gap_partition.get_gap(&to)?
+                    {
+                        let interrupt = self.spawn_gap_filler(gap.from, gap.to, delay);
+                        gaps_fillers.insert(to, Some(interrupt));
+                    }
+                    self.gaps_filling_in_progress = gaps_fillers.len();
                 }
                 NotificationOrGapResult::GapFilling(GapFillingProgress::Update {
                     target: to,
@@ -288,6 +283,8 @@ impl BlockProcessor {
                 }) => {
                     let _span = info_span!("Gap Block Update", block = %to.to_hex_64()).entered();
                     debug!(to = %to.to_hex_64(), block_count = blocks.len(), "Processing gap filling update");
+                    // It made progress: a later failure starts the backoff over.
+                    gap_failures.remove(&to);
                     blocks.iter().try_for_each(|block| -> anyhow::Result<()> {
                         loop {
                             let mut wtx = self.tx_keyspace.write_tx()?;
@@ -379,14 +376,15 @@ impl BlockProcessor {
                         },
                     )?;
                     gaps_fillers.remove(&to);
-                    self.gaps_filling_in_progress -= 1;
+                    gap_failures.remove(&to);
+                    self.gaps_filling_in_progress = gaps_fillers.len();
                     info!(
                         self.gaps_filling_in_progress,
                         "Gap filling finished successfully"
                     );
                 }
             }
-            if is_shutdown && self.gaps_filling_in_progress == 0 {
+            if is_shutdown && gaps_fillers.is_empty() {
                 info!("Block worker stopped");
                 return Ok(());
             }
@@ -432,22 +430,48 @@ impl BlockProcessor {
         Ok(())
     }
 
-    /// Ask for the senders that the block just committed is waiting on. Never blocks: the data
-    /// source also waits on this thread. A request that doesn't fit keeps its pending key, so the
-    /// next start asks again.
+    /// Ask for the senders that the block just committed is waiting on. Never blocks (the data
+    /// source also waits on this thread) and drops nothing: the lookup channel is unbounded.
     fn send_sender_requests(&mut self) {
         // Called once the block committed: its prune pass and found gift coins stand.
         self.watched_prune_undo = None;
         self.found_gift_coins.clear();
         for (daa_score, tx_id) in self.sender_requests.drain(..) {
             if self
-                .command_tx
-                .try_send(Command::Request(Request::RequestSender { daa_score, tx_id }))
+                .sender_lookup_tx
+                .send(SenderLookup { daa_score, tx_id })
                 .is_err()
             {
-                warn!(tx_id = %tx_id.to_hex_64(), "Command queue full; sender lookup left for the next start");
+                // Only when the data source is gone (shutting down): the pending key stays, so
+                // the next start asks again.
+                warn!(tx_id = %tx_id.to_hex_64(), "Data source gone; sender lookup left for the next start");
             }
         }
+    }
+
+    /// Start a filler for the gap from `from` to `to`, after `delay`. Returns its interrupt.
+    fn spawn_gap_filler(
+        &self,
+        from: [u8; 32],
+        to: [u8; 32],
+        delay: Duration,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel();
+        let filler = BlockGapFiller::new(
+            from,
+            to,
+            self.gap_result_tx.clone(),
+            self.command_tx.clone(),
+            interrupt_rx,
+        )
+        .with_start_delay(delay);
+        self.runtime_handle.spawn(async move {
+            _ = filler
+                .sync()
+                .await
+                .inspect_err(|err| error!(%err, "Error in block gap filler"));
+        });
+        interrupt_tx
     }
 
     fn emit_push(&self, event: PushEvent) {
@@ -828,7 +852,13 @@ impl BlockProcessor {
         };
 
         let sender_outpoint = tx.inputs.first().unwrap().previous_outpoint;
-        let sender = if sender_outpoint.index == 0
+        // The owner of the parent's output 0 this tx spends: its sender, if the tx is ever
+        // accepted. A block can hold a tx that never is (a merged block's txs are only validated
+        // when a chain block accepts them), so a forged spend would send as that owner. It only
+        // picks the receiver and decides what is kept here; the records are written with the
+        // sender unknown and resolved with it on acceptance (virtual_chain_processor
+        // `ask_sender`), so nothing is pushed for a tx never accepted.
+        let deferred_sender = if sender_outpoint.index == 0
             && let Some(acceptance_key) = self
                 .tx_id_to_acceptance_partition
                 .key_by_tx_id(sender_outpoint.transaction_id.as_ref())?
@@ -839,7 +869,9 @@ impl BlockProcessor {
         } else {
             None
         };
-        let (amount, receiver) = resolve_primary_receiver(&tx.outputs, sender)?;
+        // What the records are written with: the sender is never known at block sighting.
+        let sender: Option<AddressPayload> = None;
+        let (amount, receiver) = resolve_primary_receiver(&tx.outputs, deferred_sender)?;
         // A tx indexed again (another block holding it, or gap filling after a restart) keeps the
         // acceptance record of its first copy. The receiver is part of the acceptance key, and it
         // can differ the second time (the parent was indexed in between): two records for one tx
@@ -852,7 +884,7 @@ impl BlockProcessor {
             .key_by_tx_id_wtx(wtx, &tx_id.as_bytes())?
             .map(|existing| existing.receiver);
         let (amount, receiver) = match existing_receiver {
-            Some(existing) if sender.is_none() && existing != receiver => (
+            Some(existing) if deferred_sender.is_none() && existing != receiver => (
                 output_amount(&tx.outputs, existing).unwrap_or(amount),
                 existing,
             ),
@@ -885,17 +917,19 @@ impl BlockProcessor {
         // sender resolution drops it if it isn't mine (virtual_chain_processor
         // `personal_keeps`). Checked against no sender, my own outgoing handshakes and payments
         // were never stored.
-        let sender_pending = sender.is_none() && crate::personal_filtering_active();
+        // The sender taken from output 0 decides as the sender would: it is the sender of any
+        // accepted copy of this tx (the tx id commits to the input it spends).
+        let sender_pending = deferred_sender.is_none() && crate::personal_filtering_active();
         let store_content = sender_pending || match &op {
             SealedOperation::GroupMessageV1(gm) => {
                 // Decode the blinded id for the allowlist check; if it's malformed, fall back to
                 // the sender-is-mine half (the handler will reject the malformed id again at :896).
                 let bid = decode_fixed_hex::<BLINDED_GROUP_ID_LEN>(gm.blinded_group_id).ok();
                 match &bid {
-                    Some(bid) => crate::personal_group_message_allows(sender.as_ref(), bid),
+                    Some(bid) => crate::personal_group_message_allows(deferred_sender.as_ref(), bid),
                     None => {
                         !crate::personal_filtering_active()
-                            || sender.as_ref().is_some_and(|s| crate::is_personal_address(s))
+                            || deferred_sender.as_ref().is_some_and(crate::is_personal_address)
                     }
                 }
             }
@@ -905,13 +939,13 @@ impl BlockProcessor {
             // one of my personal addresses', so a recipient's personal indexer still discovers
             // requests. (A plain `comm` has `inbox_tag = None`, so this reduces to the default.)
             SealedOperation::ContextualMessageV1(cm) => {
-                crate::personal_allows(sender.as_ref(), &receiver)
+                crate::personal_allows(deferred_sender.as_ref(), &receiver)
                     || cm
                         .inbox_tag
                         .and_then(|hex| decode_fixed_hex::<INBOX_TAG_LEN>(hex).ok())
                         .is_some_and(|tag| crate::is_personal_inbox_tag(&tag))
             }
-            _ => crate::personal_allows(sender.as_ref(), &receiver),
+            _ => crate::personal_allows(deferred_sender.as_ref(), &receiver),
         };
         // Address blocklist: nothing a blocked address sends is stored. A group message names
         // its sender's key, so it is caught even before the sender's address is known; any other
@@ -919,7 +953,7 @@ impl BlockProcessor {
         // (virtual_chain_processor `handle_sender_address`).
         // A tx already dropped for its sender (blocked, or not kept in personal mode; it came in
         // another block) is caught too.
-        let blocked = sender.as_ref().is_some_and(crate::is_blocked_address)
+        let blocked = deferred_sender.as_ref().is_some_and(crate::is_blocked_address)
             || crate::is_blocked_tx(&tx_id.as_bytes())
             || matches!(&op, SealedOperation::GroupMessageV1(gm)
                 if decode_fixed_hex::<32>(gm.sender_pub).is_ok_and(|pk| crate::is_blocked_xonly(&pk)));
@@ -972,9 +1006,15 @@ impl BlockProcessor {
                 );
                 Ok(())
             }
-            SealedOperation::GroupMessageV1(gm) => {
-                self.handle_group_message(&mut entries, wtx, block_header, tx_id, gm, sender)
-            }
+            SealedOperation::GroupMessageV1(gm) => self.handle_group_message(
+                &mut entries,
+                wtx,
+                block_header,
+                tx_id,
+                gm,
+                sender,
+                deferred_sender,
+            ),
             SealedOperation::GroupControlV1(gc) => {
                 self.handle_group_control(&mut entries, wtx, sender, block_header, tx_id, gc)
             }
@@ -997,7 +1037,14 @@ impl BlockProcessor {
         if sender.is_none() && !entries.is_empty() && crate::personal_filtering_active() {
             crate::note_unresolved(tx_id.as_bytes(), block_header.daa_score);
         }
-        if sender.is_none()
+        // Resolved with it on acceptance, without asking the node.
+        if let Some(deferred) = deferred_sender
+            && !entries.is_empty()
+        {
+            self.tx_output0_owner_partition
+                .defer_sender_wtx(wtx, &tx_id.as_bytes(), &deferred);
+        }
+        if deferred_sender.is_none()
             && !entries.is_empty()
             && previous.is_none_or(|previous| previous.has_entries)
             && let Some(alt) = alt_receiver(&tx.outputs, receiver).or_else(|| {
@@ -1041,11 +1088,9 @@ impl BlockProcessor {
             .wait()?)
     }
 
-    fn handle_first_connect(
-        &mut self,
-        sink: [u8; 32],
-        pp: [u8; 32],
-    ) -> anyhow::Result<Vec<BlockGap>> {
+    /// Store the gap from the last live block before this start (the pruning point on a fresh
+    /// database) to the sink. The connect then starts a filler for it and every stored gap.
+    fn handle_first_connect(&mut self, sink: [u8; 32], pp: [u8; 32]) -> anyhow::Result<()> {
         let gap = match self.last_real_time_block()? {
             None => Some(BlockGap {
                 from_block: pp,
@@ -1057,21 +1102,10 @@ impl BlockProcessor {
             }),
             Some(_block) => None,
         };
-        let mut gaps = self
-            .blocks_gap_partition
-            .get_all_gaps()
-            .map(|gap| {
-                gap.map(|gap| BlockGap {
-                    from_block: gap.from,
-                    to_block: gap.to,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         if let Some(gap) = gap {
             self.insert_gap(gap.from_block, gap.to_block)?;
-            gaps.push(gap);
         }
-        Ok(gaps)
+        Ok(())
     }
 
     fn last_real_time_block(&self) -> anyhow::Result<Option<[u8; 32]>> {
@@ -1450,6 +1484,7 @@ impl BlockProcessor {
         tx_id: RpcTransactionId,
         op: SealedGroupMessageV1,
         sender: Option<AddressPayload>,
+        deferred_sender: Option<AddressPayload>,
     ) -> anyhow::Result<()> {
         debug!(%tx_id, sender = ?sender, "Handling group message transaction");
         let blinded_group_id = decode_fixed_hex::<BLINDED_GROUP_ID_LEN>(op.blinded_group_id)?;
@@ -1462,19 +1497,15 @@ impl BlockProcessor {
             tx_id: tx_id.as_bytes(),
         };
 
-        if let Some(sender) = sender {
-            if !sender.matches_xonly_pubkey(&sender_pubkey) {
-                warn!(%tx_id, "Rejecting group message: embedded sender_pub does not match transaction sender");
-                return Ok(());
-            }
-            if !self.group_sender_binding_partition.check_or_bind_wtx(
-                wtx,
-                &blinded_group_id,
-                &sender_pubkey,
-            )? {
-                warn!(%tx_id, "Rejecting group message: blinded group id is already bound to another sender");
-                return Ok(());
-            }
+        // The sender the tx will have if accepted already tells a forged sender_pub. The blinded
+        // id is bound to the sender on acceptance (virtual_chain_processor
+        // `handle_sender_address`), never here: a copy of a fresh id in a block that is never
+        // accepted locked its owner out.
+        if let Some(sender) = sender.or(deferred_sender)
+            && !sender.matches_xonly_pubkey(&sender_pubkey)
+        {
+            warn!(%tx_id, "Rejecting group message: embedded sender_pub does not match transaction sender");
+            return Ok(());
         }
 
         self.tx_id_to_group_message_partition
@@ -1579,6 +1610,29 @@ impl BlockProcessor {
         }
         Ok(())
     }
+}
+
+/// Interrupt every running gap filler. Their entries stay until each reports that it stopped.
+fn interrupt_gap_fillers(
+    gaps_fillers: &mut HashMap<[u8; 32], Option<tokio::sync::oneshot::Sender<()>>>,
+) {
+    for interrupt_tx in gaps_fillers.values_mut().filter_map(Option::take) {
+        info!("send interruption signal");
+        let _ = interrupt_tx
+            .send(())
+            .inspect_err(|_err| error!("Error sending interrupt to block gap filler"));
+    }
+}
+
+/// How long a gap waits before its filler starts again after `failures` errors in a row.
+fn gap_retry_delay(failures: usize) -> Duration {
+    const DELAYS: [Duration; 4] = [
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+        Duration::from_secs(60),
+        Duration::from_secs(5 * 60),
+    ];
+    DELAYS[failures.saturating_sub(1).min(DELAYS.len() - 1)]
 }
 
 /// The data of a push-only script's last push: a P2SH signature script's redeem script. None when
@@ -1822,7 +1876,8 @@ mod reindex_tests {
         _runtime: tokio::runtime::Runtime,
         ks: TxKeyspace,
         processor: BlockProcessor,
-        commands: workflow_core::channel::Receiver<Command>,
+        lookups: flume::Receiver<SenderLookup>,
+        _commands: workflow_core::channel::Receiver<Command>,
         _funds_rx: flume::Receiver<FundsPushEvent>,
         _channels: (
             flume::Sender<BlockNotification>,
@@ -1843,6 +1898,7 @@ mod reindex_tests {
             let (gap_result_tx, gap_result_rx) = flume::bounded(1);
             let (processed_block_tx, processed_block_rx) = flume::bounded(64);
             let (command_tx, commands) = workflow_core::channel::bounded(64);
+            let (lookup_tx, lookups) = crate::data_source::sender_lookup_channel();
             let (funds_tx, funds_rx) = flume::bounded(64);
             let processor = BlockProcessor::builder()
                 .notification_rx(notification_rx)
@@ -1850,6 +1906,7 @@ mod reindex_tests {
                 .gap_result_tx(gap_result_tx)
                 .processed_block_tx(processed_block_tx)
                 .command_tx(command_tx)
+                .sender_lookup_tx(lookup_tx)
                 .tx_keyspace(ks.clone())
                 .blocks_gap_partition(BlockGapsPartition::new(&ks).unwrap())
                 .runtime_handle(runtime.handle().clone())
@@ -1877,7 +1934,6 @@ mod reindex_tests {
                     GroupMessageByBlindedGroupIdPartition::new(&ks).unwrap(),
                 )
                 .tx_id_to_group_message_partition(TxIdToGroupMessagePartition::new(&ks).unwrap())
-                .group_sender_binding_partition(GroupSenderBindingPartition::new(&ks).unwrap())
                 .group_control_by_sender_partition(GroupControlBySenderPartition::new(&ks).unwrap())
                 .group_control_by_recipient_partition(
                     GroupControlByRecipientPartition::new(&ks).unwrap(),
@@ -1900,7 +1956,8 @@ mod reindex_tests {
                 _runtime: runtime,
                 ks,
                 processor,
-                commands,
+                lookups,
+                _commands: commands,
                 _funds_rx: funds_rx,
                 _channels: (notification_tx, processed_block_rx),
             }
@@ -1995,7 +2052,7 @@ mod reindex_tests {
         wtx.commit().unwrap().unwrap();
         h.index(&block(3, vec![t]));
         assert_eq!(h.acceptance_receivers([0x70; 32]), vec![addr(change)]);
-        assert!(h.commands.try_recv().is_err(), "not accepted: nothing to ask yet");
+        assert!(h.lookups.try_recv().is_err(), "not accepted: nothing to ask yet");
     }
 
     #[test]
@@ -2016,16 +2073,17 @@ mod reindex_tests {
             .tx_alt_receiver_partition
             .remove_wtx(&mut wtx, &[0x71; 32]);
         wtx.commit().unwrap().unwrap();
-        assert!(h.commands.try_recv().is_err());
+        assert!(h.lookups.try_recv().is_err());
 
         // Another block with the same tx: its new entries ask for the sender at once.
         h.index(&block(2, vec![t]));
-        match h.commands.try_recv() {
-            Ok(Command::Request(Request::RequestSender { daa_score, tx_id })) => {
-                assert_eq!((daa_score, tx_id), (77, [0x71; 32]));
-            }
-            other => panic!("expected a sender request, got {other:?}"),
-        }
+        assert_eq!(
+            h.lookups.try_recv().ok(),
+            Some(SenderLookup {
+                daa_score: 77,
+                tx_id: [0x71; 32],
+            })
+        );
         let pending = PendingSenderResolutionPartition::new(&h.ks).unwrap();
         let keys: Vec<_> = pending
             .get_all_pending()
@@ -2049,6 +2107,45 @@ mod reindex_tests {
             .tx_id_to_acceptance_partition
             .keys_with_entries()
             .any(|k| k.unwrap().tx_id == tx_id)
+    }
+
+    #[test]
+    fn a_sender_taken_from_output_0_waits_for_acceptance() {
+        let mut h = Harness::new();
+        // The parent, indexed with its sender unknown: its receiver is output 0, addr(7).
+        h.index(&block(1, vec![tx(0x60, (0x5f, 1), &[(7, 100), (8, 5_000)], PAYMENT)]));
+        // The child spends that output 0: addr(7) sent it, if it is ever accepted. A block can
+        // carry a forged spend that never is.
+        h.index(&block(2, vec![tx(0x61, (0x60, 0), &[(7, 50), (9, 1_000)], PAYMENT)]));
+
+        // The receiver is picked with that sender, and no move is noted.
+        assert_eq!(h.acceptance_receivers([0x61; 32]), vec![addr(9)]);
+        let alt = TxAltReceiverPartition::new(&h.ks).unwrap();
+        let mut wtx = h.ks.write_tx().unwrap();
+        assert!(alt.get_wtx(&mut wtx, &[0x61; 32]).unwrap().is_none());
+        drop(wtx);
+        // Written with the sender unknown: nothing filed under addr(7), the entries wait, and
+        // the sender is held for the virtual chain processor.
+        let by_sender = h
+            .ks
+            .open_partition("payment_by_sender", Default::default())
+            .unwrap();
+        let senders: Vec<_> = h
+            .ks
+            .read_tx()
+            .keys(&by_sender)
+            .map(|k| AddressPayload::read_from_bytes(&k.unwrap()[..34]).unwrap())
+            .collect();
+        assert!(senders.iter().all(|s| *s == AddressPayload::default()));
+        assert!(acceptance_has_entries(&h, [0x61; 32]));
+        assert_eq!(
+            h.processor
+                .tx_output0_owner_partition
+                .deferred_sender(&[0x61; 32])
+                .unwrap(),
+            Some(addr(7))
+        );
+        assert!(h.lookups.try_recv().is_err(), "not accepted: nothing to ask yet");
     }
 
     #[test]

@@ -16,7 +16,7 @@
 
 use anyhow::{Result, anyhow};
 use kaspa_rpc_core::api::rpc::RpcApi;
-use kaspa_rpc_core::model::{RpcDataVerbosityLevel, RpcHash};
+use kaspa_rpc_core::model::{RpcDataVerbosityLevel, RpcHash, RpcOptionalTransaction};
 use kaspa_wrpc_client::client::{ConnectOptions, ConnectStrategy};
 use kaspa_wrpc_client::{KaspaRpcClient, WrpcEncoding};
 use once_cell::sync::OnceCell;
@@ -101,6 +101,31 @@ pub fn judge(input_address: Option<&str>, output_address: Option<&str>) -> Verdi
 /// Look `tx_id` up as accepted after `block_hash` (the block holding it) and judge it.
 /// `Unknown` when the tx is not accepted yet or the node is unavailable; callers retry.
 pub async fn resolve(tx_id: &[u8], block_hash: &[u8]) -> Result<Verdict> {
+    let Some(tx) = accepted_transaction(tx_id, block_hash).await? else {
+        return Ok(Verdict::Unknown);
+    };
+    let input = tx
+        .inputs
+        .first()
+        .and_then(|i| i.verbose_data.as_ref())
+        .and_then(|v| v.utxo_entry.as_ref())
+        .and_then(|u| u.verbose_data.as_ref())
+        .and_then(|v| v.script_public_key_address.as_ref())
+        .map(|a| a.to_string());
+    let output = tx
+        .outputs
+        .first()
+        .and_then(|o| o.verbose_data.as_ref())
+        .and_then(|v| v.script_public_key_address.as_ref())
+        .map(|a| a.to_string());
+    Ok(judge(input.as_deref(), output.as_deref()))
+}
+
+/// `tx_id` as a chain block after `block_hash` (the block holding it) accepted it, with input
+/// 0's spent UTXO and the outputs (High verbosity). None when it is not accepted (yet) within
+/// `WINDOWS`; `Err` when the node is unavailable or a call failed. Shared with the tip check
+/// (tips.rs), which counts a tip's outputs only once the tx is accepted.
+pub async fn accepted_transaction(tx_id: &[u8], block_hash: &[u8]) -> Result<Option<RpcOptionalTransaction>> {
     let node = NODE.get().ok_or_else(|| anyhow!("no node configured"))?;
     if !node.is_connected() {
         return Err(anyhow!("node not connected"));
@@ -123,28 +148,14 @@ pub async fn resolve(tx_id: &[u8], block_hash: &[u8]) -> Result<Verdict> {
             tx.verbose_data.as_ref().and_then(|v| v.transaction_id.as_ref()).is_some_and(|id| id.as_bytes() == tx_id)
         });
         if let Some(tx) = found {
-            let input = tx
-                .inputs
-                .first()
-                .and_then(|i| i.verbose_data.as_ref())
-                .and_then(|v| v.utxo_entry.as_ref())
-                .and_then(|u| u.verbose_data.as_ref())
-                .and_then(|v| v.script_public_key_address.as_ref())
-                .map(|a| a.to_string());
-            let output = tx
-                .outputs
-                .first()
-                .and_then(|o| o.verbose_data.as_ref())
-                .and_then(|v| v.script_public_key_address.as_ref())
-                .map(|a| a.to_string());
-            return Ok(judge(input.as_deref(), output.as_deref()));
+            return Ok(Some(tx.clone()));
         }
         // Not past this window yet: the tx may simply not be accepted; let the caller retry.
         if sink_score < start_score + window {
             break;
         }
     }
-    Ok(Verdict::Unknown)
+    Ok(None)
 }
 
 #[cfg(test)]

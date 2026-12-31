@@ -10,8 +10,6 @@ static VALID_HASHTAG_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"#[\p{L}\p{N}_]{1,30}").unwrap()
 });
 
-static ALL_HASH_PATTERNS: Lazy<Regex> = Lazy::new(|| Regex::new(r"#[^\s]+").unwrap());
-
 /// Extract hashtags from a base64-encoded message
 /// Returns a vector of unique hashtags (lowercase, without # prefix)
 pub fn extract_hashtags_from_base64(base64_message: &str) -> Vec<String> {
@@ -32,74 +30,29 @@ pub fn extract_hashtags_from_base64(base64_message: &str) -> Vec<String> {
         }
     };
 
-    // 2. Pass 1: Extract valid hashtags (with Unicode support)
+    // 2. Extract valid hashtags (with Unicode support). Linear in the text: only the one
+    // character either side of a match is read. It collected the whole text before and after
+    // every match into a Vec, and then logged a warning per `#` that was not a valid tag, so a
+    // 25k-character post of `#a #a …` took about a second of CPU and thousands of log lines.
     let mut valid_hashtags = HashSet::new();
 
-    // Use find_iter to get all matches and manually validate boundaries
     for mat in VALID_HASHTAG_PATTERN.find_iter(&decoded_text) {
         let start_pos = mat.start();
         let end_pos = mat.end();
 
-        // Check if there's a valid character before the hashtag
-        let valid_before = if start_pos == 0 {
-            true // Start of string is valid
-        } else {
-            // Get the character before the #
-            let chars_before: Vec<char> = decoded_text[..start_pos].chars().collect();
-            if let Some(&prev_char) = chars_before.last() {
-                prev_char.is_whitespace() // Must be whitespace before
-            } else {
-                false
-            }
-        };
+        // Start of text or whitespace before the '#'.
+        let valid_before = decoded_text[..start_pos].chars().next_back().is_none_or(char::is_whitespace);
 
-        // Check if there's a valid character after the hashtag
-        let valid_after = if end_pos >= decoded_text.len() {
-            true // End of string is valid
-        } else {
-            // Get the character after the hashtag
-            let chars_after: Vec<char> = decoded_text[end_pos..].chars().collect();
-            if let Some(&next_char) = chars_after.first() {
-                next_char.is_whitespace() || ".,;!?".contains(next_char) // Must be whitespace or punctuation
-            } else {
-                false
-            }
-        };
+        // End of text, whitespace or punctuation after the tag.
+        let valid_after = decoded_text[end_pos..]
+            .chars()
+            .next()
+            .is_none_or(|next_char| next_char.is_whitespace() || ".,;!?".contains(next_char));
 
         // Only add if both boundaries are valid
         if valid_before && valid_after {
             let hashtag = &mat.as_str()[1..]; // Remove the # prefix
             valid_hashtags.insert(hashtag.to_lowercase());
-        }
-    }
-
-    // 3. Pass 2: Detect and warn about invalid patterns
-    for capture in ALL_HASH_PATTERNS.captures_iter(&decoded_text) {
-        let full_match = capture.get(0).unwrap().as_str();
-        let tag_part = &full_match[1..]; // Remove the '#'
-
-        // Check if this pattern was already captured as valid
-        if !valid_hashtags.contains(&tag_part.to_lowercase()) {
-            // This is an invalid pattern - determine why and warn
-            if tag_part.is_empty() {
-                warn!("Invalid hashtag pattern '{}' - empty hashtag", full_match);
-            } else if tag_part.len() > 30 {
-                warn!(
-                    "Invalid hashtag pattern '{}' - exceeds 30 character limit",
-                    full_match
-                );
-            } else if !tag_part.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                warn!(
-                    "Invalid hashtag pattern '{}' - contains invalid characters",
-                    full_match
-                );
-            } else {
-                // Pattern doesn't match our boundary requirements
-                warn!(
-                    "Invalid hashtag pattern '{}' - invalid boundaries or format",
-                    full_match
-                );
-            }
         }
     }
 
@@ -228,7 +181,7 @@ mod tests {
         let message = general_purpose::STANDARD.encode("#rust and word#tag plus #programming and #verylongtagthatshouldberejectedbecauseitstoolong");
         let hashtags = extract_hashtags_from_base64(&message);
 
-        // Should return only the valid hashtags, warnings logged for invalid ones
+        // Should return only the valid hashtags; the invalid ones are just not tags
         assert_eq!(hashtags.len(), 2);
         assert!(hashtags.contains(&"rust".to_string()));
         assert!(hashtags.contains(&"programming".to_string()));
@@ -245,7 +198,7 @@ mod tests {
         let message = general_purpose::STANDARD.encode("word#tag and another#invalid");
         let hashtags = extract_hashtags_from_base64(&message);
 
-        // Should return empty, but warnings logged (not failing)
+        // Should return empty (not failing)
         assert!(hashtags.is_empty());
     }
 
@@ -293,6 +246,17 @@ mod tests {
         assert_eq!(hashtags.len(), 2);
         assert!(hashtags.contains(&"العربية".to_string()));
         assert!(hashtags.contains(&"القاهرة".to_string()));
+    }
+
+    #[test]
+    fn a_long_post_of_tags_is_linear() {
+        let text = "#a ".repeat(8_000) + &"x#b ".repeat(2_000) + "#é";
+        let message = general_purpose::STANDARD.encode(&text);
+        let started = std::time::Instant::now();
+        let mut hashtags = extract_hashtags_from_base64(&message);
+        hashtags.sort();
+        assert_eq!(hashtags, vec!["a", "é"]);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "{:?}", started.elapsed());
     }
 
     #[test]

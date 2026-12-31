@@ -24,7 +24,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, postgres::PgPoolOptions, PgPool};
+use sqlx::{Row, postgres::{PgConnectOptions, PgPoolOptions}, PgPool};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 
@@ -36,6 +36,7 @@ mod author_purge;
 mod blocklist;
 mod scheduled;
 mod timeouts;
+mod upload;
 /// The processor's matcher, shared so a purge finds exactly what the processor would drop.
 #[path = "../../kachat-transaction-processor/src/word_filter.rs"]
 #[allow(dead_code)] // `blocks` is the processor's
@@ -59,7 +60,8 @@ struct Args {
     #[arg(long, default_value = "username")]
     db_user: String,
     /// kachat-audits IDX-011: read from env DB_PASSWORD so it stays off the command line.
-    #[arg(long, env = "DB_PASSWORD", hide_env_values = true, default_value = "password")]
+    /// Required: there is no default password to fall back on.
+    #[arg(long, env = "DB_PASSWORD", hide_env_values = true)]
     db_password: String,
     #[arg(long, default_value_t = 4)]
     db_max_connections: u32,
@@ -67,10 +69,11 @@ struct Args {
     /// its panel can reach the API over the stack's private network; it never publishes it.
     #[arg(long, default_value = "127.0.0.1:3081")]
     bind_address: String,
-    /// Shared token the caller must send as `x-admin-token` on every request. Set it whenever
-    /// the API is bound beyond loopback: the API has no login of its own, so without it any
-    /// container on that network can export or purge chat. Unset = no check (as before). Read
-    /// from env ADMIN_TOKEN so it stays off the command line.
+    /// Shared token the caller must send as `x-admin-token` on every request. Required when
+    /// the API is bound beyond loopback (the admin refuses to start without it): the API has no
+    /// login of its own, so without it any container on that network could export or purge
+    /// chat. Unset on a loopback bind = no check. Read from env ADMIN_TOKEN so it stays off the
+    /// command line.
     #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
     admin_token: Option<String>,
     /// With no ADMIN_TOKEN, only requests naming the API by IP address or localhost in `Host`
@@ -93,7 +96,8 @@ struct Args {
     /// Chat indexer export endpoint (full dump download).
     #[arg(long, default_value = "http://127.0.0.1:8600/export")]
     chat_export_url: String,
-    /// Chat indexer import-file endpoint (restore a dump).
+    /// Chat indexer import-file endpoint (restore a dump). Plain http:// only: the dump is
+    /// streamed through without being held in memory.
     #[arg(long, default_value = "http://127.0.0.1:8600/import-file")]
     chat_import_file_url: String,
     /// Chat indexer purge-all endpoint (personal-mode store wipe).
@@ -194,16 +198,32 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let conn = format!(
-        "postgresql://{}:{}@{}:{}/{}",
-        args.db_user, args.db_password, args.db_host, args.db_port, args.db_name
-    );
+    let admin_token: Option<std::sync::Arc<str>> = args
+        .admin_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(std::sync::Arc::from);
+    // Fail closed: beyond loopback the token is the API's only lock, so with none the admin
+    // does not start at all (it used to only warn, and the stack's compose default is empty).
+    if let Err(e) = check_bind_is_locked(admin_token.is_some(), &args.bind_address) {
+        error!("{e}");
+        anyhow::bail!(e);
+    }
+    // Field by field, not a URL: a password with `@`, `/` or `:` in it went into the URL
+    // unescaped and broke or misdirected the connection.
+    let conn = PgConnectOptions::new()
+        .host(&args.db_host)
+        .port(args.db_port)
+        .database(&args.db_name)
+        .username(&args.db_user)
+        .password(&args.db_password);
 
     info!("kachat-admin connecting to database {}:{}/{}", args.db_host, args.db_port, args.db_name);
     let pool = PgPoolOptions::new()
         .max_connections(args.db_max_connections)
         .acquire_timeout(std::time::Duration::from_secs(30))
-        .connect(&conn)
+        .connect_with(conn)
         .await?;
 
     // Idempotently ensure the KaPosts denylist table exists (the processor also creates it;
@@ -245,12 +265,6 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let admin_token: Option<std::sync::Arc<str>> = args
-        .admin_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(std::sync::Arc::from);
     let host_guard = HostGuard {
         token_set: admin_token.is_some(),
         allowed: args
@@ -261,14 +275,6 @@ async fn main() -> anyhow::Result<()> {
             .collect::<Vec<_>>()
             .into(),
     };
-    if admin_token.is_none() && !is_loopback_bind(&args.bind_address) {
-        tracing::warn!(
-            "ADMIN_TOKEN is not set and the admin API listens on {}: anything that can reach \
-             that address can use it. Requests are answered only when their Host is an IP address, \
-             localhost or a name in ADMIN_ALLOWED_HOSTS",
-            args.bind_address
-        );
-    }
 
     let state = AppState {
         pool,
@@ -371,14 +377,27 @@ fn token_matches(sent: &[u8], expected: &[u8]) -> bool {
 }
 
 fn is_loopback_bind(bind_address: &str) -> bool {
-    bind_address
-        .parse::<std::net::SocketAddr>()
-        .is_ok_and(|addr| addr.ip().is_loopback())
+    if let Ok(addr) = bind_address.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    // `localhost:<port>` resolves to loopback only.
+    bind_address.rsplit_once(':').is_some_and(|(host, port)| host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok())
+}
+
+/// Ok unless the API would listen beyond loopback with no ADMIN_TOKEN; the error says what to do.
+fn check_bind_is_locked(token_set: bool, bind_address: &str) -> Result<(), String> {
+    if token_set || is_loopback_bind(bind_address) {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to start: the admin API would listen on {bind_address} with no ADMIN_TOKEN, so anything that \
+         can reach that address could export or purge chat. Set ADMIN_TOKEN, or bind to 127.0.0.1"
+    ))
 }
 
 #[cfg(test)]
 mod admin_token_tests {
-    use super::{is_loopback_bind, token_matches};
+    use super::{check_bind_is_locked, is_loopback_bind, token_matches};
 
     #[test]
     fn only_the_exact_token_matches() {
@@ -391,8 +410,19 @@ mod admin_token_tests {
     #[test]
     fn a_network_bind_is_not_loopback() {
         assert!(is_loopback_bind("127.0.0.1:3081"));
+        assert!(is_loopback_bind("[::1]:3081"));
+        assert!(is_loopback_bind("localhost:3081"));
         assert!(!is_loopback_bind("0.0.0.0:3081"));
         assert!(!is_loopback_bind("kachat-app:3081"));
+        assert!(!is_loopback_bind("localhost.evil.example:3081"));
+    }
+
+    #[test]
+    fn no_token_beyond_loopback_refuses_to_start() {
+        assert!(check_bind_is_locked(false, "127.0.0.1:3081").is_ok(), "loopback dev use without a token works");
+        assert!(check_bind_is_locked(true, "0.0.0.0:3081").is_ok());
+        assert!(check_bind_is_locked(false, "0.0.0.0:3081").is_err());
+        assert!(check_bind_is_locked(false, "kachat-app:3081").is_err());
     }
 }
 
@@ -1191,9 +1221,9 @@ async fn post_chat_import(
         }
     };
 
-    let mut to_import: Vec<ImportTx> = Vec::new();
+    // Each page is forwarded as soon as it is read, so at most one page of payloads is held.
     let mut offset = 0usize;
-    loop {
+    'pages: loop {
         let url = format!(
             "{}/addresses/{}/full-transactions?limit=500&offset={}&resolve_previous_outpoints=no",
             state.explorer_url, address, offset
@@ -1214,6 +1244,7 @@ async fn post_chat_import(
         let n = txs.len();
         resp.scanned += n;
         resp.pages += 1;
+        let mut to_import: Vec<ImportTx> = Vec::new();
         for tx in txs {
             let Some(payload) = tx.payload.filter(|p| p.starts_with(CIPH_PREFIX)) else {
                 continue;
@@ -1235,31 +1266,30 @@ async fn post_chat_import(
                 address: addr,
             });
         }
+        resp.forwarded += to_import.len();
+        for chunk in to_import.chunks(200) {
+            match with_internal_secret(client.post(&state.chat_import_url)).json(&chunk).send().await {
+                Ok(r) if !r.status().is_success() => {
+                    let status = r.status();
+                    let body = r.text().await.unwrap_or_default();
+                    resp.error = Some(upstream_failure(status, &body).1);
+                    break 'pages;
+                }
+                Ok(r) => {
+                    let dto: ImportResultDto = r.json().await.unwrap_or_default();
+                    resp.imported += dto.imported;
+                    resp.skipped += dto.skipped;
+                }
+                Err(e) => {
+                    resp.error = Some(format!("chat indexer import error: {e}"));
+                    break 'pages;
+                }
+            }
+        }
         if n < 500 || resp.pages >= 40 {
             break;
         }
         offset += 500;
-    }
-
-    resp.forwarded = to_import.len();
-    for chunk in to_import.chunks(200) {
-        match with_internal_secret(client.post(&state.chat_import_url)).json(&chunk).send().await {
-            Ok(r) if !r.status().is_success() => {
-                let status = r.status();
-                let body = r.text().await.unwrap_or_default();
-                resp.error = Some(upstream_failure(status, &body).1);
-                break;
-            }
-            Ok(r) => {
-                let dto: ImportResultDto = r.json().await.unwrap_or_default();
-                resp.imported += dto.imported;
-                resp.skipped += dto.skipped;
-            }
-            Err(e) => {
-                resp.error = Some(format!("chat indexer import error: {e}"));
-                break;
-            }
-        }
     }
 
     Json(resp)
@@ -1280,7 +1310,9 @@ async fn get_chat_export(State(state): State<AppState>) -> axum::response::Respo
     };
     match with_internal_secret(client.get(&state.chat_export_url)).send().await {
         Ok(r) if r.status().is_success() => {
-            let bytes = r.bytes().await.unwrap_or_default();
+            // Streamed through as it arrives: a full dump can be far larger than the admin should
+            // hold in memory. A reqwest response is itself an HTTP body.
+            let body = axum::body::Body::new(reqwest::Body::from(r));
             (
                 StatusCode::OK,
                 [
@@ -1290,7 +1322,7 @@ async fn get_chat_export(State(state): State<AppState>) -> axum::response::Respo
                         "attachment; filename=\"kachat-chat-export.txt\"",
                     ),
                 ],
-                bytes,
+                body,
             )
                 .into_response()
         }
@@ -1298,32 +1330,33 @@ async fn get_chat_export(State(state): State<AppState>) -> axum::response::Respo
     }
 }
 
-async fn post_chat_import_file(
-    State(state): State<AppState>,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(1200))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "client error").into_response(),
-    };
-    match with_internal_secret(client.post(&state.chat_import_file_url))
-        .body(body)
-        .send()
-        .await
-    {
-        Ok(r) => {
-            let status = r.status();
-            let txt = r.text().await.unwrap_or_default();
+async fn post_chat_import_file(State(state): State<AppState>, req: axum::extract::Request) -> axum::response::Response {
+    use axum::RequestExt;
+    let content_length = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    // The route's body limit (IMPORT_FILE_BODY_LIMIT) still applies to the streamed body.
+    let body = req.into_limited_body();
+    let secret = std::env::var("INTERNAL_PUSH_SECRET").map(|s| s.trim().to_string()).unwrap_or_default();
+    let headers: Vec<(&str, String)> = if secret.is_empty() { Vec::new() } else { vec![("x-internal-secret", secret)] };
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(1200),
+        upload::post_streamed(&state.chat_import_file_url, &headers, content_length, body, IMPORT_FILE_BODY_LIMIT as u64),
+    )
+    .await
+    .unwrap_or_else(|_| Err((StatusCode::BAD_GATEWAY, "import failed: timed out".into())));
+    match sent {
+        Ok(answer) => {
+            let status = reqwest::StatusCode::from_u16(answer.status).unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
             if !status.is_success() {
                 // Plain text: the panel shows this body as the error.
-                return upstream_failure(status, &txt).into_response();
+                return upstream_failure(status, &answer.body).into_response();
             }
-            (StatusCode::OK, txt).into_response()
+            (StatusCode::OK, answer.body).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, format!("import failed: {e}")).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -1693,11 +1726,14 @@ async fn supervise(action: &'static str, program: &'static str) -> Result<(), St
     result.map(|_| ()).inspect_err(|e| error!("kachat-admin: {e}"))
 }
 
-/// Is the chat indexer process currently running under supervisord?
-fn chat_indexer_running() -> bool {
-    supervisorctl("status", "chat")
-        .map(|s| s.contains("RUNNING"))
-        .unwrap_or(false)
+/// Is the chat indexer process currently running under supervisord? Asked off the async
+/// runtime: supervisorctl is a blocking child process.
+async fn chat_indexer_running() -> bool {
+    tokio::task::spawn_blocking(|| supervisorctl("status", "chat"))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.contains("RUNNING"))
 }
 
 /// Default broadcast channels — the fallback the processor uses when `k_vars['broadcast_channels']`
@@ -1791,7 +1827,7 @@ async fn get_settings(State(state): State<AppState>) -> Json<SettingsResponse> {
         feature_kaplay: on(kv_get(&state.pool, "feature_kaplay").await),
         feature_profiles: on(kv_get(&state.pool, "feature_profiles").await),
         feature_word_filter: on(kv_get(&state.pool, "feature_word_filter").await),
-        chat_indexer: chat_indexer_running(),
+        chat_indexer: chat_indexer_running().await,
         personal_mode: !personal.is_empty(),
         personal_addresses: personal,
         group_personal_mode: !personal_groups.is_empty(),

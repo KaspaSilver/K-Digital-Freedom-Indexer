@@ -266,6 +266,9 @@ impl Tx {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoEntry {
     pub block: [u8; 32],
+    /// The accepting block's DAA score: the journal is pruned by depth, not by count
+    /// ([`Registry::prune_journal_before`]).
+    pub daa: u64,
     pub added: Vec<Outpoint>,
     pub removed: Vec<(Outpoint, Tracked)>,
     /// (address, prior value) — `None` prior means the profile didn't exist before.
@@ -298,7 +301,9 @@ pub struct Event {
 #[derive(Debug, Default)]
 pub struct Registry {
     pub utxos: HashMap<Outpoint, Tracked>,
-    /// address (script-public-key bytes) -> (profile json, accepting order key)
+    /// address (script-public-key bytes) -> (profile json, accepting order key). Only the
+    /// profiles follower fills it ([`Self::apply_profile_only`]); [`Self::apply`] leaves
+    /// profiles alone, so the names follower keeps none.
     pub profiles: HashMap<Vec<u8>, (String, (u64, [u8; 32]))>,
     /// Reorg undo log, oldest first. Each entry reverses one applied transaction.
     journal: Vec<UndoEntry>,
@@ -396,10 +401,10 @@ impl Registry {
         }
 
         // Offers created by this tx (payload marker, §B4) are handled regardless of spends.
+        // Profiles (§C) are not: the profiles follower is their only reader and writer
+        // (`apply_profile_only`). Kept here, every profile save on the network would sit in the
+        // names follower's memory and undo journal for nothing.
         self.apply_offer_marker(templates, tx, &mut events);
-        // Profiles (§C): a self-send carrying kchat:1:profile:<json>. Capture the prior
-        // value for undo.
-        let profile_prior = self.apply_profile(tx);
 
         let mut used_outputs: Vec<usize> = Vec::new();
         if !spends.is_empty() {
@@ -415,13 +420,8 @@ impl Registry {
         }
         let added: Vec<Outpoint> =
             self.utxos.keys().filter(|k| !before.contains(*k)).copied().collect();
-        if !added.is_empty() || !removed.is_empty() || profile_prior.is_some() {
-            self.journal.push(UndoEntry {
-                block: tx.accepting_block,
-                added,
-                removed,
-                profile: profile_prior,
-            });
+        if !added.is_empty() || !removed.is_empty() {
+            self.journal.push(UndoEntry { block: tx.accepting_block, daa: tx.accepting_daa, added, removed, profile: None });
         }
 
         events
@@ -597,7 +597,13 @@ impl Registry {
     /// [`Self::apply`] so a reorg rolls it back. True when the record was accepted.
     pub fn apply_profile_only(&mut self, tx: &Tx) -> bool {
         let Some(prior) = self.apply_profile(tx) else { return false };
-        self.journal.push(UndoEntry { block: tx.accepting_block, added: Vec::new(), removed: Vec::new(), profile: Some(prior) });
+        self.journal.push(UndoEntry {
+            block: tx.accepting_block,
+            daa: tx.accepting_daa,
+            added: Vec::new(),
+            removed: Vec::new(),
+            profile: Some(prior),
+        });
         true
     }
 
@@ -634,8 +640,15 @@ impl Registry {
         }
     }
 
-    /// Drop undo entries beyond the most recent `keep_last` transactions (past finality, a
-    /// reorg can't reach them). Called by the reader once a checkpoint is finalized.
+    /// Drop the undo entries of blocks accepted below DAA score `min_daa`: that deep, past
+    /// finality, no reorg can reach them. By depth rather than by count, so a burst of
+    /// transactions can never push out entries a reorg could still need.
+    pub fn prune_journal_before(&mut self, min_daa: u64) {
+        self.journal.retain(|e| e.daa >= min_daa);
+    }
+
+    /// Drop the oldest undo entries beyond the newest `keep_last`: a memory bound only, far
+    /// above what the depth rule keeps on a working registry.
     pub fn prune_journal(&mut self, keep_last: usize) {
         if self.journal.len() > keep_last {
             let drop = self.journal.len() - keep_last;
@@ -677,23 +690,26 @@ impl Registry {
             return;
         };
         // register(name, ownerKey, salt, now, years, namePrefix, nameSuffix[, priceIdx (v3)])
-        let name = sig.args.first().and_then(|a| a.data()).map(|d| d.to_vec());
+        let Some(name) = sig.args.first().and_then(|a| a.data()).map(|d| d.to_vec()) else {
+            return; // no name, no key: the continuation gaps can't even be predicted
+        };
         let owner: Option<[u8; 32]> = sig.args.get(1).and_then(|a| a.data()).and_then(|d| d.try_into().ok());
         let now = sig.args.get(3).and_then(|a| a.as_i64());
         let years = sig.args.get(4).and_then(|a| a.as_i64());
-        let (Some(name), Some(owner), Some(now), Some(years)) = (name, owner, now, years) else {
+        let bind = Self::reg_bind(templates, auth);
+        // The two continuation gaps depend only on the name's key, and the spent gap is gone
+        // either way: track them whenever they verify. Were a name the indexer refuses (or an
+        // argument it can't read) ever accepted by the covenant, skipping them would leave
+        // that whole key range untracked for good; only the name row itself is refused.
+        let (left, right, _) = transition::register_with_period(&gap, &name, [0; 32], 0, 0, templates.period_ms);
+        self.track_gaps(templates, tx, [left, right], used, bind);
+        let (Some(owner), Some(now), Some(years)) = (owner, now, years) else {
             return;
         };
         if !crate::is_valid_name(&name) {
             return;
         }
-        let (left, right, nm) = transition::register_with_period(&gap, &name, owner, now, years, templates.period_ms);
-        let bind = Self::reg_bind(templates, auth);
-        for g in [left, right] {
-            if let Some(i) = Self::find_output(tx, &templates.gap_spk(&g), used, bind) {
-                self.utxos.insert((tx.id, i as u32), Tracked::Gap(g));
-            }
-        }
+        let (_, _, nm) = transition::register_with_period(&gap, &name, owner, now, years, templates.period_ms);
         if let Some(i) = Self::find_output(tx, &templates.name_spk(&nm), used, bind) {
             self.utxos.insert((tx.id, i as u32), Tracked::Name(nm));
             let mut e = self.event("register", nm.key, tx);
@@ -718,28 +734,37 @@ impl Registry {
             return;
         };
         // import(name, owner, periodStart, expiresAt, index, proof, bySponsor, authSig, namePrefix, nameSuffix)
-        let name = sig.args.first().and_then(|a| a.data()).map(|d| d.to_vec());
+        let Some(name) = sig.args.first().and_then(|a| a.data()).map(|d| d.to_vec()) else {
+            return;
+        };
         let owner: Option<[u8; 32]> = sig.args.get(1).and_then(|a| a.data()).and_then(|d| d.try_into().ok());
         let period_start = sig.args.get(2).and_then(|a| a.as_i64());
         let expires_at = sig.args.get(3).and_then(|a| a.as_i64());
-        let (Some(name), Some(owner), Some(period_start), Some(expires_at)) = (name, owner, period_start, expires_at) else {
+        let bind = Self::reg_bind(templates, auth);
+        // As in `apply_register`: the verified gaps are tracked whatever becomes of the name.
+        let (left, right, _) = transition::import_name(&gap, &name, [0; 32], 0, 0);
+        self.track_gaps(templates, tx, [left, right], used, bind);
+        let (Some(owner), Some(period_start), Some(expires_at)) = (owner, period_start, expires_at) else {
             return;
         };
         if !crate::is_valid_name(&name) {
             return;
         }
-        let (left, right, nm) = transition::import_name(&gap, &name, owner, period_start, expires_at);
-        let bind = Self::reg_bind(templates, auth);
-        for g in [left, right] {
-            if let Some(i) = Self::find_output(tx, &templates.gap_spk(&g), used, bind) {
-                self.utxos.insert((tx.id, i as u32), Tracked::Gap(g));
-            }
-        }
+        let (_, _, nm) = transition::import_name(&gap, &name, owner, period_start, expires_at);
         if let Some(i) = Self::find_output(tx, &templates.name_spk(&nm), used, bind) {
             self.utxos.insert((tx.id, i as u32), Tracked::Name(nm));
             let mut e = self.event("import", nm.key, tx);
             e.to = Some(nm.owner);
             events.push(e);
+        }
+    }
+
+    /// Track each continuation gap whose script is a real output of `tx`.
+    fn track_gaps(&mut self, templates: &Templates, tx: &Tx, gaps: [GapState; 2], used: &mut Vec<usize>, bind: Option<(usize, [u8; 32])>) {
+        for g in gaps {
+            if let Some(i) = Self::find_output(tx, &templates.gap_spk(&g), used, bind) {
+                self.utxos.insert((tx.id, i as u32), Tracked::Gap(g));
+            }
         }
     }
 

@@ -24,7 +24,7 @@ use kachat_names::ingest::{Outpoint, Templates, Tracked};
 use kachat_names::{GapState, PriceState};
 use kaspa_addresses::{Address, Prefix, Version};
 use kaspa_rpc_core::api::rpc::RpcApi;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tracing::{info, warn};
 
 use crate::node::Node;
@@ -73,9 +73,16 @@ struct Args {
     /// Chain blocks held back from the tip, so a shallow reorg never reaches indexed state.
     #[arg(long, default_value_t = 10)]
     min_confirmations: u64,
-    /// Undo-journal entries kept for deeper reorgs (registry txs, not blocks).
+    /// How deep (DAA score below the newest accepted transaction) the undo journal reaches for
+    /// deeper reorgs. Default: twice Kaspa's finality depth, below which no reorg can reach.
+    /// By depth, not by count, so a burst of transactions can't push out an entry a reorg
+    /// could still need.
+    #[arg(long, default_value_t = 2 * kachat_names::follower::FINALITY_DAA)]
+    journal_keep_daa: u64,
+    /// `--profiles`: at most this many undo entries in memory (each can hold a 2 KB record). An
+    /// entry dropped by this bound is still undone right, from the stored saves.
     #[arg(long, default_value_t = 10_000)]
-    journal_keep: usize,
+    profiles_journal_max: usize,
     /// Caught up = within this many DAA of the node's virtual DAA (10 BPS: 600 ≈ 1 min).
     #[arg(long, default_value_t = 600)]
     synced_within_daa: u64,
@@ -292,6 +299,24 @@ async fn send_push(http: &reqwest::Client, base: &str, secret: Option<&str>, pre
     }
 }
 
+/// The Postgres connection from the DB_* settings, field by field: a password (or user name)
+/// with `@`, `/` or `:` in it went into a URL unescaped and broke or misdirected the connection.
+/// An empty setting is left to libpq's environment defaults (PGPASSWORD, PGUSER, ...), as the
+/// empty URL fields were.
+fn pg_options(args: &Args) -> PgConnectOptions {
+    let mut o = PgConnectOptions::new().host(&args.db_host).port(args.db_port);
+    if !args.db_user.is_empty() {
+        o = o.username(&args.db_user);
+    }
+    if !args.db_password.is_empty() {
+        o = o.password(&args.db_password);
+    }
+    if !args.db_name.is_empty() {
+        o = o.database(&args.db_name);
+    }
+    o
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -332,7 +357,7 @@ async fn run(args: Args) -> Result<()> {
         let node = Node::connect(&args.node_url, &m.network).await?;
         let base = bootstrap::rest_base(&m.network);
         info!("[names] [bootstrap-probe] connected to {}; REST {base}", args.node_url);
-        let mut follower = Follower::new(args.journal_keep);
+        let mut follower = Follower::new(args.journal_keep_daa);
         follower.seed(m.scan_from, m.genesis_outpoint, m.genesis_gap);
         follower.seed_shards(&m.price_shards);
         let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
@@ -367,14 +392,7 @@ async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&format!(
-            "postgres://{}:{}@{}:{}/{}",
-            args.db_user, args.db_password, args.db_host, args.db_port, args.db_name
-        ))
-        .await
-        .context("connecting to Postgres")?;
+    let pool = PgPoolOptions::new().max_connections(4).connect_with(pg_options(&args)).await.context("connecting to Postgres")?;
     store::create_schema(&pool).await?;
 
     // A different registry (new genesis / other network) starts from scratch.
@@ -402,7 +420,7 @@ async fn run(args: Args) -> Result<()> {
         .await?;
     }
     let (registry, mut meta, mut status) = store::load(&pool).await?;
-    let mut follower = Follower::new(args.journal_keep);
+    let mut follower = Follower::new(args.journal_keep_daa);
     follower.registry = registry;
     match status.checkpoint {
         Some(cp) => {
@@ -423,6 +441,9 @@ async fn run(args: Args) -> Result<()> {
     }
     // The live set has never been written (fresh seed): write it with the first batch.
     let mut dirty = status.checkpoint.is_none();
+    // The first live-set write after a start rewrites the whole table (its `refuted` flags may
+    // be from before the restart); after that each write touches only the rows a batch changed.
+    let mut live_set_synced = false;
 
     let node = Node::connect(&args.node_url, &m.network).await?;
     info!("[names] connected to {}", args.node_url);
@@ -439,6 +460,7 @@ async fn run(args: Args) -> Result<()> {
         tokio::spawn(fees::backfill(pool.clone(), http.clone(), bootstrap::rest_base(&m.network)));
     }
     let push_secret = (!args.push_secret.is_empty()).then_some(args.push_secret.as_str());
+    let mut offer_throttle = pushes::OfferThrottle::default();
     let mut last_reminder_scan = Instant::now() - Duration::from_secs(60);
     let mut last_heartbeat = Instant::now() - Duration::from_secs(60);
     let mut last_fatal_log = Instant::now() - Duration::from_secs(60);
@@ -509,8 +531,9 @@ async fn run(args: Args) -> Result<()> {
                             status.start_block = None;
                             status.synced = false;
                             status.bootstrapped_at = sink_daa as i64;
-                            store::persist(&pool, &follower.registry, &meta, &refuted, &[], &named, true, &status).await?;
+                            store::persist(&pool, &follower.registry, &meta, &refuted, &[], &named, store::LiveSet::All, &status).await?;
                             dirty = false;
+                            live_set_synced = true;
                             info!(
                                 "[names] bootstrap done: {} transaction(s) in {} round(s), {} live rows; following the node from its sink {}",
                                 report.applied.len(),
@@ -588,7 +611,7 @@ async fn run(args: Args) -> Result<()> {
             );
             store::rewind(&pool).await?;
             let (registry, loaded_meta, loaded_status) = store::load(&pool).await?;
-            follower = Follower::new(args.journal_keep);
+            follower = Follower::new(args.journal_keep_daa);
             follower.registry = registry;
             follower.seed(m.scan_from, m.genesis_outpoint, m.genesis_gap);
             follower.seed_shards(&m.price_shards);
@@ -605,6 +628,7 @@ async fn run(args: Args) -> Result<()> {
             boot_incomplete = false;
             last_bootstrap = None;
             dirty = true;
+            live_set_synced = false;
             continue;
         }
         // Transactions the REST bootstrap already applied are not applied again.
@@ -618,14 +642,15 @@ async fn run(args: Args) -> Result<()> {
         for (_, n) in follower.registry.names() {
             names_by_key.insert(n.key, n.name_str());
         }
-        let before: HashSet<Outpoint> = follower.registry.utxos.keys().copied().collect();
         let utxos_before = follower.registry.utxos.clone();
         let (batch, events) = follower.step(&m.templates, &mut Prefetched(Some(batch)))?;
+        // The rows this batch added, spent or changed: the only ones written below.
+        let live_changed = store::changed_outpoints(&utxos_before, &follower.registry.utxos);
 
         // Metadata for the outputs this batch started tracking.
         let txs: HashMap<_, _> = batch.accepted.iter().map(|t| (t.id, t)).collect();
         for op in follower.registry.utxos.keys() {
-            if !before.contains(op)
+            if !utxos_before.contains_key(op)
                 && let Some(tx) = txs.get(&op.0)
             {
                 let value = tx.outputs.get(op.1 as usize).map(|o| o.value).unwrap_or(0);
@@ -636,11 +661,7 @@ async fn run(args: Args) -> Result<()> {
             names_by_key.insert(n.key, n.name_str());
         }
 
-        let changed = dirty
-            || !removed.is_empty()
-            || !events.is_empty()
-            || follower.registry.utxos.len() != before.len()
-            || follower.registry.utxos.keys().any(|op| !before.contains(op));
+        let changed = dirty || !removed.is_empty() || !events.is_empty() || !live_changed.is_empty();
 
         if let Some(daa) = last_daa {
             status.indexed_daa = daa;
@@ -688,9 +709,10 @@ async fn run(args: Args) -> Result<()> {
 
         if changed {
             let named: Vec<_> = events.iter().map(|e| (e.clone(), names_by_key.get(&e.key).cloned())).collect();
-            store::persist(&pool, &follower.registry, &meta, &refuted, &removed, &named, true, &status)
-                .await?;
+            let live = if live_set_synced { store::LiveSet::Only(&live_changed) } else { store::LiveSet::All };
+            store::persist(&pool, &follower.registry, &meta, &refuted, &removed, &named, live, &status).await?;
             dirty = false;
+            live_set_synced = true;
             for e in &events {
                 info!(
                     "[names] {} {} tx {}",
@@ -717,6 +739,11 @@ async fn run(args: Args) -> Result<()> {
                 .map(|t| (t.id, t.inputs.iter().map(|i| i.previous_outpoint).collect()))
                 .collect();
             for p in pushes::event_pushes(&fresh, &utxos_before, &follower.registry.utxos, &values, &names_by_key, &inputs) {
+                // Anyone can make an offer for only a fee: offer pushes are rate limited.
+                if p.event == "name_offer" && !offer_throttle.allow(&p.name, &p.to_key, now_ms()) {
+                    info!("[names] push {} {} skipped: an offer push for it was sent recently", p.event, p.name);
+                    continue;
+                }
                 send_push(&http, &args.push_url, push_secret, m.prefix, &p).await;
             }
         }
@@ -753,7 +780,7 @@ async fn run(args: Args) -> Result<()> {
 async fn probe(args: &Args, m: &Manifest) -> Result<()> {
     let node = Node::connect(&args.node_url, &m.network).await?;
     info!("[names] [probe] connected to {}", args.node_url);
-    let mut follower = Follower::new(args.journal_keep);
+    let mut follower = Follower::new(args.journal_keep_daa);
     follower.seed(m.scan_from, m.genesis_outpoint, m.genesis_gap);
     follower.seed_shards(&m.price_shards);
     let mut names_by_key: HashMap<[u8; 32], String> = HashMap::new();
@@ -817,10 +844,9 @@ async fn probe(args: &Args, m: &Manifest) -> Result<()> {
         Tracked::Name(_) | Tracked::Shard(_) => (g, o),
     });
     info!(
-        "[names] [probe] caught up at DAA {indexed_daa} after {blocks} batch(es), {txs} accepted txs: {} names {:?}, {gaps} gaps, {offers} offers, {} profiles",
+        "[names] [probe] caught up at DAA {indexed_daa} after {blocks} batch(es), {txs} accepted txs: {} names {:?}, {gaps} gaps, {offers} offers",
         names.len(),
         names,
-        follower.registry.profiles.len()
     );
     let missing = self_test(&node, m, &follower.registry).await?;
     if missing.is_empty() {

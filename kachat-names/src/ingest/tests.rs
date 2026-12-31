@@ -383,11 +383,15 @@ fn undo_restores_a_replaced_profile() {
         accepting_daa: daa,
         block_time: NOW,
     };
+    // The names applier ignores profiles; the profiles follower's applier takes them.
     reg.apply(&t, &mk([1; 8], 1, [0xd0; 32], "first"));
+    assert!(reg.profiles.is_empty(), "the names follower keeps no profiles");
+    assert_eq!(reg.journal_len(), 0, "nor journals them");
+    assert!(reg.apply_profile_only(&mk([1; 8], 1, [0xd0; 32], "first")));
     assert!(reg.profiles.get(&addr).unwrap().0.contains("first"));
 
     let b2 = [0xd1u8; 32];
-    reg.apply(&t, &mk([2; 8], 2, b2, "second"));
+    assert!(reg.apply_profile_only(&mk([2; 8], 2, b2, "second")));
     assert!(reg.profiles.get(&addr).unwrap().0.contains("second"));
 
     reg.undo_block(&b2);
@@ -398,7 +402,6 @@ fn undo_restores_a_replaced_profile() {
 fn a_profile_paid_to_someone_else_is_ignored() {
     // Dust to the victim's address carrying a profile payload, spent from the attacker's
     // own address: not a self-send, so it must not become the victim's profile.
-    let t = templates();
     let mut reg = Registry::new();
     let victim = vec![0x20, 0x01, 0xac];
     let attacker = vec![0x20, 0x02, 0xac];
@@ -411,21 +414,20 @@ fn a_profile_paid_to_someone_else_is_ignored() {
         accepting_daa: 1,
         block_time: NOW,
     };
-    reg.apply(&t, &tx);
+    assert!(!reg.apply_profile_only(&tx));
     assert!(reg.profiles.get(&victim).is_none(), "no profile for an address that did not send it");
 
     // Unknown spent scripts prove nothing either.
     let mut unknown = tx.clone();
     unknown.inputs[0].spent_script = vec![];
-    reg.apply(&t, &unknown);
+    assert!(!reg.apply_profile_only(&unknown));
     assert!(reg.profiles.get(&victim).is_none());
 }
 
 #[test]
-fn prune_journal_keeps_recent() {
+fn prune_journal_drops_only_entries_below_the_depth() {
     let mut reg = Registry::new();
     // fabricate entries by applying no-op-ish profile txs across blocks
-    let t = templates();
     let addr = vec![0x01];
     for i in 0..5u64 {
         let tx = Tx {
@@ -437,11 +439,70 @@ fn prune_journal_keeps_recent() {
             accepting_daa: i,
             block_time: NOW,
         };
-        reg.apply(&t, &tx);
+        assert!(reg.apply_profile_only(&tx));
     }
     assert_eq!(reg.journal_len(), 5);
-    reg.prune_journal(2);
-    assert_eq!(reg.journal_len(), 2);
+    // Entries accepted at DAA 0..=4: everything below 3 is past reach.
+    reg.prune_journal_before(3);
+    assert_eq!(reg.journal().iter().map(|e| e.daa).collect::<Vec<_>>(), vec![3, 4]);
+    reg.prune_journal_before(0);
+    assert_eq!(reg.journal_len(), 2, "nothing at or above the depth goes");
+}
+
+/// A register whose name the indexer refuses still leaves its two verified gaps tracked (the
+/// spent gap is gone either way), so the key range stays covered; only the name row is refused.
+#[test]
+fn a_refused_name_keeps_its_continuation_gaps() {
+    let t = templates();
+    let genesis = ([0x9au8; 32], 0u32);
+    let gap = GapState { lo: [0u8; 32], hi: [0xff; 32] };
+    let register = |name: &[u8], args_ok: bool| {
+        let (left, right, nm) = crate::transition::register(&gap, name, [7u8; 32], NOW, 2);
+        // An unreadable owner (not 32 bytes) when `args_ok` is false.
+        let owner = if args_ok { [7u8; 32].to_vec() } else { vec![7u8; 5] };
+        Tx {
+            id: [0x11; 32],
+            inputs: vec![TxInput { spent_amount: None, spent_script: Vec::new(),
+                previous_outpoint: genesis,
+                signature_script: sig_script(
+                    &[name.to_vec(), owner, [3u8; 32].to_vec(), scriptnum(NOW), scriptnum(2), vec![], vec![]],
+                    [0x86, 0x67, 0xaf, 0x5e],
+                    &t.gap.redeem(&gap.encode()),
+                ),
+            }],
+            outputs: vec![
+                out(t.gap.spk(&left.encode()), BOND),
+                out(t.gap.spk(&right.encode()), BOND),
+                out(t.name.spk(&nm.encode()), BOND),
+            ],
+            payload: vec![],
+            accepting_block: [0xc1; 32],
+            accepting_daa: 1,
+            block_time: NOW,
+        }
+    };
+    for (name, args_ok) in [(&b"Bad_Name"[..], true), (&b"alice"[..], false)] {
+        let mut reg = Registry::new();
+        reg.seed_genesis(genesis, gap);
+        let events = reg.apply(&t, &register(name, args_ok));
+        assert!(events.is_empty(), "no register event for a refused name");
+        assert!(reg.name_by_key(&name_key(name)).is_none(), "the name row is refused");
+        let key = name_key(name);
+        let mut gaps: Vec<_> = reg.utxos.iter().map(|(op, t)| (*op, t.clone())).collect();
+        gaps.sort_by_key(|(op, _)| *op);
+        assert_eq!(
+            gaps,
+            vec![
+                (([0x11; 32], 0), Tracked::Gap(GapState { lo: gap.lo, hi: key })),
+                (([0x11; 32], 1), Tracked::Gap(GapState { lo: key, hi: gap.hi })),
+            ],
+            "both continuation gaps tracked"
+        );
+        // And a reorg still undoes it exactly.
+        reg.undo_block(&[0xc1; 32]);
+        assert_eq!(reg.utxos.get(&genesis), Some(&Tracked::Gap(gap)));
+        assert_eq!(reg.utxos.len(), 1);
+    }
 }
 
 #[test]

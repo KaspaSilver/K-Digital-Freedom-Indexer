@@ -1,4 +1,5 @@
 use crate::api::to_rpc_address;
+use crate::api::v1::paging;
 use crate::context::IndexerContext;
 use anyhow::Context;
 use axum::extract::{Query, State};
@@ -12,10 +13,8 @@ use indexer_db::messages::group_message::{
     TxIdToGroupMessagePartition,
 };
 use indexer_db::processing::tx_id_to_acceptance::TxIDToAcceptancePartition;
-use indexer_db::{AddressPayload, IntoBytes, TryFromBytes};
-use itertools::Itertools;
+use indexer_db::{AddressPayload, IntoBytes, SharedImmutable, TryFromBytes};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::mem::size_of;
 use tokio::task::spawn_blocking;
 use utoipa::{IntoParams, ToSchema};
@@ -165,76 +164,35 @@ async fn get_group_messages_by_blinded_group_id(
         }
         None => None,
     };
-    let from_block_time = params
-        .block_time
-        .unwrap_or_else(|| cursor_key.map(|key| key.block_time.get()).unwrap_or(0));
+    // A recent cursor also looks a little before itself for rows indexed late (`paging`).
+    let (from_block_time, late_from) = paging::cursor_read_start(
+        cursor_key.map(|key| key.block_time.get()),
+        params.block_time,
+        paging::now_ms(),
+    );
 
     let metrics = state.metrics.clone();
     let db_read_started = std::time::Instant::now();
     let result = spawn_blocking(move || {
         let rtx = state.tx_keyspace.read_tx();
-        let mut seen_tx_ids = HashSet::with_capacity(limit);
-
-        state
+        let rows = state
             .group_message_by_blinded_group_id_partition
-            .iter_by_blinded_group_id_from_block_time_rtx(&rtx, &blinded_group_id, from_block_time)
-            .process_results(|iter| {
-                iter.filter(|(key, _sender)| {
-                    cursor_key
-                        .as_ref()
-                        .is_none_or(|cursor| key.as_bytes() > cursor.as_bytes())
-                        && seen_tx_ids.insert(key.tx_id)
-                })
-                // A row whose payload is gone (a purge removed it, or another block's copy of the
-                // tx was left behind) is skipped, not a 500 for the whole page. Skipped before
-                // take(limit), so the page still fills.
-                .map(|(key, sender_payload)| -> anyhow::Result<Option<GroupMessageResponse>> {
-                    let block_time = key.block_time.get();
-                    let sender = to_rpc_address(&sender_payload, state.context.network_type)
-                        .context("Sender address conversion error")?
-                        .map(|addr| addr.to_string());
-
-                    let acceptance = state
-                        .tx_id_to_acceptance_partition
-                        .acceptance_by_tx_id_rtx(&rtx, &key.tx_id)?;
-
-                    let (accepting_block, accepting_daa_score) =
-                        if let Some(acceptance) = acceptance {
-                            (
-                                Some(faster_hex::hex_string(
-                                    &acceptance.header.accepting_block_hash,
-                                )),
-                                Some(acceptance.header.accepting_daa.into()),
-                            )
-                        } else {
-                            (None, None)
-                        };
-
-                    let Some(sealed_hex) = state
-                        .tx_id_to_group_message_partition
-                        .get_rtx(&rtx, &key.tx_id)?
-                    else {
-                        tracing::debug!(tx_id = %faster_hex::hex_string(&key.tx_id), "group messages: skipping a row whose payload is missing");
-                        return Ok(None);
-                    };
-                    let message_payload = faster_hex::hex_string(sealed_hex.as_ref());
-
-                    Ok(Some(GroupMessageResponse {
-                        tx_id: faster_hex::hex_string(&key.tx_id),
-                        sender,
-                        blinded_group_id: params.blinded_group_id.clone(),
-                        block_time,
-                        cursor: faster_hex::hex_string(key.as_bytes()),
-                        accepting_block,
-                        accepting_daa_score,
-                        message_payload,
-                    }))
-                })
-                .filter_map(Result::transpose)
-                .take(limit)
-                .collect::<Result<Vec<_>, _>>()
-            })
-            .flatten()
+            .iter_by_blinded_group_id_from_block_time_rtx(&rtx, &blinded_group_id, from_block_time);
+        // A row whose payload is gone (a purge removed it, or another block's copy of the tx was
+        // left behind) is skipped, not a 500 for the whole page, and the page still fills.
+        paging::cursor_page(
+            rows,
+            limit,
+            late_from,
+            |(key, _)| key.block_time.get(),
+            |(key, _)| key.tx_id,
+            |(key, _)| {
+                cursor_key
+                    .as_ref()
+                    .is_none_or(|cursor| key.as_bytes() > cursor.as_bytes())
+            },
+            |(key, sender)| build_message_row(&state, &rtx, key, sender, &params.blinded_group_id),
+        )
     })
     .await;
     metrics.increment_db_read_ops_total(1);
@@ -358,6 +316,7 @@ struct PreparedLane {
     id_hex: String,
     cursor_key: Option<GroupMessageKeyByBlindedGroupId>,
     from_block_time: u64,
+    late_from: Option<u64>,
     limit: usize,
 }
 
@@ -414,12 +373,18 @@ async fn post_group_messages_by_blinded_group_ids(
             }
             None => None,
         };
-        let from_block_time = cursor_key.map(|key| key.block_time.get()).unwrap_or(0);
+        // Each lane is exactly the GET for that id, cursor and limit.
+        let (from_block_time, late_from) = paging::cursor_read_start(
+            cursor_key.map(|key| key.block_time.get()),
+            None,
+            paging::now_ms(),
+        );
         lanes.push(PreparedLane {
             id_bytes,
             id_hex: q.blinded_group_id.clone(),
             cursor_key,
             from_block_time,
+            late_from,
             limit: q.limit.unwrap_or(10).min(50),
         });
     }
@@ -430,29 +395,26 @@ async fn post_group_messages_by_blinded_group_ids(
         let rtx = state.tx_keyspace.read_tx();
         let mut results = Vec::with_capacity(lanes.len());
         for lane in lanes {
-            let mut seen_tx_ids = HashSet::with_capacity(lane.limit);
-            let messages = state
+            let rows = state
                 .group_message_by_blinded_group_id_partition
                 .iter_by_blinded_group_id_from_block_time_rtx(
                     &rtx,
                     &lane.id_bytes,
                     lane.from_block_time,
-                )
-                .process_results(|iter| {
-                    iter.filter(|(key, _sender)| {
-                        lane.cursor_key
-                            .as_ref()
-                            .is_none_or(|cursor| key.as_bytes() > cursor.as_bytes())
-                            && seen_tx_ids.insert(key.tx_id)
-                    })
-                    .map(|(key, sender_payload)| {
-                        build_message_row(&state, &rtx, &key, &sender_payload, &lane.id_hex)
-                    })
-                    .filter_map(Result::transpose)
-                    .take(lane.limit)
-                    .collect::<Result<Vec<_>, _>>()
-                })
-                .flatten()?;
+                );
+            let messages = paging::cursor_page(
+                rows,
+                lane.limit,
+                lane.late_from,
+                |(key, _)| key.block_time.get(),
+                |(key, _)| key.tx_id,
+                |(key, _)| {
+                    lane.cursor_key
+                        .as_ref()
+                        .is_none_or(|cursor| key.as_bytes() > cursor.as_bytes())
+                },
+                |(key, sender)| build_message_row(&state, &rtx, key, sender, &lane.id_hex),
+            )?;
             results.push(BatchedResultEntry {
                 blinded_group_id: lane.id_hex,
                 messages,
@@ -497,6 +459,13 @@ pub struct SinceRequest {
     pub limit: Option<usize>,
 }
 
+/// One row of a `/since` read: its key, its sender and the lane (asked id) it came from.
+type SinceRow = (
+    SharedImmutable<GroupMessageKeyByBlindedGroupId>,
+    SharedImmutable<AddressPayload>,
+    usize,
+);
+
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SinceResponse {
@@ -505,7 +474,9 @@ pub struct SinceResponse {
 }
 
 /// POST /group-messages/since — every row across the given ids with blockTime > sinceBlockTime,
-/// oldest first, capped at limit. Replaces the per-block stream for groups.
+/// oldest first, capped at limit. Replaces the per-block stream for groups. The cap is applied to
+/// the merged lanes before any row is built, a cut inside one block time sends the rest of it,
+/// and rows indexed late just before `since` are sent again (`paging`).
 async fn post_group_messages_since(
     State(state): State<GroupMessageApi>,
     Json(request): Json<SinceRequest>,
@@ -533,37 +504,34 @@ async fn post_group_messages_since(
     let db_read_started = std::time::Instant::now();
     let result = spawn_blocking(move || {
         let rtx = state.tx_keyspace.read_tx();
-        let mut all: Vec<GroupMessageResponse> = Vec::new();
-        for (id_bytes, id_hex) in &ids {
-            let mut seen_tx_ids = HashSet::new();
-            let rows = state
-                .group_message_by_blinded_group_id_partition
-                .iter_by_blinded_group_id_from_block_time_rtx(&rtx, id_bytes, since)
-                .process_results(|iter| {
-                    iter.filter(|(key, _sender)| {
-                        key.block_time.get() > since && seen_tx_ids.insert(key.tx_id)
-                    })
-                    .map(|(key, sender_payload)| {
-                        build_message_row(&state, &rtx, &key, &sender_payload, id_hex)
-                    })
-                    .filter_map(Result::transpose)
-                    .take(limit)
-                    .collect::<Result<Vec<_>, _>>()
-                })
-                .flatten()?;
-            all.extend(rows);
-        }
-        // Merge to a single stream: oldest first by (blockTime, txId), then cap.
-        all.sort_by(|a, b| {
-            a.block_time
-                .cmp(&b.block_time)
-                .then_with(|| a.tx_id.cmp(&b.tx_id))
-        });
-        all.truncate(limit);
-        let latest_block_time = all.iter().map(|m| m.block_time).max().unwrap_or(since);
+        let read_from = since.saturating_sub(paging::LATE_ROW_MARGIN_MS);
+        let lanes = ids
+            .iter()
+            .enumerate()
+            .map(|(lane, (id_bytes, _))| {
+                let rows = state
+                    .group_message_by_blinded_group_id_partition
+                    .iter_by_blinded_group_id_from_block_time_rtx(&rtx, id_bytes, read_from)
+                    .map(move |row| row.map(|(key, sender)| (key, sender, lane)));
+                Box::new(rows) as Box<dyn Iterator<Item = anyhow::Result<SinceRow>> + '_>
+            })
+            .collect();
+        let merged = paging::merge_by_block_time(lanes, |(key, _, _): &SinceRow| key.block_time.get());
+        let reply = paging::since_rows(
+            merged,
+            since,
+            limit,
+            |(key, _, _): &SinceRow| key.block_time.get(),
+            |(key, _, _): &SinceRow| key.tx_id,
+            |(key, sender, lane): &SinceRow| {
+                build_message_row(&state, &rtx, key, sender, &ids[*lane].1)
+            },
+            // Oldest first by (blockTime, txId), as before.
+            |a, b| a.block_time.cmp(&b.block_time).then_with(|| a.tx_id.cmp(&b.tx_id)),
+        )?;
         Ok::<_, anyhow::Error>(SinceResponse {
-            messages: all,
-            latest_block_time,
+            messages: reply.rows,
+            latest_block_time: reply.latest_block_time,
         })
     })
     .await;

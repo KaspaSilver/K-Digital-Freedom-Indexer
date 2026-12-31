@@ -5,17 +5,66 @@ use crate::models::{
     GetThreadResponse, PaginatedUsersResponse, PostDetailsResponse, ServerPost, ServerReply,
     ServerUserPost,
 };
+use crate::snapshot::SnapshotCache;
 use serde_json;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::error as log_error;
+
+/// How long trending hashtags and the most-active ranking are served before they are computed
+/// again. Each is a GROUP BY over up to 30 days of rows that ran for every request; like /stats,
+/// nothing needs them fresher than this.
+const RANKING_CACHE_FOR: Duration = Duration::from_secs(30);
+
+/// Trending hashtags are computed once per window for the largest limit a request may ask, and
+/// cut to each request's own limit.
+const TRENDING_CACHE_ROWS: u32 = 100;
+
+/// The time windows of /get-trending-hashtags and /get-most-active-users, in milliseconds
+/// (block_time is stored in milliseconds).
+const TIME_WINDOWS: [(&str, u64); 5] = [
+    ("1h", 3_600_000),
+    ("6h", 21_600_000),
+    ("24h", 86_400_000),
+    ("7d", 604_800_000),
+    ("30d", 2_592_000_000),
+];
+
+fn window_millis(time_window: &str) -> Option<u64> {
+    TIME_WINDOWS.iter().find(|(w, _)| *w == time_window).map(|(_, ms)| *ms)
+}
+
+/// One cache per time window.
+type WindowCaches<T> = HashMap<&'static str, Arc<SnapshotCache<T>>>;
+
+fn window_caches<T: Clone + Send + 'static>() -> WindowCaches<T> {
+    TIME_WINDOWS.iter().map(|(w, _)| (*w, Arc::new(SnapshotCache::new(())))).collect()
+}
+
+/// A window's trending hashtags, as computed at `to_ms`.
+#[derive(Clone)]
+struct TrendingSnapshot {
+    from_ms: u64,
+    to_ms: u64,
+    hashtags: Arc<Vec<(String, u64)>>,
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 
 pub struct ApiHandlers {
     db: Arc<dyn DatabaseInterface>,
+    trending: WindowCaches<TrendingSnapshot>,
+    /// Per-sender content counts per window; the per-requester part (blocks, follows, cursors)
+    /// is still read for each request.
+    content_counts: WindowCaches<Arc<Vec<(Vec<u8>, i64)>>>,
 }
 
 impl ApiHandlers {
     pub fn new(db: Arc<dyn DatabaseInterface>) -> Self {
-        Self { db }
+        Self { db, trending: window_caches(), content_counts: window_caches() }
     }
 
     /// GET /get-posts with pagination
@@ -369,26 +418,30 @@ impl ApiHandlers {
         before: Option<String>,
         after: Option<String>,
     ) -> Result<String, String> {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        // Calculate time window in milliseconds (block_time is stored in milliseconds)
-        let window_millis = match time_window {
-            "1h" => 3_600_000_u64,
-            "6h" => 21_600_000_u64,
-            "24h" => 86_400_000_u64,
-            "7d" => 604_800_000_u64,
-            "30d" => 2_592_000_000_u64,
-            _ => {
-                return Err(self
-                    .create_error_response("Invalid time window parameter", "INVALID_PARAMETER"));
-            }
+        let (Some(window), Some(cache)) = (window_millis(time_window), self.content_counts.get(time_window))
+        else {
+            return Err(self.create_error_response("Invalid time window parameter", "INVALID_PARAMETER"));
         };
 
-        let to_time_millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let from_time_millis = to_time_millis.saturating_sub(window_millis);
+        let db = self.db.clone();
+        let counts = cache
+            .get(RANKING_CACHE_FOR, "most active users", move |_| {
+                Box::pin(async move {
+                    let to_time_millis = now_millis();
+                    let from_time_millis = to_time_millis.saturating_sub(window);
+                    db.get_content_counts(from_time_millis, to_time_millis)
+                        .await
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .await;
+        let Some(counts) = counts else {
+            return Err(self.create_error_response(
+                "Internal server error during database query",
+                "DATABASE_ERROR",
+            ));
+        };
 
         let options = QueryOptions {
             limit: Some(limit as u64),
@@ -399,7 +452,7 @@ impl ApiHandlers {
 
         let result = match self
             .db
-            .get_most_active_users(requester_pubkey, options, from_time_millis, to_time_millis)
+            .get_most_active_users(requester_pubkey, options, &counts)
             .await
         {
             Ok(result) => result,
@@ -1242,8 +1295,9 @@ impl ApiHandlers {
     ) -> Result<String, String> {
         self.validate_content_request(content_id, requester_pubkey)?;
 
+        // Only the 25 nearest parents are returned, so the walk stops there: each step is a
+        // full post lookup, and walking further only to drop the rest cost up to 200 of them.
         const MAX_ANCESTORS: usize = 25;
-        const MAX_WALK: usize = 200; // hard stop against a corrupt or cyclic chain
 
         let post = match self.db.get_content_by_id(content_id, requester_pubkey).await {
             Ok(Some((record, is_blocked))) => Self::content_to_server_post(record, is_blocked),
@@ -1254,39 +1308,21 @@ impl ApiHandlers {
             }
         };
 
-        // Walk upward, nearest parent first.
-        let mut ancestors: Vec<ServerPost> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        seen.insert(post.id.clone());
-        let mut next_parent = post.parent_post_id.clone();
-        let mut steps = 0usize;
-
-        while let Some(parent_id) = next_parent {
-            steps += 1;
-            if steps > MAX_WALK {
-                break;
-            }
-            // A parent we have already seen means a cycle; stop rather than loop.
-            if !seen.insert(parent_id.clone()) {
-                break;
-            }
-            match self.db.get_content_by_id(&parent_id, requester_pubkey).await {
-                Ok(Some((record, is_blocked))) => {
-                    let parent = Self::content_to_server_post(record, is_blocked);
-                    next_parent = parent.parent_post_id.clone();
-                    ancestors.push(parent);
-                }
+        let db = &self.db;
+        let mut ancestors = walk_ancestors(&post, MAX_ANCESTORS, |parent_id| async move {
+            match db.get_content_by_id(&parent_id, requester_pubkey).await {
+                Ok(Some((record, is_blocked))) => Some(Self::content_to_server_post(record, is_blocked)),
                 // A parent that is not indexed ends the chain honestly.
-                Ok(None) => break,
+                Ok(None) => None,
                 Err(err) => {
                     log_error!("Database error while walking thread parent {}: {}", parent_id, err);
-                    break;
+                    None
                 }
             }
-        }
+        })
+        .await;
 
-        // Keep the parents nearest the post, then present them root first.
-        ancestors.truncate(MAX_ANCESTORS);
+        // Present the parents root first.
         ancestors.reverse();
 
         let response = GetThreadResponse { ancestors, post };
@@ -2272,55 +2308,47 @@ impl ApiHandlers {
         limit: u32,
     ) -> Result<String, String> {
         use crate::models::{TrendingHashtag, TrendingHashtagsResponse};
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        // Calculate time window in milliseconds (block_time is stored in milliseconds)
-        let window_millis = match time_window {
-            "1h" => 3_600_000_u64,      // 1 hour = 3,600,000 ms
-            "6h" => 21_600_000_u64,     // 6 hours = 21,600,000 ms
-            "24h" => 86_400_000_u64,    // 24 hours = 86,400,000 ms
-            "7d" => 604_800_000_u64,    // 7 days = 604,800,000 ms
-            "30d" => 2_592_000_000_u64, // 30 days = 2,592,000,000 ms
-            _ => {
-                return Err(self
-                    .create_error_response("Invalid time window parameter", "INVALID_PARAMETER"));
-            }
+        let (Some(window), Some(cache)) = (window_millis(time_window), self.trending.get(time_window))
+        else {
+            return Err(self.create_error_response("Invalid time window parameter", "INVALID_PARAMETER"));
         };
 
-        // Get current Unix timestamp in milliseconds
-        let to_time_millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let from_time_millis = to_time_millis.saturating_sub(window_millis);
+        // The window's top hashtags (using milliseconds for block_time comparison), cached.
+        let db = self.db.clone();
+        let snapshot = cache
+            .get(RANKING_CACHE_FOR, "trending hashtags", move |_| {
+                Box::pin(async move {
+                    let to_ms = now_millis();
+                    let from_ms = to_ms.saturating_sub(window);
+                    let hashtags = db
+                        .get_trending_hashtags(from_ms, to_ms, TRENDING_CACHE_ROWS)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(TrendingSnapshot { from_ms, to_ms, hashtags: Arc::new(hashtags) })
+                })
+            })
+            .await;
+        let Some(snapshot) = snapshot else {
+            return Err(self.create_error_response(
+                "Internal server error during database query",
+                "DATABASE_ERROR",
+            ));
+        };
 
         // Convert to seconds for the response (API returns seconds in fromTime/toTime)
-        let to_time = to_time_millis / 1000;
-        let from_time = from_time_millis / 1000;
-
-        // Query database for trending hashtags (using milliseconds for block_time comparison)
-        let trending_hashtags = match self
-            .db
-            .get_trending_hashtags(from_time_millis, to_time_millis, limit)
-            .await
-        {
-            Ok(hashtags) => hashtags,
-            Err(err) => {
-                log_error!("Database error while querying trending hashtags: {}", err);
-                return Err(self.create_error_response(
-                    "Internal server error during database query",
-                    "DATABASE_ERROR",
-                ));
-            }
-        };
+        let to_time = snapshot.to_ms / 1000;
+        let from_time = snapshot.from_ms / 1000;
 
         // Add rank to each hashtag
-        let hashtags_with_rank: Vec<TrendingHashtag> = trending_hashtags
-            .into_iter()
+        let hashtags_with_rank: Vec<TrendingHashtag> = snapshot
+            .hashtags
+            .iter()
+            .take(limit as usize)
             .enumerate()
             .map(|(index, (hashtag, usage_count))| TrendingHashtag {
-                hashtag,
-                usage_count,
+                hashtag: hashtag.clone(),
+                usage_count: *usage_count,
                 rank: (index + 1) as u32,
             })
             .collect();
@@ -2342,5 +2370,104 @@ impl ApiHandlers {
                 ))
             }
         }
+    }
+}
+
+/// The parents of `post`, nearest first, fetched one level at a time via `parentPostId` and
+/// stopping after `max` of them, at a parent that `fetch` can't find, or at a cycle (a parent
+/// already seen).
+async fn walk_ancestors<F, Fut>(post: &ServerPost, max: usize, mut fetch: F) -> Vec<ServerPost>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Option<ServerPost>>,
+{
+    let mut ancestors: Vec<ServerPost> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(post.id.clone());
+    let mut next_parent = post.parent_post_id.clone();
+    while let Some(parent_id) = next_parent {
+        if ancestors.len() >= max || !seen.insert(parent_id.clone()) {
+            break;
+        }
+        let Some(parent) = fetch(parent_id).await else { break };
+        next_parent = parent.parent_post_id.clone();
+        ancestors.push(parent);
+    }
+    ancestors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(id: &str, parent: Option<&str>) -> ServerPost {
+        ServerPost {
+            id: id.to_string(),
+            user_public_key: String::new(),
+            post_content: String::new(),
+            signature: String::new(),
+            timestamp: 0,
+            replies_count: 0,
+            quotes_count: 0,
+            up_votes_count: 0,
+            down_votes_count: 0,
+            reposts_count: 0,
+            parent_post_id: parent.map(str::to_string),
+            mentioned_pubkeys: Vec::new(),
+            is_upvoted: None,
+            is_downvoted: None,
+            user_nickname: None,
+            user_profile_image: None,
+            blocked_user: None,
+            content_type: None,
+            is_quote: false,
+            quote: None,
+            edited_at: None,
+            tips_count: 0,
+            poll: None,
+        }
+    }
+
+    /// Walk a chain where post n's parent is n-1, down to post 0, counting lookups.
+    async fn walk(from: usize, max: usize, cycle_at: Option<usize>) -> (Vec<String>, usize) {
+        let lookups = std::cell::Cell::new(0);
+        let parent_of = |n: usize| -> Option<String> {
+            match (n, cycle_at) {
+                (0, _) => None,
+                (n, Some(c)) if n == c => Some(format!("{from}")),
+                (n, _) => Some(format!("{}", n - 1)),
+            }
+        };
+        let start = post(&from.to_string(), parent_of(from).as_deref());
+        let found = walk_ancestors(&start, max, |id| {
+            lookups.set(lookups.get() + 1);
+            let n: usize = id.parse().unwrap();
+            let parent = parent_of(n);
+            async move { Some(post(&id, parent.as_deref())) }
+        })
+        .await;
+        (found.into_iter().map(|p| p.id).collect(), lookups.get())
+    }
+
+    #[tokio::test]
+    async fn the_thread_walk_stops_at_the_ancestors_it_returns() {
+        // 200 parents: 25 are returned, nearest first, and only 25 are looked up.
+        let (ids, lookups) = walk(200, 25, None).await;
+        assert_eq!(ids.len(), 25);
+        assert_eq!((ids[0].as_str(), ids[24].as_str()), ("199", "175"));
+        assert_eq!(lookups, 25);
+        // A short chain ends at its root.
+        let (ids, lookups) = walk(3, 25, None).await;
+        assert_eq!((ids, lookups), (vec!["2".to_string(), "1".to_string(), "0".to_string()], 3));
+        // A cycle back to the post ends the walk.
+        let (ids, _) = walk(5, 25, Some(3)).await;
+        assert_eq!(ids, ["4", "3"]);
+    }
+
+    #[test]
+    fn every_time_window_has_a_length() {
+        assert_eq!(window_millis("24h"), Some(86_400_000));
+        assert_eq!(window_millis("30d"), Some(2_592_000_000));
+        assert_eq!(window_millis("2d"), None);
     }
 }

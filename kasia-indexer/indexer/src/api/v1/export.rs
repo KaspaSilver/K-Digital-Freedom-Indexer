@@ -48,6 +48,11 @@ pub const EXPORT_PARTITIONS: &[&str] = &[
     "primary_address_to_device",
 ];
 
+/// Not exported, but wiped by purge-all with the partitions above: which tx made each group
+/// sender binding (`group_sender_binding_tx`). A binding imported without it is simply never
+/// undone by a reorg, the same as a binding made before that partition existed.
+const PURGE_ONLY_PARTITIONS: &[&str] = &["group_sender_binding_tx"];
+
 #[derive(Clone)]
 pub struct ExportApi {
     tx_keyspace: TxKeyspace,
@@ -323,7 +328,7 @@ pub async fn purge_all(State(state): State<ExportApi>) -> impl IntoResponse {
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
         clear_pending_senders(&state.tx_keyspace)?;
         let mut removed = 0usize;
-        for name in EXPORT_PARTITIONS {
+        for name in EXPORT_PARTITIONS.iter().chain(PURGE_ONLY_PARTITIONS) {
             let part = state
                 .tx_keyspace
                 .open_partition(name, PartitionCreateOptions::default())?;
@@ -370,6 +375,8 @@ fn clear_pending_senders(ks: &TxKeyspace) -> anyhow::Result<()> {
     let acceptance = TxIDToAcceptancePartition::new(ks)?;
     let pending = PendingSenderResolutionPartition::new(ks)?;
     let alt = ks.open_partition("tx_alt_receiver", PartitionCreateOptions::default())?;
+    // Senders held from a parent's output 0 until acceptance: they wait on a sender too.
+    let deferred = ks.open_partition("tx_deferred_sender", PartitionCreateOptions::default())?;
     loop {
         let with_entries = acceptance.keys_with_entries().collect::<anyhow::Result<Vec<_>>>()?;
         let pending_keys = pending
@@ -380,6 +387,10 @@ fn clear_pending_senders(ks: &TxKeyspace) -> anyhow::Result<()> {
             let rtx = ks.read_tx();
             rtx.keys(&alt).map(|k| k.map(|k| k.to_vec())).collect::<Result<_, _>>()?
         };
+        let deferred_keys: Vec<Vec<u8>> = {
+            let rtx = ks.read_tx();
+            rtx.keys(&deferred).map(|k| k.map(|k| k.to_vec())).collect::<Result<_, _>>()?
+        };
         let mut wtx = ks.write_tx()?;
         for key in &with_entries {
             acceptance.take_entries_wtx(&mut wtx, key)?;
@@ -389,6 +400,9 @@ fn clear_pending_senders(ks: &TxKeyspace) -> anyhow::Result<()> {
         }
         for key in alt_keys {
             wtx.remove(&alt, key);
+        }
+        for key in deferred_keys {
+            wtx.remove(&deferred, key);
         }
         if wtx.commit()?.is_ok() {
             tracing::info!(

@@ -79,6 +79,15 @@ const MAX_FCM_TOKEN_LEN: usize = 4096;
 pub const GROUP_V1_CAPABILITY: &str = "group_v1";
 pub const PUSH_REGISTRY_COMMAND_CAPACITY: usize = 256;
 const MAX_PUSH_FANOUT: usize = 512;
+/// At most this many device registrations are stored (env `KACHAT_PUSH_MAX_REGISTRATIONS`
+/// overrides it). The per-token rate limit gives every new random token a fresh allowance, so
+/// without a ceiling a script could fill the disk and the in-memory indexes. Stored devices keep
+/// registering and updating past it; only a new token is refused.
+const DEFAULT_MAX_REGISTRATIONS: usize = 200_000;
+/// A PushKit VoIP token is 32 bytes today; anything that is not even-length hex within these
+/// bounds is not stored (it goes into the APNs request path).
+const MIN_VOIP_TOKEN_HEX_LEN: usize = 64;
+const MAX_VOIP_TOKEN_HEX_LEN: usize = 200;
 const APNS_SEND_CONCURRENCY: usize = 16;
 const FCM_SEND_CONCURRENCY: usize = 16;
 const WEB_SEND_CONCURRENCY: usize = 16;
@@ -148,6 +157,10 @@ pub struct PushRegistry {
     /// Room, KaPost, name, call and inbox pushes: each key to its devices. Kept like
     /// `watch_only_index`, so those pushes read only the matching devices' registrations.
     routing_index: RoutingIndex,
+    /// How many registrations are stored: counted once at startup, then kept by
+    /// register/update/unregister. Checked against `max_registrations` for a new token.
+    device_count: usize,
+    max_registrations: usize,
 }
 
 impl PushRegistry {
@@ -176,6 +189,12 @@ impl PushRegistry {
             gift_request_index: GiftIndex::request_pots(),
             vault_index: GiftIndex::vaults(),
             routing_index: RoutingIndex::default(),
+            device_count: 0,
+            max_registrations: std::env::var("KACHAT_PUSH_MAX_REGISTRATIONS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|max| *max > 0)
+                .unwrap_or(DEFAULT_MAX_REGISTRATIONS),
         };
         // The same mode the API authenticates with (main.rs reads it from the same config).
         let legacy = crate::config::get_indexer_config()
@@ -319,6 +338,7 @@ impl PushRegistry {
         }
 
         let existing = self.get_registration(&token)?;
+        self.check_room_for_new_device(existing.is_some())?;
         // Keep the stored value when the request omits these (don't clobber on a partial update).
         let normalized_apns_environment = requested_apns_environment
             .or_else(|| existing.as_ref().and_then(|reg| reg.apns_environment.clone()));
@@ -599,6 +619,7 @@ impl PushRegistry {
                 self.update_capabilities(&token, normalized_capabilities);
                 if !had_existing {
                     self.metrics.increment_push_registered_devices(1);
+                    self.device_count += 1;
                 }
                 // Address Activity: keep the watch-only index (and the block processor's gate)
                 // in step with this device.
@@ -683,6 +704,7 @@ impl PushRegistry {
         }
 
         let existing = self.get_registration(&token)?;
+        self.check_room_for_new_device(existing.is_some())?;
         // Keep the stored value when the request omits these (don't clobber on a partial update).
         let normalized_apns_environment = requested_apns_environment
             .or_else(|| existing.as_ref().and_then(|reg| reg.apns_environment.clone()));
@@ -961,6 +983,7 @@ impl PushRegistry {
                 self.update_capabilities(&token, normalized_capabilities);
                 if !had_existing {
                     self.metrics.increment_push_registered_devices(1);
+                    self.device_count += 1;
                 }
                 // Address Activity: keep the watch-only index (and the block processor's gate)
                 // in step with this device.
@@ -1030,6 +1053,7 @@ impl PushRegistry {
                 self.clear_capabilities(&token);
                 if had_existing {
                     self.metrics.decrement_push_registered_devices(1);
+                    self.device_count = self.device_count.saturating_sub(1);
                 }
                 // Address Activity: dropping a device that watched addresses shrinks the global set.
                 self.refresh_watch_only(&token, None);
@@ -1159,20 +1183,31 @@ impl PushRegistry {
 
     /// KaChat fork: devices to push a broadcast to — those watching `channel` with the bell on,
     /// minus the sender's own device(s) and any device that hid this sender in that channel.
-    /// Reads only the registrations of the devices watching the channel.
-    pub fn tokens_for_broadcast(
+    /// Reads only the registrations of the devices watching the channel, and cuts them to
+    /// MAX_PUSH_FANOUT (`cut_fanout` on `cap_key`) before any registration is read: a room with
+    /// thousands of bells costs at most that many reads. The sender's own devices are known from
+    /// memory and dropped before the cut; a device that hid the sender is dropped after it, so
+    /// such a push may reach a few fewer than the cap.
+    fn tokens_for_broadcast_capped(
         &self,
         channel: &str,
         sender_address: &str,
+        cap_key: &str,
     ) -> anyhow::Result<Vec<String>> {
         let channel = channel.trim().to_lowercase();
+        let mut candidates: Vec<String> =
+            RoutingIndex::sorted(self.routing_index.by_channel.get(&channel))
+                .into_iter()
+                // Skip the sender's own device (matched by its authenticated primary address).
+                .filter(|token| !self.routing_index.has_primary(token, sender_address))
+                .collect();
+        cut_fanout(&mut candidates, cap_key);
         let rtx = self.tx_keyspace.read_tx();
         let mut tokens = Vec::new();
-        for token in RoutingIndex::sorted(self.routing_index.by_channel.get(&channel)) {
+        for token in candidates {
             let Some(reg) = self.room_view(&rtx, &token)? else {
                 continue;
             };
-            // Skip the sender's own device (matched by its authenticated primary address).
             if reg.primary_address.as_deref() == Some(sender_address) {
                 continue;
             }
@@ -1192,12 +1227,23 @@ impl PushRegistry {
     /// Room @mentions (ROOM_MENTION_PUSHES.md): the devices registered under one of the
     /// `addresses` (their primary address), whatever their bells, minus the sender's own and any
     /// device that hid the sender in any room.
+    /// Uncut, for the tests; a push uses the cut form.
+    #[cfg(test)]
     pub fn tokens_for_room_mention(
         &self,
         addresses: &[String],
         sender_address: &str,
     ) -> anyhow::Result<Vec<String>> {
-        let rtx = self.tx_keyspace.read_tx();
+        self.tokens_for_room_mention_capped(addresses, sender_address, "")
+    }
+
+    /// `tokens_for_room_mention`, cut to MAX_PUSH_FANOUT before any registration is read.
+    fn tokens_for_room_mention_capped(
+        &self,
+        addresses: &[String],
+        sender_address: &str,
+        cap_key: &str,
+    ) -> anyhow::Result<Vec<String>> {
         let mut candidates: Vec<String> = addresses
             .iter()
             .filter(|address| address.as_str() != sender_address)
@@ -1205,6 +1251,8 @@ impl PushRegistry {
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
+        cut_fanout(&mut candidates, cap_key);
+        let rtx = self.tx_keyspace.read_tx();
         let mut tokens = Vec::new();
         for token in candidates {
             let Some(reg) = self.room_view(&rtx, &token)? else {
@@ -1234,6 +1282,18 @@ impl PushRegistry {
             .and_then(|value| serde_json::from_slice::<RoomPushView>(value.as_ref()).ok()))
     }
 
+    /// The fields of one stored registration a KaPost push reads.
+    fn kaposts_view(
+        &self,
+        rtx: &fjall::ReadTransaction,
+        token: &str,
+    ) -> anyhow::Result<Option<KaPostsMatchView>> {
+        Ok(self
+            .device_partition
+            .get_rtx(rtx, token.as_bytes())?
+            .and_then(|value| serde_json::from_slice::<KaPostsMatchView>(value.as_ref()).ok()))
+    }
+
     /// One stored registration, read in `rtx`. None when missing or unreadable.
     fn registration_rtx(
         &self,
@@ -1248,44 +1308,86 @@ impl PushRegistry {
 
     /// KaChat fork: devices to push a KaPosts action to — those registered with `target_pubkey`,
     /// skipping any device registered as the actor (no self-pings).
+    /// Uncut, for the tests; a push uses the cut form.
+    #[cfg(test)]
     pub fn tokens_for_kaposts(
         &self,
         target_pubkey: &str,
         actor_pubkey: &str,
     ) -> anyhow::Result<Vec<String>> {
+        Ok(self.match_kaposts(target_pubkey, actor_pubkey, None, "")?.tokens)
+    }
+
+    /// `tokens_for_kaposts`, then the per-kind switches for `action` (a device that stored no
+    /// switches takes everything), in the same read. Cut to MAX_PUSH_FANOUT before any
+    /// registration is read.
+    fn match_kaposts(
+        &self,
+        target_pubkey: &str,
+        actor_pubkey: &str,
+        action: Option<&str>,
+        cap_key: &str,
+    ) -> anyhow::Result<KaPostsMatch> {
         // Match on the x-only key: a KaPosts target can arrive as `02+x` (address-derived, e.g.
         // an @mention) while the device registered its real `03+x` key — same person.
         let target = kaposts_xonly(target_pubkey);
         let actor = kaposts_xonly(actor_pubkey);
         if target == actor {
-            return Ok(Vec::new());
+            return Ok(KaPostsMatch::default());
         }
+        let mut candidates = RoutingIndex::sorted(self.routing_index.by_kaposts.get(&target));
+        cut_fanout(&mut candidates, cap_key);
         let rtx = self.tx_keyspace.read_tx();
-        let mut tokens = Vec::new();
-        for token in RoutingIndex::sorted(self.routing_index.by_kaposts.get(&target)) {
-            let Some(reg) = self.registration_rtx(&rtx, &token)? else {
+        let mut found = KaPostsMatch::default();
+        for token in candidates {
+            let Some(reg) = self.kaposts_view(&rtx, &token)? else {
                 continue;
             };
             // No push from someone this device's owner blocked (KAPOSTS_AUDIT_SERVER_SIDE.md §3).
-            if !reg.kaposts_blocked_pubkeys.contains(&actor) {
-                tokens.push(reg.device_token);
+            if reg.kaposts_blocked_pubkeys.contains(&actor) {
+                continue;
+            }
+            found.matched += 1;
+            let wanted = action.is_none_or(|action| {
+                reg.kaposts_notify.is_none_or(|notify| notify.allows(action))
+            });
+            if wanted {
+                found.tokens.push(reg.device_token);
             }
         }
-        Ok(tokens)
+        Ok(found)
     }
 
     /// KaChat fork (PUSH_EXTENSIONS.md §3a): devices to push a new top-level post by `author_pubkey`
     /// to — those whose `kaposts_watch_authors` holds the author, skipping the author's own devices
     /// (registered with `kaposts_pubkey` = the author). Both compared on the x-only key.
+    /// Uncut, for the tests; a push uses the cut form.
+    #[cfg(test)]
     pub fn tokens_for_kaposts_watchers(&self, author_pubkey: &str) -> anyhow::Result<Vec<String>> {
+        self.tokens_for_kaposts_watchers_capped(author_pubkey, "")
+    }
+
+    /// `tokens_for_kaposts_watchers`, cut to MAX_PUSH_FANOUT before any registration is read.
+    /// The author's own devices are known from memory and dropped before the cut.
+    fn tokens_for_kaposts_watchers_capped(
+        &self,
+        author_pubkey: &str,
+        cap_key: &str,
+    ) -> anyhow::Result<Vec<String>> {
         let author = kaposts_xonly(author_pubkey);
         if author.is_empty() {
             return Ok(Vec::new());
         }
+        let mut candidates: Vec<String> =
+            RoutingIndex::sorted(self.routing_index.by_watch_author.get(&author))
+                .into_iter()
+                .filter(|token| !self.routing_index.has_kaposts_key(token, &author))
+                .collect();
+        cut_fanout(&mut candidates, cap_key);
         let rtx = self.tx_keyspace.read_tx();
         let mut tokens = Vec::new();
-        for token in RoutingIndex::sorted(self.routing_index.by_watch_author.get(&author)) {
-            let Some(reg) = self.registration_rtx(&rtx, &token)? else {
+        for token in candidates {
+            let Some(reg) = self.kaposts_view(&rtx, &token)? else {
                 continue;
             };
             if reg.kaposts_pubkey.as_deref().map(kaposts_xonly).as_deref() == Some(author.as_str()) {
@@ -1306,9 +1408,12 @@ impl PushRegistry {
         let mut pots = GiftIndex::request_pots();
         let mut vaults = GiftIndex::vaults();
         let mut routing = RoutingIndex::default();
+        let mut device_count = 0;
         let rtx = self.tx_keyspace.read_tx();
         for entry in self.device_partition.iter_values_rtx(&rtx) {
             let Ok(value) = entry else { continue };
+            // Counted even when unreadable: it still takes its room on disk.
+            device_count += 1;
             let Ok(reg) = serde_json::from_slice::<DeviceRegistration>(value.as_ref()) else {
                 continue;
             };
@@ -1327,6 +1432,26 @@ impl PushRegistry {
         self.gift_request_index = pots;
         self.vault_index = vaults;
         self.routing_index = routing;
+        self.device_count = device_count;
+        if device_count >= self.max_registrations {
+            warn!(
+                "[PushRegistry] {device_count} registrations stored, at the limit of {}: new devices are refused",
+                self.max_registrations
+            );
+        }
+    }
+
+    /// A new token is refused once `max_registrations` are stored. A stored one always passes,
+    /// so every existing device keeps working.
+    fn check_room_for_new_device(&self, already_stored: bool) -> anyhow::Result<()> {
+        if !already_stored && self.device_count >= self.max_registrations {
+            warn!(
+                "[PushRegistry] refused a new device: {} registrations stored, the limit",
+                self.device_count
+            );
+            anyhow::bail!("push registry is full: no new device can be registered now, try again later");
+        }
+        Ok(())
     }
 
     /// Address Activity: hand the block processor's global gate the union of every device's
@@ -1341,10 +1466,12 @@ impl PushRegistry {
     }
 
     /// Address Activity: after a registration was stored or removed, updates its index entry and
-    /// republishes the global sets only if an address entered or left them.
+    /// tells the block processor only which addresses entered or left the global sets, as the
+    /// gift index does: no copy of every watched address, and no delay.
     fn refresh_watch_only(&mut self, token: &str, registration: Option<&DeviceRegistration>) {
-        if self.watch_only_index.set(token, registration) {
-            self.watch_only_index.publish();
+        let change = self.watch_only_index.set(token, registration);
+        if !change.is_empty() {
+            change.apply();
         }
         let gifts = self.gift_index.set(token, registration);
         self.gift_index.apply(gifts);
@@ -1501,143 +1628,45 @@ impl PushRegistry {
         result
     }
 
-    /// Resolve the registered platform for each token (skipping any that are no longer
-    /// registered). Used by the dispatcher to route each token to APNs vs FCM.
-    fn platforms_for_tokens(&self, tokens: &[String]) -> anyhow::Result<HashMap<String, String>> {
-        let mut map = HashMap::with_capacity(tokens.len());
-        for token in tokens {
-            if let Some(registration) = self.get_registration(token)? {
-                map.insert(token.clone(), registration.platform);
-            }
-        }
-        Ok(map)
+    /// Whether a registration is stored for `token` (already normalized). Reads the key only.
+    fn is_registered(&self, token: &str) -> anyhow::Result<bool> {
+        let rtx = self.tx_keyspace.read_tx();
+        Ok(self.device_partition.get_rtx(&rtx, token.as_bytes())?.is_some())
     }
 
-    /// Resolve each token's own (primary) address. Used to drop a device from a push when its own
-    /// wallet is the message sender (a user's own message must not ping their other devices).
-    fn primary_addresses_for_tokens(
+    /// What one push needs from each of `tokens`' registrations, read once per event
+    /// (docs/AUDIT_2026-12-31.md #4). Each registration used to be fetched and decoded again by
+    /// seven helpers in a row on this one thread, and a registration can carry long lists none of
+    /// them needs. Only the fields below are decoded; the quiet lists only when `quiet` asks for
+    /// them, as `(sender, include_silent)`. A token that is gone or unreadable is left out.
+    fn delivery_views(
         &self,
         tokens: &[String],
-    ) -> anyhow::Result<HashMap<String, String>> {
-        let mut map = HashMap::with_capacity(tokens.len());
+        quiet: Option<(&str, bool)>,
+    ) -> anyhow::Result<HashMap<String, DeliveryView>> {
+        self.metrics.increment_db_read_ops_total(1);
+        let db_read_started = Instant::now();
+        let rtx = self.tx_keyspace.read_tx();
+        let mut views = HashMap::with_capacity(tokens.len());
         for token in tokens {
-            if let Some(registration) = self.get_registration(token)?
-                && let Some(primary) = registration.primary_address
-            {
-                map.insert(token.clone(), primary);
+            if views.contains_key(token) {
+                continue;
             }
+            let Some(value) = self.device_partition.get_rtx(&rtx, token.as_bytes())? else {
+                continue;
+            };
+            let Ok(fields) = serde_json::from_slice::<StoredDeliveryFields>(value.as_ref()) else {
+                continue;
+            };
+            let keeps_sender_quiet = quiet.is_some_and(|(sender, include_silent)| {
+                serde_json::from_slice::<StoredQuietLists>(value.as_ref())
+                    .is_ok_and(|lists| lists.keep_quiet(sender, include_silent))
+            });
+            views.insert(token.clone(), DeliveryView::from_stored(fields, keeps_sender_quiet));
         }
-        Ok(map)
-    }
-
-    /// The tokens whose device keeps `sender` quiet (SILENT_SENDERS.md): it is on their
-    /// `blocked_senders`, or with `include_silent` on their `silent_senders` too.
-    fn quiet_tokens_for_sender(
-        &self,
-        tokens: &[String],
-        sender: &str,
-        include_silent: bool,
-    ) -> anyhow::Result<HashSet<String>> {
-        let mut quiet = HashSet::new();
-        for token in tokens {
-            if let Some(registration) = self.get_registration(token)?
-                && keeps_sender_quiet(&registration, sender, include_silent)
-            {
-                quiet.insert(token.clone());
-            }
-        }
-        Ok(quiet)
-    }
-
-    /// Each token's KaPosts per-type toggle prefs, skipping tokens that stored none (they default
-    /// to all-enabled). Used to filter KaPosts pushes by action kind.
-    fn kaposts_notify_for_tokens(
-        &self,
-        tokens: &[String],
-    ) -> anyhow::Result<HashMap<String, KaPostsNotify>> {
-        let mut map = HashMap::with_capacity(tokens.len());
-        for token in tokens {
-            if let Some(registration) = self.get_registration(token)?
-                && let Some(pref) = registration.kaposts_notify
-            {
-                map.insert(token.clone(), pref);
-            }
-        }
-        Ok(map)
-    }
-
-    /// Each token's stored APNs environment ("sandbox"/"production"), or `None` when unknown. Used
-    /// by the dispatcher to route each APNs push to the right host (and to skip the host-fallback
-    /// probe for devices whose environment is already known).
-    fn apns_topics_for_tokens(&self, tokens: &[String]) -> anyhow::Result<HashMap<String, Option<String>>> {
-        let mut map = HashMap::with_capacity(tokens.len());
-        for token in tokens {
-            if let Some(registration) = self.get_registration(token)? {
-                map.insert(token.clone(), registration.apns_topic);
-            }
-        }
-        Ok(map)
-    }
-
-    /// The tokens registered by K (`app` = "k").
-    fn k_tokens(&self, tokens: &[String]) -> anyhow::Result<HashSet<String>> {
-        let mut k = HashSet::new();
-        for token in tokens {
-            if self.get_registration(token)?.and_then(|registration| registration.app).as_deref() == Some(K_APP) {
-                k.insert(token.clone());
-            }
-        }
-        Ok(k)
-    }
-
-    /// The tokens whose owner turned sound off (`notify_sound` = false).
-    fn silent_tokens(&self, tokens: &[String]) -> anyhow::Result<HashSet<String>> {
-        let mut silent = HashSet::new();
-        for token in tokens {
-            if self.get_registration(token)?.and_then(|registration| registration.notify_sound) == Some(false) {
-                silent.insert(token.clone());
-            }
-        }
-        Ok(silent)
-    }
-
-    fn android_channels_for_tokens(&self, tokens: &[String]) -> anyhow::Result<HashMap<String, String>> {
-        let mut map = HashMap::new();
-        for token in tokens {
-            if let Some(channel) = self
-                .get_registration(token)?
-                .and_then(|registration| registration.android_channel_id)
-            {
-                map.insert(token.clone(), channel);
-            }
-        }
-        Ok(map)
-    }
-
-    fn web_push_for_tokens(
-        &self,
-        tokens: &[String],
-    ) -> anyhow::Result<HashMap<String, Option<WebPushSubscription>>> {
-        let mut map = HashMap::with_capacity(tokens.len());
-        for token in tokens {
-            if let Some(registration) = self.get_registration(token)? {
-                map.insert(token.clone(), registration.web_push);
-            }
-        }
-        Ok(map)
-    }
-
-    fn apns_environment_for_tokens(
-        &self,
-        tokens: &[String],
-    ) -> anyhow::Result<HashMap<String, Option<String>>> {
-        let mut map = HashMap::with_capacity(tokens.len());
-        for token in tokens {
-            if let Some(registration) = self.get_registration(token)? {
-                map.insert(token.clone(), registration.apns_environment);
-            }
-        }
-        Ok(map)
+        self.metrics
+            .increment_db_read_time_ms_total(elapsed_ms_u64(db_read_started));
+        Ok(views)
     }
 
     /// Persist a discovered APNs environment onto a device record (read-modify-write of the JSON
@@ -1676,10 +1705,15 @@ impl PushRegistry {
     }
 
     /// VoIP: every device registered under primary `address` that carries a VoIP token, as
-    /// `(device_token, voip_token, apns_environment)`. `address` must be canonical bech32.
+    /// `(device_token, voip_token, apns_environment)`, minus any device that blocked `caller`
+    /// (SILENT_SENDERS.md: PushKit must show every ring it gets as a call, so a ring from someone
+    /// blocked can't be hidden on the phone). `address` must be canonical bech32. A stored token
+    /// that is not plain hex (stored before it was checked) is skipped: it goes into the APNs
+    /// request path.
     fn voip_tokens_for_primary_address(
         &self,
         address: &str,
+        caller: &str,
     ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
         let rtx = self.tx_keyspace.read_tx();
         let mut out = Vec::new();
@@ -1687,7 +1721,10 @@ impl PushRegistry {
             let Some(reg) = self.registration_rtx(&rtx, &token)? else {
                 continue;
             };
-            let Some(voip_token) = reg.voip_token.clone() else {
+            if keeps_sender_quiet(&reg, caller, false) {
+                continue;
+            }
+            let Some(voip_token) = reg.voip_token.as_deref().and_then(valid_voip_token) else {
                 continue;
             };
             out.push((reg.device_token, voip_token, reg.apns_environment));
@@ -1806,13 +1843,19 @@ impl PushRegistry {
         self.metrics.clone()
     }
 
+    /// Fills the alias, primary and capability caches of one device (the first chat push after a
+    /// restart). Decodes only those three fields, not the whole registration.
     fn hydrate_filter_caches(&mut self, token: &str) {
-        let Ok(Some(registration)) = self.get_registration(token) else {
+        let rtx = self.tx_keyspace.read_tx();
+        let Ok(Some(value)) = self.device_partition.get_rtx(&rtx, token.as_bytes()) else {
             return;
         };
-        self.update_aliases(token, registration.aliases);
-        self.update_primary_address(token, registration.primary_address);
-        self.update_capabilities(token, registration.capabilities);
+        let Ok(fields) = serde_json::from_slice::<StoredFilterFields>(value.as_ref()) else {
+            return;
+        };
+        self.update_aliases(token, fields.aliases);
+        self.update_primary_address(token, fields.primary_address);
+        self.update_capabilities(token, fields.capabilities);
     }
 
     fn matching_tokens(
@@ -1889,8 +1932,8 @@ struct WatchOnlyDevice {
 
 impl WatchOnlyIndex {
     /// Replaces one device's entry with what `registration` watches (`None` or no watch-only
-    /// address = drops it). Returns true when either global set gained or lost an address.
-    fn set(&mut self, token: &str, registration: Option<&DeviceRegistration>) -> bool {
+    /// address = drops it). Returns which addresses either global set gained or lost.
+    fn set(&mut self, token: &str, registration: Option<&DeviceRegistration>) -> WatchOnlyChange {
         let new = registration
             .filter(|reg| !reg.watch_only_addresses.is_empty())
             .map(|reg| WatchOnlyDevice {
@@ -1902,7 +1945,7 @@ impl WatchOnlyIndex {
                 own: own_addresses(reg),
             });
         let old = self.devices.remove(token);
-        let mut changed = false;
+        let mut change = WatchOnlyChange::default();
         for own in [false, true] {
             let map = if own { &mut self.by_own_address } else { &mut self.by_address };
             let side = |device: Option<&WatchOnlyDevice>| -> HashSet<AddressPayload> {
@@ -1914,25 +1957,32 @@ impl WatchOnlyIndex {
                     .collect()
             };
             let (before, after) = (side(old.as_ref()), side(new.as_ref()));
+            let (added, removed) = if own {
+                (&mut change.own_added, &mut change.own_removed)
+            } else {
+                (&mut change.watch_added, &mut change.watch_removed)
+            };
             for address in before.difference(&after) {
                 if let Some(tokens) = map.get_mut(address) {
                     tokens.remove(token);
                     if tokens.is_empty() {
                         map.remove(address);
-                        changed = true;
+                        removed.push(*address);
                     }
                 }
             }
             for address in after.difference(&before) {
                 let tokens = map.entry(*address).or_default();
-                changed |= tokens.is_empty();
+                if tokens.is_empty() {
+                    added.push(*address);
+                }
                 tokens.insert(token.to_string());
             }
         }
         if let Some(device) = new {
             self.devices.insert(token.to_string(), device);
         }
-        changed
+        change
     }
 
     /// The devices watching `address`, minus those for which one of `senders` is their own.
@@ -1959,6 +2009,34 @@ impl WatchOnlyIndex {
     fn publish(&self) {
         indexer_actors::set_watch_only_addresses(self.by_address.keys().copied().collect());
         indexer_actors::set_self_send_addresses(self.by_own_address.keys().copied().collect());
+    }
+}
+
+/// What one registration change did to the block processor's two watch-only sets.
+#[derive(Default, Debug)]
+struct WatchOnlyChange {
+    watch_added: Vec<AddressPayload>,
+    watch_removed: Vec<AddressPayload>,
+    own_added: Vec<AddressPayload>,
+    own_removed: Vec<AddressPayload>,
+}
+
+impl WatchOnlyChange {
+    fn is_empty(&self) -> bool {
+        self.watch_added.is_empty()
+            && self.watch_removed.is_empty()
+            && self.own_added.is_empty()
+            && self.own_removed.is_empty()
+    }
+
+    /// Hands just these additions and removals to the block processor.
+    fn apply(&self) {
+        if !self.watch_added.is_empty() || !self.watch_removed.is_empty() {
+            indexer_actors::change_watch_only_addresses(&self.watch_added, &self.watch_removed);
+        }
+        if !self.own_added.is_empty() || !self.own_removed.is_empty() {
+            indexer_actors::change_self_send_addresses(&self.own_added, &self.own_removed);
+        }
     }
 }
 
@@ -2147,6 +2225,20 @@ impl RoutingIndex {
         }
     }
 
+    /// Whether `token`'s primary address is `address`.
+    fn has_primary(&self, token: &str, address: &str) -> bool {
+        self.devices
+            .get(token)
+            .is_some_and(|keys| keys.primary.as_deref() == Some(address))
+    }
+
+    /// Whether `token`'s KaPost key is `xonly`.
+    fn has_kaposts_key(&self, token: &str, xonly: &str) -> bool {
+        self.devices
+            .get(token)
+            .is_some_and(|keys| keys.kaposts.as_deref() == Some(xonly))
+    }
+
     /// The devices of one key, in token order (as the store keeps them).
     fn sorted(tokens: Option<&HashSet<String>>) -> Vec<String> {
         let mut tokens: Vec<String> = tokens.into_iter().flatten().cloned().collect();
@@ -2236,43 +2328,43 @@ enum PushRegistryCommand {
         recipient: Option<AddressPayload>,
         response: RegistryResponse<Vec<String>>,
     },
+    /// `cap_key` picks where the MAX_PUSH_FANOUT cut starts (`cut_fanout`); the cut is made
+    /// before any registration is read.
     MatchBroadcastTokens {
         channel: String,
         sender_address: String,
+        cap_key: String,
         response: RegistryResponse<Vec<String>>,
     },
     MatchRoomMentionTokens {
         addresses: Vec<String>,
         sender_address: String,
+        cap_key: String,
         response: RegistryResponse<Vec<String>>,
     },
-    MatchKaPostsTokens {
+    MatchKaPosts {
         target_pubkey: String,
         actor_pubkey: String,
-        response: RegistryResponse<Vec<String>>,
+        action: Option<String>,
+        cap_key: String,
+        response: RegistryResponse<KaPostsMatch>,
     },
     /// Devices watching `author_pubkey` for new top-level posts (§3a), minus the author's own.
     MatchKaPostsWatcherTokens {
         author_pubkey: String,
+        cap_key: String,
         response: RegistryResponse<Vec<String>>,
     },
-    PlatformsForTokens {
+    /// What delivering a push to each token needs, read once (`PushRegistry::delivery_views`).
+    DeliveryViews {
         tokens: Vec<String>,
-        response: RegistryResponse<HashMap<String, String>>,
+        quiet: Option<(String, bool)>,
+        response: RegistryResponse<HashMap<String, DeliveryView>>,
     },
-    PrimaryAddressesForTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashMap<String, String>>,
-    },
-    QuietTokensForSender {
-        tokens: Vec<String>,
-        sender: String,
-        include_silent: bool,
-        response: RegistryResponse<HashSet<String>>,
-    },
-    KaPostsNotifyForTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashMap<String, KaPostsNotify>>,
+    /// Whether a registration is stored for this (normalized) token.
+    IsRegistered {
+        token: String,
+        response: RegistryResponse<bool>,
     },
     MatchWatchOnlyTokens {
         address: AddressPayload,
@@ -2291,30 +2383,6 @@ enum PushRegistryCommand {
         address: AddressPayload,
         response: RegistryResponse<Vec<String>>,
     },
-    ApnsEnvironmentForTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashMap<String, Option<String>>>,
-    },
-    ApnsTopicsForTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashMap<String, Option<String>>>,
-    },
-    SilentTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashSet<String>>,
-    },
-    KTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashSet<String>>,
-    },
-    AndroidChannelsForTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashMap<String, String>>,
-    },
-    WebPushForTokens {
-        tokens: Vec<String>,
-        response: RegistryResponse<HashMap<String, Option<WebPushSubscription>>>,
-    },
     SetApnsEnvironment {
         token: String,
         environment: String,
@@ -2322,6 +2390,7 @@ enum PushRegistryCommand {
     },
     VoipTokensForPrimaryAddress {
         address: String,
+        caller: String,
         response: RegistryResponse<Vec<(String, String, Option<String>)>>,
     },
     TokensForPrimaryAddressStr {
@@ -2363,7 +2432,8 @@ impl PushRegistryActor {
 
     pub fn process(mut self) {
         info!("[PushRegistry] actor started");
-        while let Ok(command) = self.commands.recv() {
+        loop {
+            let Ok(command) = self.commands.recv() else { break };
             // A panic in one command must not stop every push: it is logged and the actor goes
             // on. The command's response sender is dropped while unwinding, so its caller gets
             // an error instead of waiting forever.
@@ -2533,48 +2603,59 @@ impl PushRegistryActor {
             PushRegistryCommand::MatchBroadcastTokens {
                 channel,
                 sender_address,
+                cap_key,
                 response,
             } => {
-                let result = registry.tokens_for_broadcast(&channel, &sender_address);
+                let result =
+                    registry.tokens_for_broadcast_capped(&channel, &sender_address, &cap_key);
                 let _ = response.send(result);
             }
             PushRegistryCommand::MatchRoomMentionTokens {
                 addresses,
                 sender_address,
+                cap_key,
                 response,
             } => {
-                let result = registry.tokens_for_room_mention(&addresses, &sender_address);
+                let result =
+                    registry.tokens_for_room_mention_capped(&addresses, &sender_address, &cap_key);
                 let _ = response.send(result);
             }
-            PushRegistryCommand::MatchKaPostsTokens {
+            PushRegistryCommand::MatchKaPosts {
                 target_pubkey,
                 actor_pubkey,
+                action,
+                cap_key,
                 response,
             } => {
-                let result = registry.tokens_for_kaposts(&target_pubkey, &actor_pubkey);
+                let result = registry.match_kaposts(
+                    &target_pubkey,
+                    &actor_pubkey,
+                    action.as_deref(),
+                    &cap_key,
+                );
                 let _ = response.send(result);
             }
             PushRegistryCommand::MatchKaPostsWatcherTokens {
                 author_pubkey,
+                cap_key,
                 response,
             } => {
-                let result = registry.tokens_for_kaposts_watchers(&author_pubkey);
+                let result = registry.tokens_for_kaposts_watchers_capped(&author_pubkey, &cap_key);
                 let _ = response.send(result);
             }
-            PushRegistryCommand::PlatformsForTokens { tokens, response } => {
-                let result = registry.platforms_for_tokens(&tokens);
+            PushRegistryCommand::DeliveryViews {
+                tokens,
+                quiet,
+                response,
+            } => {
+                let quiet = quiet
+                    .as_ref()
+                    .map(|(sender, include_silent)| (sender.as_str(), *include_silent));
+                let result = registry.delivery_views(&tokens, quiet);
                 let _ = response.send(result);
             }
-            PushRegistryCommand::PrimaryAddressesForTokens { tokens, response } => {
-                let result = registry.primary_addresses_for_tokens(&tokens);
-                let _ = response.send(result);
-            }
-            PushRegistryCommand::QuietTokensForSender { tokens, sender, include_silent, response } => {
-                let result = registry.quiet_tokens_for_sender(&tokens, &sender, include_silent);
-                let _ = response.send(result);
-            }
-            PushRegistryCommand::KaPostsNotifyForTokens { tokens, response } => {
-                let result = registry.kaposts_notify_for_tokens(&tokens);
+            PushRegistryCommand::IsRegistered { token, response } => {
+                let result = registry.is_registered(&token);
                 let _ = response.send(result);
             }
             PushRegistryCommand::MatchWatchOnlyTokens {
@@ -2595,30 +2676,6 @@ impl PushRegistryActor {
             PushRegistryCommand::VaultTokens { address, response } => {
                 let _ = response.send(Ok(registry.vault_tokens(&address)));
             }
-            PushRegistryCommand::ApnsEnvironmentForTokens { tokens, response } => {
-                let result = registry.apns_environment_for_tokens(&tokens);
-                let _ = response.send(result);
-            }
-            PushRegistryCommand::ApnsTopicsForTokens { tokens, response } => {
-                let result = registry.apns_topics_for_tokens(&tokens);
-                let _ = response.send(result);
-            }
-            PushRegistryCommand::SilentTokens { tokens, response } => {
-                let result = registry.silent_tokens(&tokens);
-                let _ = response.send(result);
-            }
-            PushRegistryCommand::KTokens { tokens, response } => {
-                let result = registry.k_tokens(&tokens);
-                let _ = response.send(result);
-            }
-            PushRegistryCommand::AndroidChannelsForTokens { tokens, response } => {
-                let result = registry.android_channels_for_tokens(&tokens);
-                let _ = response.send(result);
-            }
-            PushRegistryCommand::WebPushForTokens { tokens, response } => {
-                let result = registry.web_push_for_tokens(&tokens);
-                let _ = response.send(result);
-            }
             PushRegistryCommand::SetApnsEnvironment {
                 token,
                 environment,
@@ -2627,8 +2684,12 @@ impl PushRegistryActor {
                 let result = registry.set_apns_environment(&token, environment);
                 let _ = response.send(result);
             }
-            PushRegistryCommand::VoipTokensForPrimaryAddress { address, response } => {
-                let result = registry.voip_tokens_for_primary_address(&address);
+            PushRegistryCommand::VoipTokensForPrimaryAddress {
+                address,
+                caller,
+                response,
+            } => {
+                let result = registry.voip_tokens_for_primary_address(&address, &caller);
                 let _ = response.send(result);
             }
             PushRegistryCommand::TokensForPrimaryAddressStr { address, response } => {
@@ -2841,14 +2902,17 @@ impl PushRegistryHandle {
         .await
     }
 
+    /// Room bells for `channel`, cut to MAX_PUSH_FANOUT at a place picked by `cap_key`.
     pub async fn matching_tokens_for_broadcast(
         &self,
         channel: String,
         sender_address: String,
+        cap_key: String,
     ) -> anyhow::Result<Vec<String>> {
         self.request(|response| PushRegistryCommand::MatchBroadcastTokens {
             channel,
             sender_address,
+            cap_key,
             response,
         })
         .await
@@ -2858,23 +2922,30 @@ impl PushRegistryHandle {
         &self,
         addresses: Vec<String>,
         sender_address: String,
+        cap_key: String,
     ) -> anyhow::Result<Vec<String>> {
         self.request(|response| PushRegistryCommand::MatchRoomMentionTokens {
             addresses,
             sender_address,
+            cap_key,
             response,
         })
         .await
     }
 
-    pub async fn matching_tokens_for_kaposts(
+    /// KaPost push: matched devices and those whose switches take `action`.
+    pub async fn matching_kaposts(
         &self,
         target_pubkey: String,
         actor_pubkey: String,
-    ) -> anyhow::Result<Vec<String>> {
-        self.request(|response| PushRegistryCommand::MatchKaPostsTokens {
+        action: Option<String>,
+        cap_key: String,
+    ) -> anyhow::Result<KaPostsMatch> {
+        self.request(|response| PushRegistryCommand::MatchKaPosts {
             target_pubkey,
             actor_pubkey,
+            action,
+            cap_key,
             response,
         })
         .await
@@ -2884,49 +2955,34 @@ impl PushRegistryHandle {
     pub async fn matching_tokens_for_kaposts_watchers(
         &self,
         author_pubkey: String,
+        cap_key: String,
     ) -> anyhow::Result<Vec<String>> {
         self.request(|response| PushRegistryCommand::MatchKaPostsWatcherTokens {
             author_pubkey,
+            cap_key,
             response,
         })
         .await
     }
 
-    /// Map each token to its registered platform (ios/macos/android), skipping unregistered ones.
-    pub async fn platforms_for_tokens(
+    /// What delivering a push to each of `tokens` needs, read once; `quiet` = `(sender,
+    /// include_silent)` also checks each device's quiet lists for that sender.
+    pub async fn delivery_views(
         &self,
         tokens: Vec<String>,
-    ) -> anyhow::Result<HashMap<String, String>> {
-        self.request(|response| PushRegistryCommand::PlatformsForTokens { tokens, response })
-            .await
+        quiet: Option<(String, bool)>,
+    ) -> anyhow::Result<HashMap<String, DeliveryView>> {
+        self.request(|response| PushRegistryCommand::DeliveryViews {
+            tokens,
+            quiet,
+            response,
+        })
+        .await
     }
 
-    /// Map each token to its registered primary (own) address, skipping those without one.
-    pub async fn primary_addresses_for_tokens(
-        &self,
-        tokens: Vec<String>,
-    ) -> anyhow::Result<HashMap<String, String>> {
-        self.request(|response| PushRegistryCommand::PrimaryAddressesForTokens { tokens, response })
-            .await
-    }
-
-    /// The tokens whose device keeps `sender` quiet (SILENT_SENDERS.md).
-    pub async fn quiet_tokens_for_sender(
-        &self,
-        tokens: Vec<String>,
-        sender: String,
-        include_silent: bool,
-    ) -> anyhow::Result<HashSet<String>> {
-        self.request(|response| PushRegistryCommand::QuietTokensForSender { tokens, sender, include_silent, response })
-            .await
-    }
-
-    /// Map each token to its stored KaPosts per-type toggle prefs (tokens with none are omitted).
-    pub async fn kaposts_notify_for_tokens(
-        &self,
-        tokens: Vec<String>,
-    ) -> anyhow::Result<HashMap<String, KaPostsNotify>> {
-        self.request(|response| PushRegistryCommand::KaPostsNotifyForTokens { tokens, response })
+    /// Whether a registration is stored for this (normalized) token.
+    pub async fn is_registered(&self, token: String) -> anyhow::Result<bool> {
+        self.request(|response| PushRegistryCommand::IsRegistered { token, response })
             .await
     }
 
@@ -2962,54 +3018,6 @@ impl PushRegistryHandle {
             .await
     }
 
-    /// Map each token to its stored APNs environment ("sandbox"/"production"/None-if-unknown).
-    pub async fn apns_environment_for_tokens(
-        &self,
-        tokens: Vec<String>,
-    ) -> anyhow::Result<HashMap<String, Option<String>>> {
-        self.request(|response| PushRegistryCommand::ApnsEnvironmentForTokens { tokens, response })
-            .await
-    }
-
-    /// Map each token to its stored APNs topic (None = APNS_TOPIC).
-    pub async fn apns_topics_for_tokens(
-        &self,
-        tokens: Vec<String>,
-    ) -> anyhow::Result<HashMap<String, Option<String>>> {
-        self.request(|response| PushRegistryCommand::ApnsTopicsForTokens { tokens, response })
-            .await
-    }
-
-    /// The tokens registered by K, which take every kind of push.
-    pub async fn k_tokens(&self, tokens: Vec<String>) -> anyhow::Result<HashSet<String>> {
-        self.request(|response| PushRegistryCommand::KTokens { tokens, response })
-            .await
-    }
-
-    /// The tokens whose owner turned sound off.
-    pub async fn silent_tokens(&self, tokens: Vec<String>) -> anyhow::Result<HashSet<String>> {
-        self.request(|response| PushRegistryCommand::SilentTokens { tokens, response })
-            .await
-    }
-
-    /// Map each Android token to the notification channel it registered (absent = default).
-    pub async fn android_channels_for_tokens(
-        &self,
-        tokens: Vec<String>,
-    ) -> anyhow::Result<HashMap<String, String>> {
-        self.request(|response| PushRegistryCommand::AndroidChannelsForTokens { tokens, response })
-            .await
-    }
-
-    /// Map each `web` token to its stored browser subscription (None if the record lacks one).
-    pub async fn web_push_for_tokens(
-        &self,
-        tokens: Vec<String>,
-    ) -> anyhow::Result<HashMap<String, Option<WebPushSubscription>>> {
-        self.request(|response| PushRegistryCommand::WebPushForTokens { tokens, response })
-            .await
-    }
-
     /// Persist a discovered APNs environment ("sandbox"/"production") onto a device record.
     pub async fn set_apns_environment(
         &self,
@@ -3024,13 +3032,19 @@ impl PushRegistryHandle {
         .await
     }
 
-    /// VoIP-capable devices registered under primary `address`: `(device_token, voip_token, env)`.
+    /// VoIP-capable devices registered under primary `address` that did not block `caller`:
+    /// `(device_token, voip_token, env)`.
     pub async fn voip_tokens_for_primary_address(
         &self,
         address: String,
+        caller: String,
     ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
-        self.request(|response| PushRegistryCommand::VoipTokensForPrimaryAddress { address, response })
-            .await
+        self.request(|response| PushRegistryCommand::VoipTokensForPrimaryAddress {
+            address,
+            caller,
+            response,
+        })
+        .await
     }
 
     /// Every device registered under primary `address` (canonical bech32).
@@ -3261,6 +3275,106 @@ struct RoomPushView {
     hidden_broadcast_senders: std::collections::HashMap<String, Vec<String>>,
 }
 
+/// The fields of a registration a KaPost push reads to match it.
+#[derive(Deserialize)]
+struct KaPostsMatchView {
+    device_token: String,
+    #[serde(default)]
+    kaposts_pubkey: Option<String>,
+    #[serde(default)]
+    kaposts_blocked_pubkeys: Vec<String>,
+    #[serde(default)]
+    kaposts_notify: Option<KaPostsNotify>,
+}
+
+/// What a matched KaPost push came to: devices matched (after blocks) and those that take it.
+#[derive(Debug, Default)]
+pub struct KaPostsMatch {
+    pub matched: usize,
+    pub tokens: Vec<String>,
+}
+
+/// What delivering one push to one device needs (`PushRegistry::delivery_views`).
+#[derive(Debug, Clone, Default)]
+pub struct DeliveryView {
+    /// "android" goes to FCM, "web" to Web Push, anything else to APNs.
+    pub platform: String,
+    pub primary_address: Option<String>,
+    pub apns_topic: Option<String>,
+    pub apns_environment: Option<String>,
+    /// Registered by K (`app` = "k").
+    pub is_k: bool,
+    /// The owner turned sound off (`notify_sound` = false).
+    pub sound_off: bool,
+    pub android_channel_id: Option<String>,
+    pub web_push: Option<WebPushSubscription>,
+    /// The device keeps the asked-about sender quiet (SILENT_SENDERS.md).
+    pub keeps_sender_quiet: bool,
+}
+
+impl DeliveryView {
+    fn from_stored(fields: StoredDeliveryFields, keeps_sender_quiet: bool) -> Self {
+        Self {
+            platform: fields.platform,
+            primary_address: fields.primary_address,
+            apns_topic: fields.apns_topic,
+            apns_environment: fields.apns_environment,
+            is_k: fields.app.as_deref() == Some(K_APP),
+            sound_off: fields.notify_sound == Some(false),
+            android_channel_id: fields.android_channel_id,
+            web_push: fields.web_push,
+            keeps_sender_quiet,
+        }
+    }
+}
+
+/// The stored fields `DeliveryView` is built from. Every other field of the registration is
+/// skipped while decoding, not built.
+#[derive(Deserialize)]
+struct StoredDeliveryFields {
+    platform: String,
+    #[serde(default)]
+    primary_address: Option<String>,
+    #[serde(default)]
+    apns_topic: Option<String>,
+    #[serde(default)]
+    apns_environment: Option<String>,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    notify_sound: Option<bool>,
+    #[serde(default)]
+    android_channel_id: Option<String>,
+    #[serde(default)]
+    web_push: Option<WebPushSubscription>,
+}
+
+/// The fields the chat match filters on (`hydrate_filter_caches`).
+#[derive(Deserialize)]
+struct StoredFilterFields {
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    primary_address: Option<String>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+/// A registration's quiet lists (SILENT_SENDERS.md), decoded only for a push that checks them.
+#[derive(Deserialize)]
+struct StoredQuietLists {
+    #[serde(default)]
+    blocked_senders: Vec<String>,
+    #[serde(default)]
+    silent_senders: Vec<String>,
+}
+
+impl StoredQuietLists {
+    fn keep_quiet(&self, sender: &str, include_silent: bool) -> bool {
+        quiet_lists_hold(&self.blocked_senders, &self.silent_senders, sender, include_silent)
+    }
+}
+
 /// Aggregate registry census returned by `GET /push/stats`. Counts the whole device store so the
 /// panel / an operator can see totals without grepping logs.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -3399,9 +3513,21 @@ impl PushDispatcher {
 
     pub async fn run(mut self) {
         loop {
+            // Rings first: every other kind of push can wait a moment, a ring can't. A ring
+            // already waiting is served before anything else.
+            if let Ok(event) = self.ring_rx.try_recv() {
+                self.metrics.increment_push_events_total();
+                if self.push_enabled()
+                    && let Err(err) = self.handle_extension_event(event).await
+                {
+                    warn!("[Push] Failed to handle ring: {err}");
+                }
+                continue;
+            }
+            // Otherwise whichever queue is ready, picked at random when several are: a fixed
+            // order (it was rings, chat, rooms and posts, funds, gifts) let a steady stream of
+            // chat pushes starve the queues after it, which then dropped events when full.
             tokio::select! {
-                // Rings first: every other kind of push can wait a moment, a ring can't.
-                biased;
                 ring = self.ring_rx.recv_async() => {
                     let Ok(event) = ring else { break };
                     self.metrics.increment_push_events_total();
@@ -3493,15 +3619,25 @@ impl PushDispatcher {
                 tx_id,
                 mentioned_addresses,
             } => {
+                // Both lists come cut to MAX_PUSH_FANOUT already (at a place picked by the tx),
+                // before the registry read any registration.
                 let mut tokens = self
                     .registry
-                    .matching_tokens_for_broadcast(channel.clone(), sender_address.clone())
+                    .matching_tokens_for_broadcast(
+                        channel.clone(),
+                        sender_address.clone(),
+                        tx_id.clone(),
+                    )
                     .await?;
                 // Everyone @'d by name gets this push, bell or not (ROOM_MENTION_PUSHES.md), and
                 // a device that gets the mention one doesn't also get the ordinary one.
                 let mut mention_tokens = self
                     .registry
-                    .matching_tokens_for_room_mention(mentioned_addresses, sender_address.clone())
+                    .matching_tokens_for_room_mention(
+                        mentioned_addresses,
+                        sender_address.clone(),
+                        tx_id.clone(),
+                    )
                     .await?;
                 mention_tokens.sort_unstable();
                 mention_tokens.dedup();
@@ -3534,39 +3670,28 @@ impl PushDispatcher {
                 let target_tail = key_tail(&target_pubkey);
                 let kind_label = kaposts_kind.clone().unwrap_or_default();
                 let actor_key = actor_pubkey.trim().to_ascii_lowercase();
-                let mut tokens = self
+                // Matched and filtered by the per-action-type toggles in one read (a device with
+                // no stored preference takes every kind), cut to MAX_PUSH_FANOUT before it.
+                let found = self
                     .registry
-                    .matching_tokens_for_kaposts(target_pubkey, actor_pubkey)
+                    .matching_kaposts(target_pubkey, actor_pubkey, action.clone(), tx_id.clone())
                     .await?;
+                let matched = found.matched;
+                let mut tokens = found.tokens;
                 tokens.sort_unstable();
                 tokens.dedup();
-                if tokens.is_empty() {
+                if matched == 0 {
                     info!(
                         "[Push][KaPosts] {kind_label} tx {tx_id} target ...{target_tail}: no device registered for this KaPosts key"
                     );
                     return Ok(());
                 }
-                let matched = tokens.len();
-                // Honor per-action-type KaPosts toggles: drop devices that disabled this action
-                // kind. A device with no stored preference (map miss) defaults to enabled.
-                if let Some(action) = action.as_deref() {
-                    let prefs = self
-                        .registry
-                        .kaposts_notify_for_tokens(tokens.clone())
-                        .await
-                        .unwrap_or_default();
-                    tokens.retain(|token| {
-                        prefs.get(token).map(|pref| pref.allows(action)).unwrap_or(true)
-                    });
-                    if tokens.is_empty() {
-                        info!(
-                            "[Push][KaPosts] {kind_label} tx {tx_id} target ...{target_tail}: {matched} device(s) matched, all have \"{action}\" notifications off"
-                        );
-                        return Ok(());
-                    }
-                }
-                if tokens.len() > MAX_PUSH_FANOUT {
-                    tokens.truncate(MAX_PUSH_FANOUT);
+                if tokens.is_empty() {
+                    let action = action.as_deref().unwrap_or_default();
+                    info!(
+                        "[Push][KaPosts] {kind_label} tx {tx_id} target ...{target_tail}: {matched} device(s) matched, all have \"{action}\" notifications off"
+                    );
+                    return Ok(());
                 }
                 let payload = ExtensionPayload {
                     aps: ExtensionAps {
@@ -3621,16 +3746,13 @@ impl PushDispatcher {
                 let author_key = author_pubkey.trim().to_ascii_lowercase();
                 let mut tokens = self
                     .registry
-                    .matching_tokens_for_kaposts_watchers(author_pubkey)
+                    .matching_tokens_for_kaposts_watchers(author_pubkey, tx_id.clone())
                     .await?;
                 tokens.sort_unstable();
                 tokens.dedup();
                 if tokens.is_empty() {
                     info!("[Push][KaPosts] new post tx {tx_id} by ...{author_tail}: nobody has the bell on");
                     return Ok(());
-                }
-                if tokens.len() > MAX_PUSH_FANOUT {
-                    tokens.truncate(MAX_PUSH_FANOUT);
                 }
                 let payload = ExtensionPayload {
                     aps: ExtensionAps {
@@ -3740,9 +3862,15 @@ impl PushDispatcher {
                 let Some(apns) = self.apns.as_ref() else {
                     return Ok(());
                 };
+                // Address blocklist backstop, as for every chat push. PushKit must show each ring
+                // it gets as a call, so one from a blocked caller can't be hidden on the phone.
+                if address_to_payload(&sender).is_ok_and(|caller| indexer_actors::is_blocked_address(&caller)) {
+                    return Ok(());
+                }
+                // Devices that blocked the caller are left out by the registry.
                 let devices = self
                     .registry
-                    .voip_tokens_for_primary_address(to_address)
+                    .voip_tokens_for_primary_address(to_address, sender.clone())
                     .await
                     .unwrap_or_default();
                 if devices.is_empty() {
@@ -3818,29 +3946,32 @@ impl PushDispatcher {
                 .await?;
             tokens.sort_unstable();
             tokens.dedup();
+            if tokens.is_empty() {
+                continue;
+            }
+            // Cut before any registration is read; the views serve the chat check and delivery.
+            cut_fanout(&mut tokens, &dedup_key);
+            let views = self
+                .registry
+                .delivery_views(tokens.clone(), None)
+                .await
+                .unwrap_or_default();
             // One push per tx per device (K_ALL_IN_ONE_PUSH.md §2): a chat tx (a message, a
             // payment in a chat, a group message) is announced by its chat push, so a device that
             // takes those gets no "Funds received" for it as well.
-            if event.chat_tx && !tokens.is_empty() {
-                let topics = self
-                    .registry
-                    .apns_topics_for_tokens(tokens.clone())
-                    .await
-                    .unwrap_or_default();
-                let k_tokens = self
-                    .registry
-                    .k_tokens(tokens.clone())
-                    .await
-                    .unwrap_or_default();
-                tokens.retain(|t| !takes_chat_push(k_tokens.contains(t), topics.get(t).cloned().flatten().as_deref()));
+            if event.chat_tx {
+                tokens.retain(|t| {
+                    let view = views.get(t);
+                    !takes_chat_push(
+                        view.is_some_and(|view| view.is_k),
+                        view.and_then(|view| view.apns_topic.as_deref()),
+                    )
+                });
             }
             let now = Instant::now();
             tokens.retain(|token| self.allow_watch_only_push(token, now));
             if tokens.is_empty() {
                 continue;
-            }
-            if tokens.len() > MAX_PUSH_FANOUT {
-                tokens.truncate(MAX_PUSH_FANOUT);
             }
             let amount_kas = format_kas(*amount);
             let title = "Funds received".to_string();
@@ -3883,7 +4014,7 @@ impl PushDispatcher {
             );
             // Collapse id omitted: our sent_cache already dedups per (tx, address), and a single
             // tx-wide collapse id would merge two distinct address credits into one notification.
-            self.deliver(tokens, &payload, &data, None, true).await;
+            self.deliver_with(tokens, &views, &payload, &data, None, true).await;
         }
         Ok(())
     }
@@ -4130,32 +4261,44 @@ impl PushDispatcher {
         collapse_id: Option<&str>,
         fcm_notification: bool,
     ) -> DeliveryTally {
+        if tokens.is_empty() {
+            return DeliveryTally::default();
+        }
+        // Everything below reads from these views: each registration once per push.
+        let views = self
+            .registry
+            .delivery_views(tokens.clone(), None)
+            .await
+            .unwrap_or_default();
+        self.deliver_with(tokens, &views, apns_payload, fcm_data, collapse_id, fcm_notification)
+            .await
+    }
+
+    /// `deliver` with the devices' views already read (a chat push reads them first, to drop the
+    /// sender's own devices and those keeping the sender quiet). A token without a view is sent
+    /// as an APNs device of the default topic, as before the views.
+    async fn deliver_with<P: serde::Serialize + Sync>(
+        &mut self,
+        tokens: Vec<String>,
+        views: &HashMap<String, DeliveryView>,
+        apns_payload: &P,
+        fcm_data: &BTreeMap<String, String>,
+        collapse_id: Option<&str>,
+        fcm_notification: bool,
+    ) -> DeliveryTally {
         let mut tally = DeliveryTally::default();
         if tokens.is_empty() {
             return tally;
         }
-        let platforms = self
-            .registry
-            .platforms_for_tokens(tokens.clone())
-            .await
-            .unwrap_or_default();
-        // Per-app APNs topics; each app's devices take only their own kinds of push.
-        let topics = self
-            .registry
-            .apns_topics_for_tokens(tokens.clone())
-            .await
-            .unwrap_or_default();
-        let k_tokens = self
-            .registry
-            .k_tokens(tokens.clone())
-            .await
-            .unwrap_or_default();
+        let no_view = DeliveryView::default();
+        let view = |token: &str| views.get(token).unwrap_or(&no_view);
         let event_type = fcm_data.get("type").map(String::as_str).unwrap_or("");
         let tokens: Vec<String> = tokens
             .into_iter()
             .filter(|t| {
-                let topic = topics.get(t).cloned().flatten();
-                let ok = device_takes_push(k_tokens.contains(t), topic.as_deref(), event_type);
+                // Per-app APNs topics; each app's devices take only their own kinds of push.
+                let topic = view(t).apns_topic.clone();
+                let ok = device_takes_push(view(t).is_k, topic.as_deref(), event_type);
                 if !ok {
                     match topic.as_deref() {
                         Some(t) if WALLET_APNS_TOPICS.contains(&t) => tally.wallet_filtered += 1,
@@ -4176,9 +4319,9 @@ impl PushDispatcher {
         let mut fcm_tokens = Vec::new();
         let mut web_tokens = Vec::new();
         for token in tokens {
-            match platforms.get(&token).map(String::as_str) {
-                Some("android") => fcm_tokens.push(token),
-                Some("web") => web_tokens.push(token),
+            match view(&token).platform.as_str() {
+                "android" => fcm_tokens.push(token),
+                "web" => web_tokens.push(token),
                 // ios / macos / unknown => APNs (legacy default).
                 _ => apns_tokens.push(token),
             }
@@ -4205,15 +4348,10 @@ impl PushDispatcher {
         {
             // Per-device host routing: known environment => that host directly; unknown => default
             // host with a one-shot fallback to the other host on BadDeviceToken (learn-and-cache).
-            let envs = self
-                .registry
-                .apns_environment_for_tokens(apns_tokens.clone())
-                .await
-                .unwrap_or_default();
             // One line per topic, so a send on another app's topic is visible in the log.
             let mut by_topic: BTreeMap<String, usize> = BTreeMap::new();
             for token in &apns_tokens {
-                let topic = topics.get(token).cloned().flatten().unwrap_or_else(|| apns.topic.clone());
+                let topic = view(token).apns_topic.clone().unwrap_or_else(|| apns.topic.clone());
                 *by_topic.entry(topic).or_default() += 1;
             }
             for (topic, n) in &by_topic {
@@ -4221,18 +4359,13 @@ impl PushDispatcher {
             }
             // A device with sound off gets the same alert without `aps.sound`
             // (KAPOSTS_AUDIT_SERVER_SIDE.md §5).
-            let silent = self
-                .registry
-                .silent_tokens(apns_tokens.clone())
-                .await
-                .unwrap_or_default();
             let loud_payload = serde_json::to_value(apns_payload).unwrap_or_default();
             let quiet_payload = without_sound(&loud_payload);
             let (loud_payload, quiet_payload) = (&loud_payload, &quiet_payload);
             let results = stream::iter(apns_tokens.into_iter().map(|token| {
-                let stored_env = envs.get(&token).cloned().flatten();
-                let topic = topics.get(&token).cloned().flatten();
-                let payload = if silent.contains(&token) { quiet_payload } else { loud_payload };
+                let stored_env = view(&token).apns_environment.clone();
+                let topic = view(&token).apns_topic.clone();
+                let payload = if view(&token).sound_off { quiet_payload } else { loud_payload };
                 async move {
                     let (result, learned) = apns
                         .send_routed(&token, payload, collapse_id, stored_env.as_deref(), topic.as_deref())
@@ -4259,17 +4392,12 @@ impl PushDispatcher {
         if let Some(fcm) = self.fcm.as_ref()
             && !fcm_tokens.is_empty()
         {
-            // Only an OS-drawn push uses the channel; data-only pushes are drawn by the app.
-            let channels = if fcm_notification {
-                self.registry
-                    .android_channels_for_tokens(fcm_tokens.clone())
-                    .await
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
             let results = stream::iter(fcm_tokens.into_iter().map(|token| {
-                let channel = channels.get(&token).cloned();
+                // Only an OS-drawn push uses the channel; data-only pushes are drawn by the app.
+                let channel = view(&token)
+                    .android_channel_id
+                    .clone()
+                    .filter(|_| fcm_notification);
                 async move {
                     let result = fcm
                         .send_data(&token, fcm_data, collapse_id, fcm_notification, channel.as_deref())
@@ -4303,15 +4431,10 @@ impl PushDispatcher {
             let (ttl, urgency) = webpush::ttl_and_urgency(&event_type);
             let topic = webpush::topic_for(&event_type, map.get("dedup").map(String::as_str));
             let payload = serde_json::to_string(&map).unwrap_or_default();
-            let subscriptions = self
-                .registry
-                .web_push_for_tokens(web_tokens.clone())
-                .await
-                .unwrap_or_default();
             let payload = payload.as_str();
             let topic = topic.as_deref();
             let results = stream::iter(web_tokens.into_iter().map(|token| {
-                let subscription = subscriptions.get(&token).cloned().flatten();
+                let subscription = view(&token).web_push.clone();
                 async move {
                     let outcome = match subscription {
                         Some(subscription) => DeliveryOutcome::from_web(
@@ -4474,6 +4597,7 @@ impl PushDispatcher {
         }
         tokens.sort_unstable();
         tokens.dedup();
+        // Cut before any registration is read below.
         if tokens.len() > MAX_PUSH_FANOUT {
             warn!(
                 token_count = tokens.len(),
@@ -4488,6 +4612,16 @@ impl PushDispatcher {
             return Ok(());
         };
         let sender = sender_addr.to_string();
+        // Each matched device's registration, read once for everything below and for delivery.
+        let quiet = quiet_rule(event.kind);
+        let views = self
+            .registry
+            .delivery_views(
+                tokens.clone(),
+                quiet.map(|include_silent| (sender.clone(), include_silent)),
+            )
+            .await
+            .unwrap_or_default();
 
         // Never notify a device of a message its own wallet sent. Without this, a device that
         // watches its own address (needed to receive handshakes, where watched_address = receiver)
@@ -4495,28 +4629,25 @@ impl PushDispatcher {
         // a DM from one of a user's devices would ping their other devices. For receiver-filtered
         // kinds (payment/handshake) the sender's own devices aren't in the match set anyway, so
         // this is a harmless no-op there.
-        let own_primaries = self
-            .registry
-            .primary_addresses_for_tokens(tokens.clone())
-            .await
-            .unwrap_or_default();
-        tokens.retain(|token| own_primaries.get(token).map(|primary| primary != &sender).unwrap_or(true));
+        tokens.retain(|token| {
+            views
+                .get(token)
+                .and_then(|view| view.primary_address.as_deref())
+                .is_none_or(|primary| primary != sender)
+        });
         if tokens.is_empty() {
             return Ok(());
         }
 
         // People a device blocked or keeps silent (SILENT_SENDERS.md): iOS can't drop a push, so
         // one K would only hide is not sent to that device. Per device: everyone else still gets it.
-        if let Some(include_silent) = quiet_rule(event.kind) {
-            let quiet = self
-                .registry
-                .quiet_tokens_for_sender(tokens.clone(), sender.clone(), include_silent)
-                .await
-                .unwrap_or_default();
-            if !quiet.is_empty() {
-                tokens.retain(|token| !quiet.contains(token));
+        if quiet.is_some() {
+            let before = tokens.len();
+            tokens.retain(|token| !views.get(token).is_some_and(|view| view.keeps_sender_quiet));
+            let kept_quiet = before - tokens.len();
+            if kept_quiet > 0 {
                 // Counts only: who is kept quiet is never logged.
-                info!("[Push] {kind_label}: {} device(s) keep the sender quiet", quiet.len());
+                info!("[Push] {kind_label}: {kept_quiet} device(s) keep the sender quiet");
                 if tokens.is_empty() {
                     return Ok(());
                 }
@@ -4621,7 +4752,8 @@ impl PushDispatcher {
                 .as_deref()
                 .is_some_and(|p| protocol::operation::is_tip_sealed(p.as_bytes())))
         .then(|| payload.tx_id.clone());
-        self.deliver(tokens, &payload, &data, tip_collapse.as_deref(), false).await;
+        self.deliver_with(tokens, &views, &payload, &data, tip_collapse.as_deref(), false)
+            .await;
 
         Ok(())
     }
@@ -5642,8 +5774,18 @@ fn quiet_rule(kind: PushEventKind) -> Option<bool> {
 /// Whether this device keeps `sender` quiet: on its `blocked_senders`, or with `include_silent`
 /// on its `silent_senders` (both sorted).
 fn keeps_sender_quiet(registration: &DeviceRegistration, sender: &str, include_silent: bool) -> bool {
-    let on = |list: &Vec<String>| list.binary_search_by(|entry| entry.as_str().cmp(sender)).is_ok();
-    on(&registration.blocked_senders) || (include_silent && on(&registration.silent_senders))
+    quiet_lists_hold(
+        &registration.blocked_senders,
+        &registration.silent_senders,
+        sender,
+        include_silent,
+    )
+}
+
+/// `sender` is on `blocked` or, with `include_silent`, on `silent` (both sorted).
+fn quiet_lists_hold(blocked: &[String], silent: &[String], sender: &str, include_silent: bool) -> bool {
+    let on = |list: &[String]| list.binary_search_by(|entry| entry.as_str().cmp(sender)).is_ok();
+    on(blocked) || (include_silent && on(silent))
 }
 
 /// How many addresses each of `blocked_senders` and `silent_senders` keeps (SILENT_SENDERS.md).
@@ -6242,10 +6384,19 @@ fn normalize_apns_environment(env: Option<String>) -> Option<String> {
     }
 }
 
-/// Trim a VoIP token; empty => None.
+/// A VoIP token as sent, trimmed and lowercased; None when empty or not a plausible PushKit
+/// token (even-length hex, `MIN_VOIP_TOKEN_HEX_LEN`..=`MAX_VOIP_TOKEN_HEX_LEN`), so nothing but
+/// hex reaches the APNs request path.
 fn normalize_voip_token(token: Option<String>) -> Option<String> {
-    let token = token?.trim().to_string();
-    if token.is_empty() { None } else { Some(token) }
+    valid_voip_token(&token?)
+}
+
+fn valid_voip_token(token: &str) -> Option<String> {
+    let token = token.trim();
+    let plausible = (MIN_VOIP_TOKEN_HEX_LEN..=MAX_VOIP_TOKEN_HEX_LEN).contains(&token.len())
+        && token.len().is_multiple_of(2)
+        && token.bytes().all(|b| b.is_ascii_hexdigit());
+    plausible.then(|| token.to_ascii_lowercase())
 }
 
 const LAST_SEEN_BASE_REFRESH_SECS: u64 = 3 * 24 * 60 * 60;
@@ -6793,13 +6944,13 @@ mod tests {
 
         // Hash the primary exactly as stored, so the test is immune to any normalization in register.
         let stored = handle
-            .primary_addresses_for_tokens(vec![token_a.clone()])
+            .delivery_views(vec![token_a.clone()], None)
             .await
             .expect("primary lookup succeeds");
         let stored_primary_a = stored
             .get(&token_a)
-            .expect("device A has a stored primary")
-            .clone();
+            .and_then(|view| view.primary_address.clone())
+            .expect("device A has a stored primary");
         let tag_a = crate::compute_inbox_tag(&stored_primary_a);
 
         // Only the device whose primary hashes to the tag is returned — not device B.
@@ -7025,7 +7176,7 @@ mod kaposts_watch_tests {
         // The bell on a blocked author stays quiet too.
         assert!(registry.tokens_for_kaposts_watchers(&troll).unwrap().is_empty());
         assert_eq!(registry.tokens_for_kaposts_watchers(&friend).unwrap(), vec![token.clone()]);
-        assert!(registry.silent_tokens(&[token.clone()]).unwrap().contains(&token));
+        assert!(registry.delivery_views(&[token.clone()], None).unwrap()[&token].sound_off);
 
         // An older client sends neither field: both stay as stored.
         register(&mut registry, DevicePrefs::default(), vec![]).expect("re-registered");
@@ -7036,7 +7187,7 @@ mod kaposts_watch_tests {
         let cleared = DevicePrefs { kaposts_blocked_pubkeys: Some(vec![]), notify_sound: Some(true), app: None, gift_addresses: None, gift_request_pots: None, vault_addresses: None, blocked_senders: None, silent_senders: None };
         register(&mut registry, cleared, vec![]).expect("re-registered");
         assert_eq!(registry.tokens_for_kaposts(&me, &troll).unwrap(), vec![token.clone()]);
-        assert!(registry.silent_tokens(&[token.clone()]).unwrap().is_empty());
+        assert!(!registry.delivery_views(&[token.clone()], None).unwrap()[&token].sound_off);
 
         // The Mentions switch, and a stored record from before it existed (mentions on).
         let old: KaPostsNotify = serde_json::from_value(serde_json::json!({"likes": false})).unwrap();
@@ -7117,7 +7268,7 @@ mod kaposts_watch_tests {
         };
         let rung = |registry: &PushRegistry| -> Vec<String> {
             let mut tokens: Vec<String> = registry
-                .voip_tokens_for_primary_address(&address)
+                .voip_tokens_for_primary_address(&address, "")
                 .expect("voip lookup")
                 .into_iter()
                 .map(|(device, _, _)| device)
@@ -7128,8 +7279,11 @@ mod kaposts_watch_tests {
         let iphone = "ab".repeat(32);
         let mac = "cd".repeat(32);
         let android = &format!("fcm-{}", "a".repeat(140));
+        // A PushKit token is 32 bytes of hex.
+        let voip = "0F".repeat(32);
+        let voip = Some(voip.as_str());
         for (platform, token) in [("ios", iphone.as_str()), ("macos", mac.as_str()), ("android", android.as_str())] {
-            register(&mut registry, platform, token, Some("voip")).expect("registered with calls");
+            register(&mut registry, platform, token, voip).expect("registered with calls");
         }
         assert_eq!(rung(&registry).len(), 3);
 
@@ -7143,7 +7297,7 @@ mod kaposts_watch_tests {
         assert_eq!(rung(&registry), vec![android.to_string()]);
 
         // An older calling build puts its token back on its next update.
-        update(&mut registry, &iphone, Some("voip")).expect("updated");
+        update(&mut registry, &iphone, voip).expect("updated");
         assert_eq!(rung(&registry).len(), 2);
     }
 
@@ -7232,11 +7386,11 @@ mod kaposts_watch_tests {
         assert!(register("01".repeat(32), vec![], None, false).await.is_err());
 
         let topics = handle
-            .apns_topics_for_tokens(vec!["ab".repeat(32), "cd".repeat(32)])
+            .delivery_views(vec!["ab".repeat(32), "cd".repeat(32)], None)
             .await
             .expect("topics");
-        assert_eq!(topics.get(&"ab".repeat(32)).cloned().flatten().as_deref(), Some("com.kachat.wallet"));
-        assert_eq!(topics.get(&"cd".repeat(32)).cloned().flatten(), None);
+        assert_eq!(topics.get(&"ab".repeat(32)).and_then(|v| v.apns_topic.clone()).as_deref(), Some("com.kachat.wallet"));
+        assert_eq!(topics.get(&"cd".repeat(32)).and_then(|v| v.apns_topic.clone()), None);
 
         // Android KaPay and KaPost (docs/ANDROID_APP_TOPICS.md): their package names are kept
         // although APNS_ALLOWED_TOPICS above doesn't list them, so their filters apply.
@@ -7254,11 +7408,11 @@ mod kaposts_watch_tests {
             .expect("primary tokens");
         assert!(primary_tokens.contains(&kapay) && primary_tokens.contains(&kapost));
         let topics = handle
-            .apns_topics_for_tokens(vec![kapay.clone(), kapost.clone()])
+            .delivery_views(vec![kapay.clone(), kapost.clone()], None)
             .await
             .expect("topics");
-        let kapay_topic = topics.get(&kapay).cloned().flatten();
-        let kapost_topic = topics.get(&kapost).cloned().flatten();
+        let kapay_topic = topics.get(&kapay).and_then(|v| v.apns_topic.clone());
+        let kapost_topic = topics.get(&kapost).and_then(|v| v.apns_topic.clone());
         assert_eq!(kapay_topic.as_deref(), Some("kapay.kachat.app"));
         assert_eq!(kapost_topic.as_deref(), Some("kapost.kachat.app"));
         // A handshake for that primary address skips KaPay; a Received push reaches it.
@@ -7279,13 +7433,13 @@ mod kaposts_watch_tests {
             .await
             .expect("primary tokens");
         let topics = handle
-            .apns_topics_for_tokens(name_tokens.clone())
+            .delivery_views(name_tokens.clone(), None)
             .await
             .expect("topics");
         let takes = |kind: &str| -> Vec<String> {
             let mut out: Vec<String> = name_tokens
                 .iter()
-                .filter(|t| super::topic_takes_push(topics.get(*t).cloned().flatten().as_deref(), kind))
+                .filter(|t| super::topic_takes_push(topics.get(*t).and_then(|v| v.apns_topic.clone()).as_deref(), kind))
                 .cloned()
                 .collect();
             out.sort();
@@ -7493,7 +7647,7 @@ mod kaposts_watch_tests {
         let k_watched = vec![chatting.to_string(), contact.to_string()];
         register(&mut registry, &k, k_watched.clone(), Some(&chatting), Some(" K ")).expect("K registered");
         assert_eq!(registry.get_registration(&k).unwrap().unwrap().app.as_deref(), Some("k"));
-        assert!(registry.k_tokens(&[k.clone()]).unwrap().contains(&k));
+        assert!(registry.delivery_views(&[k.clone()], None).unwrap()[&k].is_k);
 
         // K takes every kind; KaChat (no topic, no app) keeps only the chat kinds.
         for kind in [
@@ -7531,7 +7685,7 @@ mod kaposts_watch_tests {
         assert_eq!(registry.get_registration(&k).unwrap().unwrap().app.as_deref(), Some("k"));
         register(&mut registry, &k, k_watched, Some(&chatting), Some("kapost")).expect("re-registered");
         assert_eq!(registry.get_registration(&k).unwrap().unwrap().app, None);
-        assert!(registry.k_tokens(&[k.clone()]).unwrap().is_empty());
+        assert!(!registry.delivery_views(&[k.clone()], None).unwrap()[&k].is_k);
     }
 
     #[tokio::test]
@@ -7593,7 +7747,7 @@ mod kaposts_watch_tests {
 
         assert_eq!(
             handle
-                .matching_tokens_for_kaposts_watchers(author.clone())
+                .matching_tokens_for_kaposts_watchers(author.clone(), String::new())
                 .await
                 .expect("watcher match"),
             vec!["aa".repeat(32)],
@@ -7608,7 +7762,7 @@ mod kaposts_watch_tests {
         // Nobody watches this author.
         assert!(
             handle
-                .matching_tokens_for_kaposts_watchers(format!("02{}", "77".repeat(32)))
+                .matching_tokens_for_kaposts_watchers(format!("02{}", "77".repeat(32)), String::new())
                 .await
                 .expect("watcher match")
                 .is_empty()
@@ -7739,7 +7893,7 @@ mod claims_and_index_tests {
         assert_eq!(registry.clear_unbound_claims(false).unwrap(), (1, 1));
         assert!(primary_tokens(&registry, &victim).is_empty());
         assert!(registry.tokens_for_primary_address_str(&victim).unwrap().is_empty());
-        assert!(registry.voip_tokens_for_primary_address(&victim).unwrap().is_empty());
+        assert!(registry.voip_tokens_for_primary_address(&victim, "").unwrap().is_empty());
         assert!(
             registry
                 .tokens_for_room_mention(std::slice::from_ref(&victim), &addr(50))
@@ -7843,12 +7997,16 @@ mod claims_and_index_tests {
         let first_reg = registry.get_registration(&first).unwrap().unwrap();
         let second_reg = registry.get_registration(&second).unwrap().unwrap();
         let mut index = WatchOnlyIndex::default();
-        assert!(index.set(&first, Some(&first_reg)), "a new address");
-        assert!(!index.set(&first, Some(&first_reg)), "unchanged, its only watcher");
-        assert!(!index.set(&second, Some(&second_reg)), "already watched");
-        assert!(!index.set(&first, Some(&first_reg)), "unchanged");
-        assert!(!index.set(&first, None), "still watched by the second device");
-        assert!(index.set(&second, None), "no one watches it any more");
+        let added = index.set(&first, Some(&first_reg));
+        assert_eq!(added.watch_added.len(), 1, "a new address");
+        assert!(added.watch_removed.is_empty());
+        assert!(index.set(&first, Some(&first_reg)).is_empty(), "unchanged, its only watcher");
+        assert!(index.set(&second, Some(&second_reg)).is_empty(), "already watched");
+        assert!(index.set(&first, Some(&first_reg)).is_empty(), "unchanged");
+        assert!(index.set(&first, None).is_empty(), "still watched by the second device");
+        let removed = index.set(&second, None);
+        assert_eq!(removed.watch_removed.len(), 1, "no one watches it any more");
+        assert!(removed.watch_added.is_empty());
         assert!(index.by_address.is_empty() && index.devices.is_empty());
     }
 
@@ -8159,7 +8317,13 @@ mod claims_and_index_tests {
         // Only the device that keeps them quiet; silent ones only where the rule says so.
         let both = vec![owner.clone(), other.clone()];
         let quiet = |registry: &PushRegistry, sender: &str, include_silent: bool| {
-            registry.quiet_tokens_for_sender(&both, sender, include_silent).unwrap()
+            registry
+                .delivery_views(&both, Some((sender, include_silent)))
+                .unwrap()
+                .into_iter()
+                .filter(|(_, view)| view.keeps_sender_quiet)
+                .map(|(token, _)| token)
+                .collect::<HashSet<String>>()
         };
         assert_eq!(quiet(&registry, &troll, false), HashSet::from([owner.clone()]));
         assert_eq!(quiet(&registry, &troll, true), HashSet::from([owner.clone()]));
@@ -8256,5 +8420,274 @@ mod claims_and_index_tests {
             assert!(allow_gift_request(&mut sent, "a", pot, next + Duration::from_secs(i)));
         }
         assert!(!allow_gift_request(&mut sent, "a", pot, next + Duration::from_secs(10)));
+    }
+}
+
+#[cfg(test)]
+mod registry_load_tests {
+    use super::{
+        DevicePrefs, MAX_PUSH_FANOUT, PushRegistry, normalize_voip_token,
+    };
+    use indexer_actors::metrics::create_shared_metrics;
+    use indexer_db::push::{
+        DeviceRegistrationPartition, PrimaryAddressPartition, WatchedAddressPartition,
+        WatchedGroupIdPartition,
+    };
+    use kaspa_addresses::{Address, Prefix, Version};
+
+    fn open(tx_keyspace: &fjall::TxKeyspace) -> PushRegistry {
+        PushRegistry::new(
+            tx_keyspace.clone(),
+            DeviceRegistrationPartition::new(tx_keyspace).expect("device partition"),
+            WatchedAddressPartition::new(tx_keyspace).expect("watched partition"),
+            WatchedGroupIdPartition::new(tx_keyspace).expect("group partition"),
+            PrimaryAddressPartition::new(tx_keyspace).expect("primary partition"),
+            create_shared_metrics(),
+        )
+    }
+
+    fn keyspace() -> (tempfile::TempDir, fjall::TxKeyspace) {
+        let db_dir = tempfile::tempdir().expect("temporary database directory");
+        let tx_keyspace = fjall::Config::new(db_dir.path())
+            .open_transactional()
+            .expect("transactional keyspace");
+        (db_dir, tx_keyspace)
+    }
+
+    fn addr(byte: u8) -> String {
+        Address::new(Prefix::Mainnet, Version::PubKey, &[byte; 32]).to_string()
+    }
+
+    /// The APNs-style token of device `n`.
+    fn token(n: usize) -> String {
+        format!("{n:064x}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        registry: &mut PushRegistry,
+        token: &str,
+        platform: &str,
+        primary: Option<String>,
+        channels: Vec<String>,
+        voip: Option<String>,
+        watch_only: Vec<String>,
+        prefs: DevicePrefs,
+    ) -> anyhow::Result<()> {
+        registry.register(
+            token.to_string(),
+            platform.to_string(),
+            vec![addr(99)],
+            vec![],
+            vec![],
+            primary,
+            vec![],
+            channels,
+            Default::default(),
+            None,
+            None,
+            vec![],
+            watch_only,
+            None,
+            voip,
+            None,
+            None,
+            None,
+            prefs,
+            None,
+            None,
+        )
+    }
+
+    fn plain(registry: &mut PushRegistry, token: &str) -> anyhow::Result<()> {
+        register(registry, token, "ios", None, vec![], None, vec![], DevicePrefs::default())
+    }
+
+    #[test]
+    fn a_full_registry_refuses_new_devices_only() {
+        let (_dir, tx_keyspace) = keyspace();
+        let mut registry = open(&tx_keyspace);
+        registry.max_registrations = 2;
+        plain(&mut registry, &token(1)).expect("first");
+        plain(&mut registry, &token(2)).expect("second");
+        let err = plain(&mut registry, &token(3)).expect_err("over the limit");
+        assert!(err.to_string().contains("push registry is full"), "{err}");
+        // Stored devices keep registering and updating.
+        plain(&mut registry, &token(1)).expect("a stored device re-registers");
+        registry
+            .update(
+                token(2),
+                vec![addr(98)],
+                vec![],
+                vec![],
+                None,
+                vec![],
+                vec![],
+                Default::default(),
+                None,
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                DevicePrefs::default(),
+                None,
+                None,
+            )
+            .expect("a stored device updates");
+        // One leaving makes room.
+        registry.unregister_inner(token(1), None, false).expect("unregistered");
+        plain(&mut registry, &token(3)).expect("room again");
+        // A restart counts what is stored.
+        let mut restarted = open(&tx_keyspace);
+        assert_eq!(restarted.device_count, 2);
+        restarted.max_registrations = 2;
+        assert!(plain(&mut restarted, &token(4)).is_err());
+    }
+
+    #[test]
+    fn one_read_gives_everything_a_push_needs() {
+        let (_dir, tx_keyspace) = keyspace();
+        let mut registry = open(&tx_keyspace);
+        let (blocked, silent, stranger) = (addr(1), addr(2), addr(3));
+        let prefs = DevicePrefs {
+            notify_sound: Some(false),
+            app: Some("k".to_string()),
+            blocked_senders: Some(vec![blocked.clone()]),
+            silent_senders: Some(vec![silent.clone()]),
+            ..DevicePrefs::default()
+        };
+        register(&mut registry, &token(1), "android", Some(addr(7)), vec![], None, vec![], prefs)
+            .expect("registered");
+        plain(&mut registry, &token(2)).expect("registered");
+        let tokens = vec![token(1), token(2), token(3)];
+        let views = registry.delivery_views(&tokens, Some((&blocked, false))).unwrap();
+        assert_eq!(views.len(), 2, "a token that is not stored has no view");
+        let k = &views[&token(1)];
+        assert_eq!(k.platform, "android");
+        assert_eq!(k.primary_address, Some(addr(7)));
+        assert!(k.is_k && k.sound_off && k.keeps_sender_quiet);
+        let other = &views[&token(2)];
+        assert!(!other.is_k && !other.sound_off && !other.keeps_sender_quiet);
+        // Silent senders count only when asked; nobody keeps a stranger quiet; no sender asked,
+        // no quiet lists read.
+        let quiet = |sender: &str, include_silent: bool| {
+            registry.delivery_views(&tokens, Some((sender, include_silent))).unwrap()[&token(1)]
+                .keeps_sender_quiet
+        };
+        assert!(!quiet(&silent, false) && quiet(&silent, true));
+        assert!(!quiet(&stranger, true));
+        assert!(!registry.delivery_views(&tokens, None).unwrap()[&token(1)].keeps_sender_quiet);
+    }
+
+    #[test]
+    fn a_room_push_is_cut_before_registrations_are_read() {
+        let (_dir, tx_keyspace) = keyspace();
+        let mut registry = open(&tx_keyspace);
+        let sender = addr(1);
+        let room = "lobby".to_string();
+        // The sender's own device, and more bells than one push may ring.
+        register(&mut registry, &token(0), "ios", Some(sender.clone()), vec![room.clone()], None, vec![], DevicePrefs::default())
+            .expect("sender registered");
+        for n in 1..=MAX_PUSH_FANOUT + 20 {
+            register(&mut registry, &token(n), "ios", None, vec![room.clone()], None, vec![], DevicePrefs::default())
+                .expect("registered");
+        }
+        let first = registry.tokens_for_broadcast_capped(&room, &sender, "tx-a").unwrap();
+        let second = registry.tokens_for_broadcast_capped(&room, &sender, "tx-b").unwrap();
+        assert_eq!(first.len(), MAX_PUSH_FANOUT);
+        assert_eq!(second.len(), MAX_PUSH_FANOUT);
+        assert!(!first.contains(&token(0)) && !second.contains(&token(0)), "never the sender's own");
+        assert_ne!(first, second, "another tx leaves other devices out");
+    }
+
+    #[test]
+    fn a_kaposts_match_applies_the_switches_in_the_same_read() {
+        let (_dir, tx_keyspace) = keyspace();
+        let mut registry = open(&tx_keyspace);
+        let me = format!("02{}", "a".repeat(64));
+        let actor = format!("03{}", "b".repeat(64));
+        for (n, likes) in [(1, true), (2, false)] {
+            registry
+                .register(
+                    token(n),
+                    "ios".to_string(),
+                    vec![addr(99)],
+                    vec![],
+                    vec![],
+                    None,
+                    vec![],
+                    vec![],
+                    Default::default(),
+                    Some(me.clone()),
+                    Some(super::KaPostsNotify {
+                        likes,
+                        dislikes: true,
+                        reposts: true,
+                        comments: true,
+                        follows: true,
+                        mentions: true,
+                    }),
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    DevicePrefs::default(),
+                    None,
+                    None,
+                )
+                .expect("registered");
+        }
+        let found = registry.match_kaposts(&me, &actor, Some("like"), "tx").unwrap();
+        assert_eq!(found.matched, 2);
+        assert_eq!(found.tokens, vec![token(1)], "the device with likes off is left out");
+        let all = registry.match_kaposts(&me, &actor, Some("comment"), "tx").unwrap();
+        assert_eq!(all.tokens.len(), 2);
+        assert_eq!(registry.match_kaposts(&me, &actor, None, "tx").unwrap().tokens.len(), 2);
+    }
+
+    #[test]
+    fn a_voip_token_must_be_plain_hex() {
+        let token = "AB".repeat(32);
+        assert_eq!(normalize_voip_token(Some(format!(" {token} "))), Some("ab".repeat(32)));
+        assert_eq!(normalize_voip_token(Some("ab".repeat(100))), Some("ab".repeat(100)));
+        assert_eq!(normalize_voip_token(Some("ab".repeat(101))), None, "too long");
+        assert_eq!(normalize_voip_token(Some("ab".repeat(31))), None, "too short");
+        assert_eq!(normalize_voip_token(Some(format!("{}a", "ab".repeat(32)))), None, "odd");
+        assert_eq!(normalize_voip_token(Some(format!("../{}", "ab".repeat(32)))), None);
+        assert_eq!(normalize_voip_token(Some(format!("{}?x=1", "ab".repeat(32)))), None);
+        assert_eq!(normalize_voip_token(Some(String::new())), None);
+        assert_eq!(normalize_voip_token(None), None);
+    }
+
+    #[test]
+    fn a_ring_skips_devices_that_blocked_the_caller() {
+        let (_dir, tx_keyspace) = keyspace();
+        let mut registry = open(&tx_keyspace);
+        let (callee, blocked, friend) = (addr(5), addr(6), addr(7));
+        let voip = Some("0f".repeat(32));
+        let prefs = DevicePrefs { blocked_senders: Some(vec![blocked.clone()]), ..DevicePrefs::default() };
+        register(&mut registry, &token(1), "android", Some(callee.clone()), vec![], voip.clone(), vec![], prefs)
+            .expect("registered");
+        register(&mut registry, &token(2), "android", Some(callee.clone()), vec![], voip, vec![], DevicePrefs::default())
+            .expect("registered");
+        let rung = |caller: &str| -> Vec<String> {
+            let mut tokens: Vec<String> = registry
+                .voip_tokens_for_primary_address(&callee, caller)
+                .unwrap()
+                .into_iter()
+                .map(|(device, _, _)| device)
+                .collect();
+            tokens.sort();
+            tokens
+        };
+        assert_eq!(rung(&friend), vec![token(1), token(2)]);
+        assert_eq!(rung(&blocked), vec![token(2)]);
     }
 }

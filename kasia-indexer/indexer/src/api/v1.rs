@@ -41,6 +41,7 @@ pub mod export;
 pub mod group_control;
 pub mod group_messages;
 pub mod handshakes;
+mod paging;
 pub mod payments;
 mod prometheus;
 pub mod push;

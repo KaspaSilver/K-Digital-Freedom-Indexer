@@ -4,8 +4,10 @@
 //! The processor only ever learns about a transaction from the ingester's insert trigger, and the
 //! ingester keeps raw transactions for an hour. Two ways back in:
 //!
-//! - `startup_catch_up`: once at start, every KaChat transaction still in that hour is queued
-//!   again, which covers a restart or a short outage without anyone doing anything.
+//! - `catch_up`: every time LISTEN is active (the first time, after each lost connection) and
+//!   every few minutes, the KaChat transactions still in that hour this process has not queued
+//!   yet are queued, which covers a restart, a listener reconnect or a short outage without
+//!   anyone doing anything.
 //! - `run`: a reindex on request (`k_vars` key `kaposts_reindex_request`, written by the admin
 //!   API from the panel's Indexer tab). It walks every block the node still holds, from its
 //!   pruning point to the tip, stores the KaChat transactions it finds that are not indexed yet
@@ -191,6 +193,26 @@ async fn already_indexed(pool: &DbPool, tx_id: &[u8], retraction: bool) -> Resul
     Ok(hit.is_some())
 }
 
+/// K-network signatures into `kachat_k_signatures`, each kept at its earliest block time.
+async fn record_k_signatures(pool: &DbPool, sigs: std::collections::HashMap<Vec<u8>, i64>) -> Result<()> {
+    if sigs.is_empty() {
+        return Ok(());
+    }
+    let (sigs, times): (Vec<Vec<u8>>, Vec<i64>) = sigs.into_iter().unzip();
+    sqlx::query(
+        "INSERT INTO kachat_k_signatures (sender_signature, block_time) \
+         SELECT * FROM unnest($1::bytea[], $2::bigint[]) \
+         ON CONFLICT (sender_signature) DO UPDATE \
+             SET block_time = LEAST(kachat_k_signatures.block_time, EXCLUDED.block_time) \
+             WHERE EXCLUDED.block_time < kachat_k_signatures.block_time",
+    )
+    .bind(&sigs)
+    .bind(&times)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Pruning point to tip, a page of blocks at a time.
 async fn walk(pool: &DbPool, queue: &mpsc::UnboundedSender<String>, from_ms: Option<i64>, st: &mut Status) -> Result<()> {
     let node = crate::bcast_sender::node().ok_or_else(|| anyhow!("no node is configured (KASPA_NODE_WBORSH_URL)"))?;
@@ -206,12 +228,22 @@ async fn walk(pool: &DbPool, queue: &mpsc::UnboundedSender<String>, from_ms: Opt
         if page.blocks.len() <= 1 {
             break;
         }
+        // K-network signatures in this page (earliest block time each): the walk sees every
+        // block the node holds, so it records the ones the trigger never saw (k_protocol.rs
+        // `k_network_signature`).
+        let mut k_sigs: std::collections::HashMap<Vec<u8>, i64> = std::collections::HashMap::new();
         for block in &page.blocks {
             let hash = block.header.hash;
             let at = block.header.timestamp as i64;
             st.blocks += 1;
             st.oldest_ms = Some(st.oldest_ms.map_or(at, |o| o.min(at)));
             st.newest_ms = Some(st.newest_ms.map_or(at, |n| n.max(at)));
+            for tx in &block.transactions {
+                if let Some(sig) = crate::k_protocol::k_network_signature(&tx.payload) {
+                    let first = k_sigs.entry(sig).or_insert(at);
+                    *first = (*first).min(at);
+                }
+            }
             if from_ms.is_some_and(|from| at < from) {
                 continue;
             }
@@ -249,6 +281,7 @@ async fn walk(pool: &DbPool, queue: &mpsc::UnboundedSender<String>, from_ms: Opt
                 }
             }
         }
+        record_k_signatures(pool, k_sigs).await?;
         let Some(last) = page.block_hashes.last().copied() else { break };
         if last == low {
             break;
@@ -272,27 +305,88 @@ pub fn take_catch_up(tx_id: &str) -> bool {
     CATCH_UP.lock().map(|mut set| set.remove(tx_id)).unwrap_or(false)
 }
 
+/// Every transaction id the listener or a catch-up queued, with when (ms), kept `SEEN_KEEP_MS`:
+/// a catch-up queues only what this process never saw, so one after a reconnect, or the
+/// periodic one, does not process again what the notifications already brought.
+static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Longer than any catch-up window (the ingester's hour).
+const SEEN_KEEP_MS: i64 = 2 * 3_600_000;
+
+/// Records `tx_id` as queued; false when it already was (so it is not queued twice).
+pub fn note_seen(tx_id: &str) -> bool {
+    let Ok(mut seen) = SEEN.lock() else { return true };
+    match seen.entry(tx_id.to_string()) {
+        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(now_ms());
+            true
+        }
+    }
+}
+
+/// Forgets ids queued more than `SEEN_KEEP_MS` ago.
+pub fn prune_seen(now: i64) {
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.retain(|_, at| *at > now - SEEN_KEEP_MS);
+    }
+}
+
+/// Why a catch-up runs, which decides how far back it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUp {
+    /// The first LISTEN of this process: the whole hour the ingester keeps. Its rows push
+    /// nothing (they may have been pushed before the restart; the push service's dedup is in
+    /// memory).
+    Startup,
+    /// LISTEN again after the connection was lost at `lost_at` (ms).
+    Reconnect { lost_at: i64 },
+    /// The safety pass every `PERIODIC_EVERY` (main.rs): a notification lost any other way.
+    Periodic,
+}
+
+/// How far before a lost connection a reconnect's catch-up reads, and how far back the periodic
+/// one reads. Rows are found by block time, not by when the ingester inserted them, and an
+/// ingester working through a backlog inserts rows with older block times.
+const LOOKBACK_MS: i64 = 30 * 60_000;
+/// How often the periodic catch-up runs (main.rs).
+pub const PERIODIC_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Where a catch-up starts reading (block time, ms), never before the ingester's hour.
+fn catch_up_since(mode: CatchUp, now: i64) -> i64 {
+    let hour_ago = now - 3_600_000;
+    match mode {
+        CatchUp::Startup => hour_ago,
+        CatchUp::Reconnect { lost_at } => (lost_at - LOOKBACK_MS).max(hour_ago),
+        CatchUp::Periodic => now - LOOKBACK_MS,
+    }
+}
+
 /// The start of a tombstoned payload the catch-up reads, enough to tell a retraction
 /// (`payload_retracts_only`).
 const RETRACTION_HEAD_BYTES: i32 = 1024;
 
-/// Once at start: the KaChat transactions of the last hour, queued again. The writes they lead
-/// to are idempotent, so nothing is doubled; anything already indexed is a quick no-op. A
-/// tombstoned transaction (`kachat_removed_txs`: removed by the operator, or dropped for a
-/// blocked or timed-out address) is skipped, so a block or timeout that ended before the
-/// restart brings none of it back; a retraction is still queued (see `already_indexed`). A
-/// denylisted author's dropped transactions are not tombstoned: queued again, they are dropped
-/// again while the author is listed, and stored once the author is removed.
-pub async fn startup_catch_up(pool: &DbPool, queue: mpsc::UnboundedSender<String>) {
-    let since = now_ms() - 3_600_000;
+/// The KaChat transactions still in `transactions` since `catch_up_since(mode)` that this
+/// process has not queued yet, queued. The writes they lead to are idempotent, so nothing is
+/// doubled; anything already indexed is a quick no-op. A tombstoned transaction
+/// (`kachat_removed_txs`: removed by the operator, or dropped for a blocked or timed-out
+/// address) is skipped, so a block or timeout that ended before the restart brings none of it
+/// back; a retraction is still queued (see `already_indexed`). A denylisted author's dropped
+/// transactions are not tombstoned: queued again, they are dropped again while the author is
+/// listed, and stored once the author is removed. Runs once LISTEN is active (listener.rs), so
+/// nothing inserted between the two is missed. The payload's start is compared as bytes:
+/// hex-encoding every payload of the hour to read its first bytes was the costly part.
+pub async fn catch_up(pool: &DbPool, queue: mpsc::UnboundedSender<String>, mode: CatchUp) {
+    let since = catch_up_since(mode, now_ms());
     let rows = sqlx::query(
         "SELECT t.transaction_id, \
                 CASE WHEN EXISTS (SELECT 1 FROM kachat_removed_txs r WHERE r.transaction_id = t.transaction_id) \
                      THEN substring(t.payload FROM 1 FOR $2) END AS removed_head \
          FROM transactions t \
          WHERE t.block_time > $1 AND t.payload IS NOT NULL \
-           AND (substr(encode(t.payload, 'hex'), 1, 16) = '6b636861743a313a' \
-                OR substr(encode(t.payload, 'hex'), 1, 34) = '636970685f6d73673a313a62636173743a') \
+           AND (substring(t.payload FROM 1 FOR 8) = 'kchat:1:'::bytea \
+                OR substring(t.payload FROM 1 FOR 17) = 'ciph_msg:1:bcast:'::bytea) \
          ORDER BY t.block_time",
     )
     .bind(since)
@@ -309,19 +403,33 @@ pub async fn startup_catch_up(pool: &DbPool, queue: mpsc::UnboundedSender<String
                     continue;
                 }
                 let id = hex::encode(r.get::<Vec<u8>, _>("transaction_id"));
-                if let Ok(mut set) = CATCH_UP.lock() {
-                    set.insert(id.clone());
+                if !note_seen(&id) {
+                    continue;
+                }
+                if mode == CatchUp::Startup {
+                    if let Ok(mut set) = CATCH_UP.lock() {
+                        set.insert(id.clone());
+                    }
                 }
                 if queue.send(id).is_err() {
                     break;
                 }
                 queued += 1;
             }
-            info!(
-                "startup catch-up: {queued} KaChat transaction(s) from the last hour queued again, {removed} tombstoned skipped"
-            );
+            match mode {
+                CatchUp::Startup => info!(
+                    "startup catch-up: {queued} KaChat transaction(s) from the last hour queued again, {removed} tombstoned skipped"
+                ),
+                CatchUp::Reconnect { .. } => info!(
+                    "reconnect catch-up: {queued} KaChat transaction(s) missed while the listener was away queued, {removed} tombstoned skipped"
+                ),
+                CatchUp::Periodic if queued > 0 => warn!(
+                    "periodic catch-up: {queued} KaChat transaction(s) whose notification never came queued"
+                ),
+                CatchUp::Periodic => {}
+            }
         }
-        Err(e) => warn!("startup catch-up: {e}"),
+        Err(e) => warn!("catch-up ({mode:?}): {e}"),
     }
 }
 
@@ -376,12 +484,50 @@ mod catch_up_tests {
             }
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
-        startup_catch_up(&pool, tx).await;
+        catch_up(&pool, tx.clone(), CatchUp::Startup).await;
         let mut queued = Vec::new();
         while let Ok(id) = rx.try_recv() {
+            assert!(take_catch_up(&id), "startup rows are quiet");
             queued.push(hex::decode(id).unwrap()[0]);
         }
         queued.sort();
         assert_eq!(queued, vec![2, 3, 4]);
+        // A later catch-up queues only what was not queued before.
+        sqlx::query("INSERT INTO transactions VALUES ($1, 'kchat:1:post:x'::bytea, $2)")
+            .bind(vec![7u8; 32])
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        catch_up(&pool, tx, CatchUp::Reconnect { lost_at: now }).await;
+        let again: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(again, vec![hex::encode([7u8; 32])]);
+        assert!(!take_catch_up(&again[0]), "a reconnect's rows push as usual");
+    }
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::*;
+
+    #[test]
+    fn a_transaction_is_queued_once() {
+        let id = "seen-test-unique-id";
+        assert!(note_seen(id));
+        assert!(!note_seen(id));
+        // Only what was queued longer ago than the keep time is forgotten.
+        SEEN.lock().unwrap().insert("seen-test-old-id".to_string(), now_ms() - SEEN_KEEP_MS - 1);
+        prune_seen(now_ms());
+        assert!(!note_seen(id));
+        assert!(note_seen("seen-test-old-id"), "forgotten after the keep time");
+    }
+
+    #[test]
+    fn catch_up_windows() {
+        let now = 100 * 3_600_000;
+        assert_eq!(catch_up_since(CatchUp::Startup, now), now - 3_600_000);
+        assert_eq!(catch_up_since(CatchUp::Periodic, now), now - LOOKBACK_MS);
+        assert_eq!(catch_up_since(CatchUp::Reconnect { lost_at: now - 60_000 }, now), now - 60_000 - LOOKBACK_MS);
+        assert_eq!(catch_up_since(CatchUp::Reconnect { lost_at: now - 10 * 3_600_000 }, now), now - 3_600_000);
     }
 }
