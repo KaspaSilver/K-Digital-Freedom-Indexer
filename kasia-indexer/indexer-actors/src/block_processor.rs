@@ -277,6 +277,23 @@ impl BlockProcessor {
                     }
                     self.gaps_filling_in_progress = gaps_fillers.len();
                 }
+                NotificationOrGapResult::GapFilling(GapFillingProgress::Unfillable {
+                    target: to,
+                }) => {
+                    // Older than the node keeps: retrying could never fill it.
+                    loop {
+                        let mut wtx = self.tx_keyspace.write_tx()?;
+                        self.blocks_gap_partition.remove_gap_wtx(&mut wtx, &to);
+                        if wtx.commit()?.is_ok() {
+                            break;
+                        }
+                        warn!("conflict detected, retry removing gap");
+                    }
+                    gaps_fillers.remove(&to);
+                    gap_failures.remove(&to);
+                    self.gaps_filling_in_progress = gaps_fillers.len();
+                    warn!(to = %to.to_hex_64(), self.gaps_filling_in_progress, "Dropped a gap the node no longer has");
+                }
                 NotificationOrGapResult::GapFilling(GapFillingProgress::Update {
                     target: to,
                     blocks,

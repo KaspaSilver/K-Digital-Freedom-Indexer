@@ -9,7 +9,7 @@ use kaspa_rpc_core::api::ops::RpcApiOps;
 use kaspa_rpc_core::api::rpc::RpcApi;
 use kaspa_rpc_core::notify::connection::{ChannelConnection, ChannelType};
 use kaspa_rpc_core::{
-    BlockAddedNotification, GetBlocksRequest, GetBlocksResponse, GetUtxoReturnAddressRequest,
+    BlockAddedNotification, GetBlockDagInfoRequest, GetBlockDagInfoResponse, GetBlocksRequest, GetBlocksResponse, GetUtxoReturnAddressRequest,
     GetUtxoReturnAddressResponse, GetVirtualChainFromBlockRequest,
     GetVirtualChainFromBlockResponse, Notification, RpcBlock, RpcHash,
 };
@@ -642,6 +642,31 @@ impl DataSource {
                     }
                 }
             }
+            Request::RequestPruningPoint { response_channel } => {
+                match self
+                    .rpc_client
+                    .rpc_client()
+                    .call(RpcApiOps::GetBlockDagInfo, Serializable(GetBlockDagInfoRequest {}))
+                    .await
+                {
+                    Ok(res) => {
+                        let res: Serializable<GetBlockDagInfoResponse> = res;
+                        _ = response_channel
+                            .send(Ok(res.0.pruning_point_hash.as_bytes()))
+                            .inspect_err(|_err| error!("sending pruning point result err"));
+                    }
+                    Err(workflow_rpc::client::error::Error::Disconnect) => {
+                        self.requests_queue
+                            .push_front(Request::RequestPruningPoint { response_channel });
+                        self.drain_after = Instant::now() + DRAIN_PAUSE_AFTER_DISCONNECT;
+                    }
+                    Err(e) => {
+                        _ = response_channel
+                            .send(Err(e.into()))
+                            .inspect_err(|_err| error!("sending pruning point result err"));
+                    }
+                }
+            }
         }
     }
 }
@@ -662,6 +687,11 @@ fn answer_shutting_down(request: Request) {
             _ = response_channel
                 .send(Err(RequestError::ShuttingDown))
                 .inspect_err(|_err| error!("Error sending response to virtual chain request"));
+        }
+        Request::RequestPruningPoint { response_channel } => {
+            _ = response_channel
+                .send(Err(RequestError::ShuttingDown))
+                .inspect_err(|_err| error!("Error sending response to pruning point request"));
         }
     }
 }
@@ -741,6 +771,10 @@ pub enum Request {
         response_channel:
             tokio::sync::oneshot::Sender<Result<GetVirtualChainFromBlockResponse, RequestError>>,
     },
+    /// The node's current pruning point: where a gap whose start the node pruned resumes.
+    RequestPruningPoint {
+        response_channel: tokio::sync::oneshot::Sender<Result<[u8; 32], RequestError>>,
+    },
 }
 
 impl Request {
@@ -753,6 +787,7 @@ impl Request {
             Request::RequestVirtualChain {
                 response_channel, ..
             } => response_channel.is_closed(),
+            Request::RequestPruningPoint { response_channel } => response_channel.is_closed(),
         }
     }
 }

@@ -26,4 +26,9 @@ pub enum GapFillingProgress {
         target: [u8; 32],
         err: workflow_rpc::client::error::Error,
     },
+    /// The node no longer has the gap's target either (pruned): every block of the gap is older
+    /// than the node keeps, so nothing can fill it.
+    Unfillable {
+        target: [u8; 32],
+    },
 }
