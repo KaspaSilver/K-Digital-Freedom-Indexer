@@ -3,6 +3,11 @@
 Current state and next steps, so a fresh session (any device, from a clone) can continue
 without the chat history. Last updated 2026-10-02 after `a2438df` on `KaspaSilver/KaChat-Indexer`.
 
+> **From the K iOS app (2027-01-02), open, in this order:** `ROOM_HISTORY_LIVE_CHECK.md` (**first:** the live server seems to go
+> on deleting room history after 30 days), `UNRESOLVED_SENDERS.md` (try them again, and mark them),
+> `ONE_PUSH_PER_TXID.md`, `LISTED_SINCE.md` (rows listed late are never asked for), `ROOM_REACH_AND_REMOVALS.md`
+> (`indexed_through`, and what was removed from a room).
+
 > **From the K iOS app (2026-12-27), done (e165e73):** `SILENT_SENDERS.md` (leave out 1:1 pushes and group invites from people the phone
 > blocked or keeps silent: iOS can't drop a push, so K has to show a "Quiet update" for each. K sends the lists once this is built).
 
